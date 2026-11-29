@@ -23,6 +23,7 @@ alias ff='fastfetch'
 
 
 # System shortcuts
+alias diskstatus='lsblk -o NAME,SIZE,FSUSED,FSAVAIL,FSUSE%,FSTYPE,MOUNTPOINTS'
 alias mkv='python3 ~/.config/scripts/mkvOrganizer.py'
 alias pinstall='~/.config/scripts/pinstall.sh'
 alias ipl='~/.config/scripts/ipl'
