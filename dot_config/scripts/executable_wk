@@ -6,7 +6,27 @@
 
 set -uo pipefail
 
-TARGET="${1:-}"
+TARGET=""
+AUTO_UNLOCK=true
+
+for arg in "$@"; do
+    case "$arg" in
+        -m|--manual)
+            AUTO_UNLOCK=false
+            ;;
+        -a|--auto|--desktop)
+            AUTO_UNLOCK=true
+            ;;
+        homepc|workpc)
+            TARGET="$arg"
+            ;;
+        *)
+            echo -e "${RED}Unknown argument: ${arg}${RESET}"
+            echo -e "${BOLD}${CYAN}Usage:${RESET} wk ${YELLOW}<homepc | workpc>${RESET} ${GRAY}[--manual | -m]${RESET}"
+            exit 1
+            ;;
+    esac
+done
 
 # Colors & Formatting
 BOLD="\033[1m"
@@ -19,8 +39,8 @@ BLUE="\033[38;5;39m"
 GRAY="\033[38;5;245m"
 
 # Show usage if invalid target
-if [[ -z "$TARGET" || ( "$TARGET" != "homepc" && "$TARGET" != "workpc" ) ]]; then
-    echo -e "${BOLD}${CYAN}Usage:${RESET} wk ${YELLOW}<homepc | workpc>${RESET}"
+if [[ -z "$TARGET" ]]; then
+    echo -e "${BOLD}${CYAN}Usage:${RESET} wk ${YELLOW}<homepc | workpc>${RESET} ${GRAY}[--auto | -a]${RESET}"
     exit 1
 fi
 
@@ -176,18 +196,36 @@ fi
 
 # Step 3: Early-boot unlock prompt
 echo ""
-read -r -p "$(echo -e "${BOLD}${CYAN}🔐 Connect to Early-Boot unlock prompt? [Y/n]: ${RESET}")" CHOICE
-CHOICE=${CHOICE:-Y}
-if [[ "$CHOICE" =~ ^[Yy]$ ]]; then
+KEY_FILE="$HOME/.ssh/secrets/${UNLOCK_NODE}.key"
+
+wait_for_tinyssh() {
     echo -e "${GRAY}[*] Checking TinySSH port (22456)...${RESET}"
-    for _ in {1..10}; do
+    for _ in {1..15}; do
         for tip in "${TINYSSH_CHECK_IPS[@]}"; do
             if nc -z -w 1 "$tip" 22456 >/dev/null 2>&1; then
-                break 2
+                return 0
             fi
         done
         sleep 1
     done
+    return 1
+}
+
+if [[ "$AUTO_UNLOCK" == true ]]; then
+    if [[ ! -f "$KEY_FILE" ]]; then
+        echo -e "${RED}✗ Auto-unlock keyfile not found: ${KEY_FILE}${RESET}"
+        exit 1
+    fi
+    wait_for_tinyssh || true
+    echo -e "${CYAN}🔓 Sending LUKS keyfile and booting to desktop (mode 2)...${RESET}"
+    { tr -d '\r\n' < "$KEY_FILE"; printf '\n2\n'; } | ssh -T "$UNLOCK_NODE"
+    exit $?
+fi
+
+read -r -p "$(echo -e "${BOLD}${CYAN}🔐 Connect to Early-Boot unlock prompt? [Y/n]: ${RESET}")" CHOICE
+CHOICE=${CHOICE:-Y}
+if [[ "$CHOICE" =~ ^[Yy]$ ]]; then
+    wait_for_tinyssh || true
 
     if command -v fish >/dev/null 2>&1 && fish -c 'functions -q s' >/dev/null 2>&1; then
         exec fish -c "s $UNLOCK_NODE"
