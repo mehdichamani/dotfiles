@@ -7,6 +7,8 @@
 _proxy_default_presets=(
     "http://localhost:10808|PattN"
     "socks5h://127.0.0.1:10808|PattN SOCKS5"
+    "http://localhost:10809|SingBox"
+    "socks5h://127.0.0.1:10809|SingBox SOCKS5"    
     "http://localhost:10810|FirefoxVPN"
     "socks5h://127.0.0.1:10810|FirefoxVPN SOCKS5"
     "http://localhost:12334|Hiddify"
