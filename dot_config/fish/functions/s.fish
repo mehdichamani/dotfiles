@@ -2,14 +2,17 @@ function s --description "Fast, ergonomic SSH, tunnels and command runner powere
     set -l target ""
     set -l action ""
     set -l extra_args
+    set -l use_bash 0
 
     # Parse arguments
     if test (count $argv) -gt 0
         switch $argv[1]
             case -h --help help
-                echo -e "\033[1;33mUsage:\033[0m s [<target>] [<tunnel | command | -L port>] [extra_args...]"
+                echo -e "\033[1;33mUsage:\033[0m s [<target>] [--bash|-b] [<tunnel | command | -L port>] [extra_args...]"
                 echo "       s                          (Interactive device & action picker)"
                 echo "       s <target>                 (Connect to fastest route of target)"
+                echo "       s <target> '<cmd>'         (Execute remote command in fish by default)"
+                echo "       s <target> --bash '<cmd>'  (Execute remote command in bash)"
                 echo "       s <target> rdp | vnc       (Launch tunnel/remote desktop)"
                 echo "       s <target> reboot | lock   (Execute remote command directly)"
                 echo "       s <target> 8080            (Forward local 8080:localhost:8080)"
@@ -18,11 +21,16 @@ function s --description "Fast, ergonomic SSH, tunnels and command runner powere
                 return 0
             case '*'
                 set target $argv[1]
-                if test (count $argv) -gt 1
-                    set action $argv[2]
+                set -l idx 2
+                if test (count $argv) -ge $idx; and contains -- $argv[$idx] --bash -b
+                    set use_bash 1
+                    set idx 3
                 end
-                if test (count $argv) -gt 2
-                    set extra_args $argv[3..-1]
+                if test (count $argv) -ge $idx
+                    set action $argv[$idx]
+                end
+                if test (count $argv) -gt $idx
+                    set extra_args $argv[(math $idx + 1)..-1]
                 end
         end
     end
@@ -123,6 +131,16 @@ function s --description "Fast, ergonomic SSH, tunnels and command runner powere
         echo -e "⚡ \033[1;33m[Executing]\033[0m on $best_route: $ssh_args"
     else
         echo -e "🚀 \033[1;32m[Connecting]\033[0m -> $best_route"
+    end
+
+    # Wrap custom remote commands in fish by default (unless --bash/-b, winvm, or already wrapped)
+    if test "$act_type" = "custom" -a $use_bash -eq 0
+        if not string match -qi "*win*" -- "$target"
+            set -l joined_cmd (string join " " -- $ssh_args)
+            if not string match -qr '^(fish|bash|sh)\s+-c\b' -- "$joined_cmd"
+                set ssh_args fish -c (string escape -- "$joined_cmd")
+            end
+        end
     end
 
     # Direct OpenSSH execution
