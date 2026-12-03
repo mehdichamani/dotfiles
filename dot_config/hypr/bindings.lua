@@ -52,6 +52,9 @@ o.bind("SUPER + SHIFT + A", "VS Code", { launch = "code" })
 -- Remmina
 o.bind("SUPER + R", "Remmina", { launch = "remmina" })
 
+-- Calculator (CTRL + numpad minus)
+o.bind("CTRL + KP_Subtract", "Calculator", "omacalc")
+
 -- Todoist New Task Popup (SUPER + SHIFT + R)
 hl.unbind("SUPER + SHIFT + R")
 o.bind("SUPER + SHIFT + R", "New Task", os.getenv("HOME") .. "/.config/omarchy/plugins/mehdichamani.tasks/tasks_backend.py prompt")
