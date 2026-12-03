@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+. "$HOME/.config/scripts/px.sh"
+px "$@"

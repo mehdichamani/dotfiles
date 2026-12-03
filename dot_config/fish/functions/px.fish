@@ -1,8 +1,8 @@
-function proxy --description "Manage shell and system proxy configurations"
+function px --description "Manage shell and system proxy configurations"
     set -l proxy_file "$HOME/.config/proxy_state"
 
     # Run the core bash proxy script
-    bash -c ". ~/.config/scripts/proxy.sh && proxy \"\$@\"" -- $argv
+    bash -c ". ~/.config/scripts/px.sh && px \"\$@\"" -- $argv
 
     # Sync environment variables to the active Fish session
     if test -f "$proxy_file"
