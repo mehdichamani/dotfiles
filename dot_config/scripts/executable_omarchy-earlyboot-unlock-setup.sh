@@ -619,9 +619,13 @@ attempt=1
 
 while [ $attempt -le $max_attempts ]; do
     printf "Enter LUKS passphrase (attempt %d/%d): " "$attempt" "$max_attempts"
-    stty -echo < /dev/tty 2>/dev/null || stty -echo 2>/dev/null || true
+    if [ -t 0 ]; then
+        stty -echo 2>/dev/null || true
+    fi
     read -r pass
-    stty echo < /dev/tty 2>/dev/null || stty echo 2>/dev/null || true
+    if [ -t 0 ]; then
+        stty echo 2>/dev/null || true
+    fi
     echo ""
 
     if [ "$pass" = "shell" ]; then
