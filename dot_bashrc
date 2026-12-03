@@ -14,6 +14,8 @@ if [ -s "$proxy_state_file" ]; then
         export no_proxy="localhost,127.0.0.1,::1,localaddress,.local,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"
         export NO_PROXY="$no_proxy"
     fi
+else
+    unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY GIT_SSH_COMMAND
 fi
 
 # Auto-launch fish for interactive sessions if available (skip when invoked via -c)

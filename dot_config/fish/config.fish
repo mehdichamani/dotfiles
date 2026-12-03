@@ -29,6 +29,8 @@ if status is-interactive
             set -gx no_proxy "localhost,127.0.0.1,::1,localaddress,.local,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"
             set -gx NO_PROXY "$no_proxy"
         end
+    else
+        set -e http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY GIT_SSH_COMMAND
     end
 
     # Detect Termius on Android (connecting locally to Termux OpenSSH via 127.0.0.1)
