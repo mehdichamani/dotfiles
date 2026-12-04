@@ -20,6 +20,17 @@ _proxy_default_presets=(
     "http://172.20.0.101:10808|S24 WorkPishgaman"
 )
 _proxy_default_no_proxy="localhost,127.0.0.1,::1,localaddress,.local,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12"
+# GNOME GSettings equivalents for _proxy_default_no_proxy. GSettings does not
+# understand the "localaddress" token, so it is represented as *.local instead.
+_proxy_gui_ignore_hosts=(
+    "localhost"
+    "127.0.0.1"
+    "::1"
+    "*.local"
+    "192.168.0.0/16"
+    "10.0.0.0/8"
+    "172.16.0.0/12"
+)
 _proxy_state_file="$HOME/.config/proxy_state"
 _proxy_last_used_file="$HOME/.config/proxy_last_used"
 _proxy_apt_file="/etc/apt/apt.conf.d/99proxy"
@@ -317,14 +328,28 @@ _proxy_normalize() {
 
 _proxy_parse_url() {
     local url="$1"
-    python3 -c "
-import urllib.parse, sys
-u = urllib.parse.urlparse('$url')
+    # One field per line: scheme, host, port, username, password.
+    # Credentials are URL-decoded so px --gui http://user:pass@host:port works.
+    python3 - "$url" <<'PY' 2>/dev/null
+import sys
+import urllib.parse
+
+u = urllib.parse.urlparse(sys.argv[1])
 scheme = u.scheme or 'http'
 host = u.hostname or '127.0.0.1'
-port = u.port or (1080 if 'socks' in scheme else 8080)
-print(f'{scheme} {host} {port}')
-" 2>/dev/null
+try:
+    port = u.port or (1080 if 'socks' in scheme else 8080)
+except ValueError:
+    port = 0
+username = urllib.parse.unquote(u.username or '')
+password = urllib.parse.unquote(u.password or '')
+
+print(scheme)
+print(host)
+print(port)
+print(username)
+print(password)
+PY
 }
 
 # --- CLI Layer ---
@@ -390,6 +415,33 @@ _proxy_cli_off() {
 }
 
 # --- GUI Layer (GSettings) ---
+_proxy_gui_apply_ignore_hosts() {
+    local -a entries=()
+    local item escaped
+    for item in "${_proxy_gui_ignore_hosts[@]}"; do
+        escaped=${item//\\/\\\\}
+        escaped=${escaped//\'/\\\'}
+        entries+=("'$escaped'")
+    done
+    local IFS=','
+    gsettings set org.gnome.system.proxy ignore-hosts "[${entries[*]}]" 2>/dev/null
+}
+
+_proxy_gui_clear_http() {
+    gsettings set org.gnome.system.proxy.http host '' 2>/dev/null
+    gsettings set org.gnome.system.proxy.http port 0 2>/dev/null
+    gsettings set org.gnome.system.proxy.https host '' 2>/dev/null
+    gsettings set org.gnome.system.proxy.https port 0 2>/dev/null
+    gsettings set org.gnome.system.proxy.http use-authentication false 2>/dev/null
+    gsettings set org.gnome.system.proxy.http authentication-user '' 2>/dev/null
+    gsettings set org.gnome.system.proxy.http authentication-password '' 2>/dev/null
+}
+
+_proxy_gui_clear_socks() {
+    gsettings set org.gnome.system.proxy.socks host '' 2>/dev/null
+    gsettings set org.gnome.system.proxy.socks port 0 2>/dev/null
+}
+
 _proxy_gui_set() {
     local target="$1"
     if ! command -v gsettings >/dev/null 2>&1; then
@@ -397,29 +449,58 @@ _proxy_gui_set() {
         return 0
     fi
 
-    read -r scheme host port < <(_proxy_parse_url "$target")
-    if [ -z "$host" ] || [ -z "$port" ]; then
+    local -a parsed=()
+    mapfile -t parsed < <(_proxy_parse_url "$target")
+    local scheme="${parsed[0]:-}" host="${parsed[1]:-}" port="${parsed[2]:-}"
+    local username="${parsed[3]:-}" password="${parsed[4]:-}"
+    if [ -z "$host" ] || [ -z "$port" ] || [ "$port" = "0" ]; then
         printf "  ${_proxy_c_red}✗ Failed to parse proxy address for GUI${_proxy_c_reset}\n"
         return 1
     fi
 
     gsettings set org.gnome.system.proxy mode 'manual' 2>/dev/null
-    if echo "$scheme" | grep -q "socks"; then
+    _proxy_gui_apply_ignore_hosts
+
+    if [[ "$scheme" == *socks* ]]; then
+        # Keep SOCKS separate and clear stale HTTP settings: with
+        # use-same-proxy=true GNOME uses the HTTP proxy for every protocol.
+        gsettings set org.gnome.system.proxy use-same-proxy false 2>/dev/null
+        _proxy_gui_clear_http
         gsettings set org.gnome.system.proxy.socks host "$host" 2>/dev/null
         gsettings set org.gnome.system.proxy.socks port "$port" 2>/dev/null
+        if [ -n "$username" ]; then
+            printf "  ${_proxy_c_yellow}! SOCKS credentials are not supported by GSettings; username/password ignored${_proxy_c_reset}\n"
+        fi
         printf "  ${_proxy_c_green}✓ GUI Proxy (GSettings SOCKS) set -> %s:%s${_proxy_c_reset}\n" "$host" "$port"
     else
+        # HTTP/HTTPS mode: use the HTTP proxy for all protocols and remove any
+        # stale SOCKS settings left by a previous invocation.
+        gsettings set org.gnome.system.proxy use-same-proxy true 2>/dev/null
+        _proxy_gui_clear_socks
         gsettings set org.gnome.system.proxy.http host "$host" 2>/dev/null
         gsettings set org.gnome.system.proxy.http port "$port" 2>/dev/null
         gsettings set org.gnome.system.proxy.https host "$host" 2>/dev/null
         gsettings set org.gnome.system.proxy.https port "$port" 2>/dev/null
-        printf "  ${_proxy_c_green}✓ GUI Proxy (GSettings HTTP/HTTPS) set -> %s:%s${_proxy_c_reset}\n" "$host" "$port"
+        if [ -n "$username" ]; then
+            gsettings set org.gnome.system.proxy.http use-authentication true 2>/dev/null
+            gsettings set org.gnome.system.proxy.http authentication-user "$username" 2>/dev/null
+            gsettings set org.gnome.system.proxy.http authentication-password "$password" 2>/dev/null
+            printf "  ${_proxy_c_green}✓ GUI Proxy (GSettings HTTP/HTTPS) set -> %s:%s (auth: %s)${_proxy_c_reset}\n" "$host" "$port" "$username"
+        else
+            gsettings set org.gnome.system.proxy.http use-authentication false 2>/dev/null
+            gsettings set org.gnome.system.proxy.http authentication-user '' 2>/dev/null
+            gsettings set org.gnome.system.proxy.http authentication-password '' 2>/dev/null
+            printf "  ${_proxy_c_green}✓ GUI Proxy (GSettings HTTP/HTTPS) set -> %s:%s${_proxy_c_reset}\n" "$host" "$port"
+        fi
     fi
 }
 
 _proxy_gui_off() {
     if command -v gsettings >/dev/null 2>&1; then
         gsettings set org.gnome.system.proxy mode 'none' 2>/dev/null
+        _proxy_gui_clear_http
+        _proxy_gui_clear_socks
+        gsettings set org.gnome.system.proxy use-same-proxy true 2>/dev/null
         printf "  ${_proxy_c_yellow}✓ GUI Proxy (GSettings) cleared (mode: none)${_proxy_c_reset}\n"
     fi
 }
@@ -996,7 +1077,9 @@ withproxy() {
     fi
 
     local git_ssh_cmd=""
-    read -r w_scheme w_host w_port < <(_proxy_parse_url "$target_p")
+    local -a w_parsed=()
+    mapfile -t w_parsed < <(_proxy_parse_url "$target_p")
+    local w_scheme="${w_parsed[0]:-}" w_host="${w_parsed[1]:-}" w_port="${w_parsed[2]:-}"
     if [ -n "$w_host" ] && [ -n "$w_port" ] && command -v socat >/dev/null 2>&1; then
         local w_socks="SOCKS5"
         if echo "$w_scheme" | grep -q "socks5h"; then
