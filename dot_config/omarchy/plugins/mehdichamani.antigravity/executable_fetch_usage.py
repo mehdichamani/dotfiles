@@ -1,16 +1,32 @@
 #!/usr/bin/env python3
+import fcntl
 import json
 import os
 import re
+import shutil
+import signal
+import socket
 import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 
 CACHE_FILE = Path.home() / ".cache" / "omarchy" / "antigravity_gemini.json"
 CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-CACHE_TTL = 30  # seconds
+LOCK_FILE = CACHE_FILE.with_name("antigravity_usage.lock")
+CACHE_TTL = 120  # seconds; the poller runs every 45s, so this skips most runs
+
+def proxy_is_up(url):
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 8080
+        with socket.create_connection((host, port), timeout=0.4):
+            return True
+    except OSError:
+        return False
 
 def get_proxy_env():
     env = os.environ.copy()
@@ -23,7 +39,13 @@ def get_proxy_env():
             pass
 
     if not target_proxy:
-        target_proxy = "http://localhost:10808"
+        target_proxy = "http://127.0.0.1:10808"
+
+    # Only inject the proxy when it is actually reachable. The old code always
+    # forced localhost:10808, which broke every quota fetch whenever that
+    # proxy was down (VPN/TUN setups route fine without it).
+    if not proxy_is_up(target_proxy):
+        return env
 
     env["http_proxy"] = target_proxy
     env["https_proxy"] = target_proxy
@@ -45,6 +67,60 @@ def read_cache():
     except Exception:
         pass
     return None
+
+def read_cache_any():
+    """Return the last cache entry regardless of age (used when a fetch is busy)."""
+    try:
+        return json.loads(CACHE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+def acquire_lock():
+    """Try to become the only running fetcher.
+
+    A single agy call can take ~10s; without this guard, slow runs overlap and
+    leave several agy/mise process trees alive at once. Returns an open file
+    handle that must stay alive for the duration of the run, or None if another
+    fetch is already in progress.
+    """
+    try:
+        handle = open(LOCK_FILE, "w")
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return handle
+    except OSError:
+        return None
+
+def kill_group(proc):
+    """Kill the whole process group of a timed-out fetch.
+
+    timeout= only kills the direct child (bash/mise); its grandchildren used to
+    survive, get reparented to systemd, and keep holding mise's lockfiles.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.communicate(timeout=5)
+    except Exception:
+        pass
+
+def run_agy(cmd, env, timeout=25):
+    """Run agy in its own session and reap its whole group on timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_group(proc)
+        raise
+    return out, err
 
 def parse_reset_dt(reset_str):
     if not reset_str:
@@ -104,16 +180,17 @@ def format_relative_reset(reset_str):
         return "less than a minute"
 
 def fetch_usage():
-    agy_bin = Path.home() / ".local" / "bin" / "agy"
-    cmd = [str(agy_bin), "-p", "/usage"]
-    if not agy_bin.exists():
-        cmd = ["agy", "-p", "/usage"]
+    agy_bin = shutil.which("agy")
+    if not agy_bin:
+        return {"ok": False, "error": "agy not found on PATH (is mise installed?)", "timestamp": time.time()}
+    cmd = [agy_bin, "-p", "/usage"]
 
     env = get_proxy_env()
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25, env=env)
-        output = proc.stdout
+        output, stderr = run_agy(cmd, env)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "agy timed out", "timestamp": time.time()}
     except Exception as e:
         return {"ok": False, "error": str(e), "timestamp": time.time()}
 
@@ -141,7 +218,7 @@ def fetch_usage():
             weekly_reset = m_wk.group(2).strip()
 
     if five_hour_pct is None and weekly_pct is None:
-        err_msg = proc.stderr.strip() or "No Gemini quota found in output"
+        err_msg = stderr.strip() or "No Gemini quota found in output"
         return {"ok": False, "error": err_msg, "raw": output, "timestamp": time.time()}
 
     min_pct = min(
@@ -176,6 +253,15 @@ def fetch_usage():
 
 def main():
     force = "--force" in sys.argv
+    lock = acquire_lock()
+    if lock is None:
+        cached = read_cache_any()
+        if cached:
+            print(json.dumps(cached))
+        else:
+            print(json.dumps({"ok": False, "error": "usage fetch already running", "timestamp": time.time()}))
+        return
+
     if not force:
         cached = read_cache()
         if cached:
