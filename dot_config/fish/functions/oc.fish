@@ -1,71 +1,32 @@
 # OpenCode server lifecycle helper.
 #
 # The server password lives OUTSIDE the dotfiles repo in
-# ~/.ssh/secrets/opencode.env (mode 0600, synced through the encrypted vault).
-# It is generated on first use and is never written to the command line, so it
-# cannot leak through `ps` / `tmux list-sessions`.
+# ~/.ssh/secrets/opencode.env (mode 0600). This file must exist and contain
+# OPENCODE_PASSWORD=...; `oc` will NOT create it.
 
-function __oc_write_password --description "Persist the OpenCode server password to the vault file"
-    set -l file $argv[1]
-    set -l value $argv[2]
-    set -l dir (path dirname -- $file)
+function __oc_password --description "Read the OpenCode server password from the vault file"
+    set -l file $HOME/.ssh/secrets/opencode.env
 
-    if not test -d "$dir"
-        mkdir -m 700 -p -- "$dir"
-    end
-
-    # Restrict the umask while the secret file is created.
-    set -l old_umask (umask)
-    umask 077
-    printf 'OPENCODE_PASSWORD=%s\n' "$value" >"$file"
-    set -l rc $status
-    umask $old_umask
-
-    chmod 600 -- "$file" 2>/dev/null
-
-    if test $rc -ne 0
-        echo "oc: could not write $file" >&2
+    if not test -f "$file"
+        echo "oc: missing env file: $file" >&2
+        echo "oc: create it (mode 600) with: OPENCODE_PASSWORD=yourpassword" >&2
         return 1
     end
-end
 
-function __oc_password --description "Read (or create) the OpenCode server password"
-    set -l file $HOME/.ssh/secrets/opencode.env
+    # Parse instead of sourcing, so a tampered file cannot execute code.
+    set -l line (string match -r '^OPENCODE_PASSWORD=.*' <"$file" | head -n 1)
     set -l password
-
-    if test -f "$file"
-        # Parse instead of sourcing, so a tampered file cannot execute code.
-        set -l line (string match -r '^OPENCODE_PASSWORD=.*' <"$file" | head -n 1)
-        if test -n "$line"
-            set password (string replace -r '^OPENCODE_PASSWORD=' '' -- "$line")
-            set password (string replace -r '^"(.*)"$' '$1' -- "$password")
-            set password (string replace -r "^'(.*)'\$" '$1' -- "$password")
-            set password (string trim -- "$password")
-        end
-        test (stat -c '%a' "$file" 2>/dev/null) = 600; or chmod 600 -- "$file" 2>/dev/null
+    if test -n "$line"
+        set password (string replace -r '^OPENCODE_PASSWORD=' '' -- "$line")
+        set password (string replace -r '^"(.*)"$' '$1' -- "$password")
+        set password (string replace -r "^'(.*)'\$" '$1' -- "$password")
+        set password (string trim -- "$password")
     end
 
-    if test -z "$password"
-        # Migrate a password that is already exported in the environment.
-        if set -q OPENCODE_PASSWORD; and test -n "$OPENCODE_PASSWORD"
-            set password $OPENCODE_PASSWORD
-        else if set -q OPENCODE_SERVER_PASSWORD; and test -n "$OPENCODE_SERVER_PASSWORD"
-            set password $OPENCODE_SERVER_PASSWORD
-        end
-
-        if test -z "$password"
-            if command -q openssl
-                set password (openssl rand -hex 24)
-            else
-                set password (od -An -N24 -tx1 /dev/urandom | string replace -a ' ' '')
-            end
-        end
-
-        __oc_write_password "$file" "$password"; or return 1
-    end
+    test (stat -c '%a' "$file" 2>/dev/null) = 600; or chmod 600 -- "$file" 2>/dev/null
 
     if test -z "$password"
-        echo "oc: empty password in $file" >&2
+        echo "oc: OPENCODE_PASSWORD is empty/missing in $file" >&2
         return 1
     end
 
@@ -174,6 +135,8 @@ function oc --description "Run a password-protected OpenCode server in a detache
             end
             if test -f "$secret_file"
                 echo "   Secret: $secret_file ("(stat -c '%a' "$secret_file" 2>/dev/null)")"
+            else
+                echo (set_color yellow)"   Secret file missing: $secret_file"(set_color normal)
             end
 
         case attach
@@ -196,7 +159,11 @@ function oc --description "Run a password-protected OpenCode server in a detache
             echo "  attach     Attach to the tmux session"
             echo "  password   Print the server password"
             echo
-            echo "Password file: $secret_file (created with a random value on first use)"
+            echo "Password file: $secret_file"
+            echo "Create it manually (mode 600) with:"
+            echo "  mkdir -m 700 -p ~/.ssh/secrets"
+            echo "  printf 'OPENCODE_PASSWORD=yourpassword\n' > ~/.ssh/secrets/opencode.env"
+            echo "  chmod 600 ~/.ssh/secrets/opencode.env"
 
         case '*'
             echo "oc: unknown command '$cmd' (try: oc help)" >&2
