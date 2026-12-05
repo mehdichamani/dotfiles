@@ -1,0 +1,4 @@
+#!/data/data/com.termux/files/usr/bin/sh
+# بستن کامل Termux (همان کاری که دکمه‌ی Exit در اعلان انجام می‌دهد)
+# همه‌ی سشن‌ها و سرویس Termux متوقف می‌شوند.
+am startservice -n com.termux/com.termux.app.TermuxService -a com.termux.service_stop >/dev/null 2>&1
