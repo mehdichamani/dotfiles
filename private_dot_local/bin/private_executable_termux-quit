@@ -1,4 +1,14 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# بستن کامل Termux (همان کاری که دکمه‌ی Exit در اعلان انجام می‌دهد)
-# همه‌ی سشن‌ها و سرویس Termux متوقف می‌شوند.
-am startservice -n com.termux/com.termux.app.TermuxService -a com.termux.service_stop >/dev/null 2>&1
+# Full quit: release wake lock, kill tmux server + opencode + sshd, then stop Termux service.
+# The destructive part runs in a detached session so this script isn't killed
+# before it finishes (tmux/opencode are this shell's ancestors).
+termux-wake-unlock >/dev/null 2>&1
+
+setsid sh -c '
+  sleep 1
+  termux-wake-unlock >/dev/null 2>&1
+  tmux kill-server >/dev/null 2>&1
+  pkill -x opencode >/dev/null 2>&1
+  pkill -x sshd >/dev/null 2>&1
+  am startservice -n com.termux/com.termux.app.TermuxService -a com.termux.service_stop >/dev/null 2>&1
+' </dev/null >/dev/null 2>&1 &
