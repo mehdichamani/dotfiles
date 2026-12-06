@@ -44,7 +44,7 @@ if [[ -z "$TARGET" ]]; then
     exit 1
 fi
 
-TIMEOUT_SECONDS=45
+TIMEOUT_SECONDS=60
 
 if [[ "$TARGET" == "homepc" ]]; then
     TARGET_LABEL="Home PC"
@@ -212,14 +212,20 @@ wait_for_tinyssh() {
 }
 
 if [[ "$AUTO_UNLOCK" == true ]]; then
-    if [[ ! -f "$KEY_FILE" ]]; then
-        echo -e "${RED}✗ Auto-unlock keyfile not found: ${KEY_FILE}${RESET}"
-        exit 1
-    fi
     wait_for_tinyssh || true
-    echo -e "${CYAN}🔓 Sending LUKS keyfile and booting to desktop (mode 2)...${RESET}"
-    { tr -d '\r\n' < "$KEY_FILE"; printf '\n2\n'; } | ssh -T "$UNLOCK_NODE"
-    exit $?
+    if [[ -f "$KEY_FILE" ]]; then
+        echo -e "${CYAN}🔓 Sending LUKS keyfile and booting to desktop (mode 2)...${RESET}"
+        { tr -d '\r\n' < "$KEY_FILE"; printf '\n2\n'; } | ssh -T "$UNLOCK_NODE"
+        exit $?
+    fi
+
+    echo -e "${YELLOW}⚠ Auto-unlock keyfile not found: ${KEY_FILE}${RESET}"
+    echo -e "${CYAN}🔐 Falling back to password unlock prompt...${RESET}"
+    if command -v fish >/dev/null 2>&1 && fish -c 'functions -q s' >/dev/null 2>&1; then
+        exec fish -c "s $UNLOCK_NODE"
+    else
+        exec ssh "$UNLOCK_NODE"
+    fi
 fi
 
 read -r -p "$(echo -e "${BOLD}${CYAN}🔐 Connect to Early-Boot unlock prompt? [Y/n]: ${RESET}")" CHOICE
