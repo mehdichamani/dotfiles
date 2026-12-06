@@ -1,0 +1,17 @@
+#!/bin/sh
+# Shim: expose Playwright's bundled CLI as `playwright-cli`.
+# `playwright` is managed by mise; the `cli` subcommand exists in Playwright >= 1.59.
+#
+# Playwright hard-codes its ffmpeg binary inside the cache and has no env
+# override for it, so point every installed revision at the system ffmpeg.
+# This keeps video recording working without the bundled copy and re-applies
+# itself automatically after a Playwright upgrade.
+for ffbin in "$HOME"/.cache/ms-playwright/ffmpeg-*/ffmpeg-linux; do
+  [ -e "$ffbin" ] || continue
+  [ -L "$ffbin" ] && continue
+  if [ -x /usr/bin/ffmpeg ]; then
+    rm -f "$ffbin" && ln -s /usr/bin/ffmpeg "$ffbin"
+  fi
+done
+
+exec playwright cli "$@"

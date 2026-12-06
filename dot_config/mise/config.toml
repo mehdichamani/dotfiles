@@ -3,10 +3,12 @@ agy = "latest"
 bun = "latest"
 node = "lts"
 opencode = "latest"
+playwright = "latest"
 pnpm = "latest"
 uv = "latest"
 "npm:cline" = "latest"
 "npm:wrangler" = "latest"
+"npm:@minimax-ai/code" = { version = "latest", minimum_release_age = "0s", allow_builds = "better-sqlite3", lazy = true, lazy_bins = ["mcode"], auto_update = "4h" }
 
 
 [settings]
