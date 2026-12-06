@@ -1,4 +1,4 @@
-# OpenCode server lifecycle helper.
+# OpenCode server lifecycle helper (systemd user service).
 #
 # The server password lives OUTSIDE the dotfiles repo in
 # ~/.ssh/secrets/opencode.env (mode 0600). This file must exist and contain
@@ -33,11 +33,34 @@ function __oc_password --description "Read the OpenCode server password from the
     echo $password
 end
 
-function oc --description "Run a password-protected OpenCode server in a detached tmux session"
-    set -l session oc
+function __oc_wait_ready --description "Wait for the OpenCode web UI to respond"
+    set -l url $argv[1]
+    set -l timeout $argv[2]
+    test -n "$timeout"; or set timeout 30
+
+    for _ in (seq 1 (math "$timeout * 2"))
+        if curl -fsS -o /dev/null "$url" 2>/dev/null
+            return 0
+        end
+        if not systemctl --user is-active --quiet opencode.service
+            echo "oc: service exited during startup:" >&2
+            journalctl --user -u opencode.service -n 20 --no-pager >&2
+            return 1
+        end
+        sleep 0.5
+    end
+
+    echo "oc: service did not become ready at $url" >&2
+    journalctl --user -u opencode.service -n 20 --no-pager >&2
+    return 1
+end
+
+function oc --description "Manage the OpenCode server (systemd user service)"
+    set -l service opencode.service
     set -l secret_file $HOME/.ssh/secrets/opencode.env
     set -l host 0.0.0.0
     set -l port 4096
+    set -l local_url "http://127.0.0.1:$port"
 
     set -l cmd start
     if test (count $argv) -gt 0
@@ -47,104 +70,70 @@ function oc --description "Run a password-protected OpenCode server in a detache
 
     switch $cmd
         case start
-            if not command -q tmux
-                echo "oc: tmux is not installed" >&2
-                return 1
-            end
-
-            set -l opencode_bin (command -v opencode)
-            if test -z "$opencode_bin"
-                echo "oc: opencode is not in PATH" >&2
-                return 1
-            end
-
-            if tmux has-session -t $session 2>/dev/null
-                echo "oc: already running — attach with: tmux attach -t $session"
-                return 1
-            end
-
             __oc_password >/dev/null; or return 1
 
-            if command -q ss
-                set -l listener (ss -ltnpH "sport = :$port" 2>/dev/null | head -n 1)
-                if test -n "$listener"
-                    set -l owner (string match -r 'pid=([0-9]+)' -- $listener)
-                    set -l who ""
-                    if test (count $owner) -gt 1
-                        set who " (pid $owner[2])"
-                    end
-                    echo "oc: port $port is already in use$who" >&2
-                    echo "oc: stop the existing server first, then run 'oc start'" >&2
+            if systemctl --user is-active --quiet $service
+                echo (set_color green)"✔ oc already running"(set_color normal)
+            else
+                if not systemctl --user start $service
+                    echo "oc: failed to start $service" >&2
+                    journalctl --user -u $service -n 20 --no-pager >&2
                     return 1
                 end
-            end
-
-            # The password is read from the vault file by the child process, so
-            # it never appears in any process argument list.
-            set -l bootstrap "set -a; . \"$secret_file\"; set +a; exec \"$opencode_bin\" serve --hostname $host --port $port"
-
-            if not tmux new-session -d -s $session -c "$HOME" -- bash -c $bootstrap
-                echo "oc: failed to create tmux session '$session'" >&2
-                return 1
-            end
-
-            # Give the server a moment to bind, then surface an early crash.
-            sleep 1
-            if not tmux has-session -t $session 2>/dev/null
-                echo "oc: server exited during startup:" >&2
-                tmux capture-pane -p -t $session 2>/dev/null | tail -n 20 >&2
-                return 1
+                __oc_wait_ready $local_url 30; or return 1
+                echo (set_color green)"✔ oc started"(set_color normal)
             end
 
             set -l lan_ip (ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')
-            set -l url "http://"$lan_ip":"$port
-            if test -z "$lan_ip"
-                set url "http://127.0.0.1:$port"
+            set -l url $local_url
+            if test -n "$lan_ip"
+                set url "http://$lan_ip:$port"
             end
 
-            echo (set_color green)"✔ oc started"(set_color normal)
             echo "   URL:      $url"
-            echo "   Local:    http://127.0.0.1:$port"
-            echo "   Attach:   tmux attach -t $session"
+            echo "   Local:    $local_url"
+            echo "   Logs:     journalctl --user -fu $service"
             echo "   Password: oc password  (stored in $secret_file)"
             echo (set_color yellow)"   Note: bound to $host, reachable from your LAN."(set_color normal)
 
         case stop
-            if not tmux has-session -t $session 2>/dev/null
+            if not systemctl --user is-active --quiet $service
                 echo "oc: not running"
                 return 0
             end
-            tmux kill-session -t $session
+            systemctl --user stop $service
             echo "oc: stopped"
 
         case restart
-            if tmux has-session -t $session 2>/dev/null
-                tmux kill-session -t $session
-                sleep 0.5
-            end
-            oc start
-
-        case status
-            if tmux has-session -t $session 2>/dev/null
-                set -l pid (tmux list-panes -t $session -F '#{pane_pid}' | head -n 1)
-                echo (set_color green)"● oc is running"(set_color normal)" (pid $pid, port $port)"
-                echo "   Attach: tmux attach -t $session"
-            else
-                echo (set_color red)"○ oc is not running"(set_color normal)
+            __oc_password >/dev/null; or return 1
+            if not systemctl --user restart $service
+                echo "oc: failed to restart $service" >&2
+                journalctl --user -u $service -n 20 --no-pager >&2
                 return 1
             end
+            __oc_wait_ready $local_url 30; or return 1
+            echo (set_color green)"✔ oc restarted"(set_color normal)
+            echo "   Local:    $local_url"
+
+        case status
+            if systemctl --user is-active --quiet $service
+                set -l pid (systemctl --user show -p MainPID --value $service)
+                echo (set_color green)"● oc is running"(set_color normal)" (pid $pid, port $port)"
+            else
+                echo (set_color red)"○ oc is not running"(set_color normal)
+                systemctl --user status $service --no-pager -n 0 2>/dev/null
+                return 1
+            end
+            echo "   Local:    $local_url"
+            echo "   Logs:     journalctl --user -fu $service"
             if test -f "$secret_file"
                 echo "   Secret: $secret_file ("(stat -c '%a' "$secret_file" 2>/dev/null)")"
             else
                 echo (set_color yellow)"   Secret file missing: $secret_file"(set_color normal)
             end
 
-        case attach
-            if not tmux has-session -t $session 2>/dev/null
-                echo "oc: not running — start it with: oc start" >&2
-                return 1
-            end
-            tmux attach -t $session
+        case attach logs
+            journalctl --user -fu $service
 
         case password
             __oc_password
@@ -152,14 +141,15 @@ function oc --description "Run a password-protected OpenCode server in a detache
         case help --help -h
             echo "Usage: oc [command]"
             echo
-            echo "  start      Start the server detached (default)"
-            echo "  stop       Stop the server"
-            echo "  restart    Restart the server"
-            echo "  status     Show session state"
-            echo "  attach     Attach to the tmux session"
+            echo "  start      Start the service and wait until ready (default)"
+            echo "  stop       Stop the service"
+            echo "  restart    Restart the service"
+            echo "  status     Show service state"
+            echo "  attach     Follow live logs (journalctl -f)"
             echo "  password   Print the server password"
             echo
-            echo "Password file: $secret_file"
+            echo "Service:     $service (systemd --user, no auto-start)"
+            echo "Password:    $secret_file"
             echo "Create it manually (mode 600) with:"
             echo "  mkdir -m 700 -p ~/.ssh/secrets"
             echo "  printf 'OPENCODE_PASSWORD=yourpassword\n' > ~/.ssh/secrets/opencode.env"

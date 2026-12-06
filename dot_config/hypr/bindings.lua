@@ -37,9 +37,9 @@ o.bind("SUPER + SUPER_L", "Omarchy menu", "omarchy-menu toggle", { release = tru
 -- Unbind default SUPER + SPACE from Omarchy menu so Super+Space toggles keyboard layout directly via xkb
 hl.unbind("SUPER + SPACE")
 
--- Antigravity App (with proxy)
+-- OpenCode web (start service + open browser)
 hl.unbind("SUPER + A")
-o.bind("SUPER + A", "Antigravity App", { launch = "withproxy /usr/bin/antigravity" })
+o.bind("SUPER + A", "OpenCode Web", os.getenv("HOME") .. "/.config/scripts/omarchy-opencode-web.sh")
 
 -- Zuno (with proxy)
 hl.unbind("SUPER + M")
