@@ -85,12 +85,7 @@
       "key": "󰋊 disk",
       "keyColor": "green",
       "format": "{name} free {size-free} ({size-percentage})",
-      "folders": [
-        "/mnt/ssd",
-        "/run/media/unreal/TUF_Data",
-        "/run/media/unreal/TUF_Backup",
-        "/run/media/unreal/TUF_Public"
-      ]
+      "hideFolders": ["/efi", "/boot", "/boot/*", "/run/media/*/VTOYEFI*"]
     },
 {{- else if eq $device "work" }}
     {
@@ -98,10 +93,7 @@
       "key": "󰋊 disk",
       "keyColor": "green",
       "format": "{name} free {size-free} ({size-percentage})",
-      "folders": [
-        "/",
-        "/mnt/backup"
-      ]
+      "hideFolders": ["/efi", "/boot", "/boot/*", "/run/media/*/VTOYEFI*"]
     },
 {{- else if eq $device "s24" }}
     {
@@ -109,9 +101,7 @@
       "key": "󰋊 disk",
       "keyColor": "green",
       "format": "{name} free {size-free} ({size-percentage})",
-      "folders": [
-        "/storage/emulated"
-      ]
+      "hideFolders": ["/efi", "/boot", "/boot/*", "/"]
     },
 {{- end }}
     {
