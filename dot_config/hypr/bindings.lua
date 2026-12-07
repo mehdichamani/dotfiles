@@ -37,7 +37,7 @@ o.bind("SUPER + SUPER_L", "Omarchy menu", "omarchy-menu toggle", { release = tru
 -- Unbind default SUPER + SPACE from Omarchy menu so Super+Space toggles keyboard layout directly via xkb
 hl.unbind("SUPER + SPACE")
 
--- OpenCode web (start service + open browser)
+-- OpenCode web (start server + open browser)
 hl.unbind("SUPER + A")
 o.bind("SUPER + A", "OpenCode Web", os.getenv("HOME") .. "/.config/scripts/omarchy-opencode-web.sh")
 

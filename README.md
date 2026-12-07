@@ -65,6 +65,15 @@ A comprehensive proxy controller (`dot_config/scripts/proxy.sh`) supporting CLI,
   - Preserves persistent proxy state in `~/.config/proxy_state`.
   - Running `proxy` without arguments launches an interactive terminal menu.
 
+### 4. 🖥️ `oc` — OpenCode Server (tmux)
+Runs a password-protected OpenCode web server in a detached tmux session, identically on Omarchy and Termux.
+
+- **Commands:** `oc start | stop | restart | status | open | logs | password`
+- **Proxy:** follows the shell environment set by `proxy`/`px`; run `oc restart` after changing the proxy.
+- **Password:** read from `~/.ssh/secrets/opencode.env` (mode 600); `oc` never creates or prints it automatically.
+- **Desktop:** `SUPER + A` starts the server (if needed) and opens the local web UI.
+- **No systemd, no IP/TUN detection, no Termux widget.** One implementation for both devices.
+
 ---
 
 ## 💻 Environment & Architecture
@@ -170,6 +179,15 @@ chezmoi apply
 - **منوی تعاملی و ذخیره وضعیت:**
   - ذخیره وضعیت پایدار در `~/.config/proxy_state`.
   - اجرای دستور `proxy` به تنهایی، منوی متنی تعاملی (TUI) را در اختیارتان می‌گذارد.
+
+### ۴. 🖥️ دستور `oc` — سرور OpenCode (tmux)
+اجرای سرور وب OpenCode همراه با پسورد در یک نشست tmux جدا، به‌صورت یکسان روی Omarchy و Termux.
+
+- **دستورات:** `oc start | stop | restart | status | open | logs | password`
+- **پروکسی:** از محیط شلی که `proxy`/`px` تنظیم کرده تبعیت می‌کند؛ بعد از تغییر پروکسی `oc restart` بزنید.
+- **پسورد:** از `~/.ssh/secrets/opencode.env` (mode 600) خوانده می‌شود؛ `oc` خودش نمی‌سازد و چاپ نمی‌کند.
+- **دسکتاپ:** `SUPER + A` سرور را (در صورت نیاز) بالا می‌آورد و رابط وب لوکال را باز می‌کند.
+- **بدون systemd، بدون تشخیص IP/TUN و بدون ویجت Termux.** یک پیاده‌سازی برای هر دو دستگاه.
 
 ---
 
