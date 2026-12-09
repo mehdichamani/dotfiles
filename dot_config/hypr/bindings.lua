@@ -28,7 +28,10 @@
 -- o.bind("SUPER + H", nil, "voxtype record toggle")
 hl.unbind("SUPER + CTRL + E")
 o.bind("SUPER + PERIOD", "Emojis", "omarchy-shell shell toggle omarchy.emojis")
-o.bind("SUPER + E", "File Manager", "nautilus")
+
+-- File manager on SUPER + E (same as SUPER + SHIFT + F, floats via windows.lua)
+hl.unbind("SUPER + E")
+o.bind("SUPER + E", "File Manager", { omarchy = "files" })
 
 
 -- Open Omarchy menu by pressing Super alone
