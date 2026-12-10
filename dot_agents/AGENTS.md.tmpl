@@ -6,6 +6,8 @@
     - **Python**: Prefer `uv` (`uv run`, uv venv/deps) over pip/virtualenv.
     - **CLI/Cloud**: `agy`, `wrangler`, `codex`, `opencode`.
 - **Network / Metered Data**: Home network (`home`, `s24` on home Wi-Fi) is **metered**; work network is **unlimited**. On metered links, estimate size and **ask before any download >100 MB** (or >500 MB per task). Prefer shallow clones, cached/quantized assets, and offer to defer large downloads to `work`.
+- **WireGuard counts as metered**: `work-500` is reached over WireGuard, not a LAN, even though its IP looks like `192.168.x`. Every byte transferred to/from it crosses the home (metered) link. Always estimate the **whole path** (remote download + transfer across the tunnel) and **ask before moving >100 MB over the tunnel**. Prefer int8/quantized models to halve the bytes. Never start a large download or cross-machine transfer without explicit approval.
+- **Browser**: Use the `browser-headed` skill for any browser work. Always open a **headed** window (`playwright-cli open --headed`) so the user can see and use the same page. Headless is only for agent-side checks the user did not ask to watch. Close a headed browser you opened when the work is done; never close one the user is still using.
 
 
 {{- if eq .chezmoi.os "android" }}
