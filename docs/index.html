@@ -20,6 +20,11 @@
   h1{font-family:var(--mono);font-size:1.6rem;margin:0 0 6px;color:var(--accent);letter-spacing:-.02em}
   p{margin:0 0 26px;color:var(--dim);font-size:15px}
   p b{color:var(--fg);font-weight:600}
+  h2{
+    font-size:.95rem;font-weight:600;margin:42px 0 12px;padding-top:24px;
+    border-top:1px solid var(--border);color:var(--fg);
+  }
+  h2 + p{margin-bottom:18px}
   .cmd{position:relative;margin:0 0 14px}
   .cmd .lbl{
     font:600 11px/1 var(--mono);color:var(--dim);letter-spacing:.06em;
@@ -80,6 +85,43 @@
 
   <div class="note">
     بنر بالا <code>port</code> و <code>token</code> را چاپ می‌کند. <code>Ctrl+C</code> لیسنر و رول فایروال را پاک می‌کند.
+  </div>
+
+  <h2 id="dns">اگه دانلود نشد — DNS فیلتر شده</h2>
+  <p>
+    خطای <code>The remote name could not be resolved</code> یعنی اسم به IP تبدیل نشده؛
+    نه پروکسی، نه فایروال. اول تست کن:
+  </p>
+
+  <div class="cmd">
+    <div class="lbl">تشخیص</div>
+    <button class="copy">copy</button>
+    <pre>Resolve-DnsName raw.githubusercontent.com -Type A -QuickTimeout
+Resolve-DnsName raw.githubusercontent.com -Type A -Server 1.1.1.1</pre>
+  </div>
+
+  <p>
+    اگه اولی <b>خالی</b> بود و دومی IP داد → resolver محلی فیلتر می‌کند. با دسترسی ادمین عوضش کن
+    (اینترفیس فعال خودکار پیدا می‌شود):
+  </p>
+
+  <div class="cmd">
+    <div class="lbl">اصلاح</div>
+    <button class="copy">copy</button>
+    <pre><span class="v">$i</span> = (Get-NetRoute -DestinationPrefix <span class="s">'0.0.0.0/0'</span> | Sort-Object RouteMetric | Select-Object -First 1).InterfaceAlias
+Set-DnsClientServerAddress -InterfaceAlias <span class="v">$i</span> -ServerAddresses 1.1.1.1,8.8.8.8
+Clear-DnsClientCache</pre>
+  </div>
+
+  <div class="cmd">
+    <div class="lbl">برگشت به DHCP</div>
+    <button class="copy">copy</button>
+    <pre>Set-DnsClientServerAddress -InterfaceAlias <span class="v">$i</span> -ResetServerAddresses; Clear-DnsClientCache</pre>
+  </div>
+
+  <div class="note">
+    پایدارتر: DoH ویندوز ۱۱ —
+    <code>netsh dns add encryption server=1.1.1.1 dohtemplate=https://cloudflare-dns.com/dns-query autoupgrade=yes</code>
   </div>
 
   <footer>
