@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>win-access — اتصال سریع شل ویندوز</title>
+<meta name="description" content="Temporary remote PowerShell on any Windows box over the LAN with a single script. One-liners and client snippets.">
+<style>
+  :root{
+    --bg:#0d1117; --bg2:#161b22; --bg3:#21262d; --fg:#e6edf3; --dim:#8b949e;
+    --border:#30363d; --accent:#58a6ff; --green:#3fb950; --yellow:#d29922; --red:#f85149;
+    --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0; background:var(--bg); color:var(--fg);
+    font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI",Vazirmatn,Tahoma,sans-serif;
+  }
+  .wrap{max-width:900px;margin:0 auto;padding:0 20px}
+  header{
+    border-bottom:1px solid var(--border);
+    background:linear-gradient(180deg,#161b22,#0d1117);
+    padding:56px 0 40px;
+  }
+  h1{font-size:2rem;margin:0 0 8px;letter-spacing:-.02em}
+  h1 code{background:none;color:var(--accent);font-size:inherit;padding:0}
+  .lead{color:var(--dim);margin:0 0 22px;font-size:1.05rem}
+  .badges{display:flex;gap:8px;flex-wrap:wrap}
+  .badge{
+    font:600 12px/1 var(--mono); padding:7px 11px; border:1px solid var(--border);
+    border-radius:999px; color:var(--dim); background:var(--bg2);
+  }
+  .badge b{color:var(--green);font-weight:600}
+  nav{
+    position:sticky;top:0;z-index:9;background:rgba(13,17,23,.9);
+    backdrop-filter:blur(10px);border-bottom:1px solid var(--border);
+  }
+  nav .wrap{display:flex;gap:6px;align-items:center;padding:10px 20px;flex-wrap:wrap}
+  nav a{
+    color:var(--dim);text-decoration:none;font-size:14px;padding:6px 10px;border-radius:6px;
+  }
+  nav a:hover{color:var(--fg);background:var(--bg3)}
+  nav .sep{flex:1}
+  nav .lang{color:var(--accent);border:1px solid var(--border)}
+  section{padding:44px 0;border-bottom:1px solid var(--border)}
+  section:last-of-type{border-bottom:0}
+  h2{font-size:1.35rem;margin:0 0 6px;display:flex;align-items:center;gap:10px}
+  h2 .n{
+    font:600 13px/1 var(--mono);color:var(--accent);background:rgba(88,166,255,.12);
+    border:1px solid rgba(88,166,255,.35);border-radius:6px;padding:5px 8px;
+  }
+  h3{font-size:1rem;margin:26px 0 10px;color:var(--fg)}
+  p{color:var(--dim);margin:8px 0 16px}
+  p.note{font-size:14.5px}
+  strong{color:var(--fg);font-weight:600}
+  code{
+    font-family:var(--mono);font-size:.875em;background:var(--bg3);
+    padding:.15em .4em;border-radius:5px;color:#ffa657;
+  }
+  .cmd{position:relative;margin:0 0 16px}
+  .cmd pre{
+    direction:ltr;text-align:left;margin:0;background:var(--bg2);border:1px solid var(--border);
+    border-radius:10px;padding:14px 16px;overflow-x:auto;font-family:var(--mono);
+    font-size:13.5px;line-height:1.65;color:#c9d1d9;
+  }
+  .cmd pre .c{color:#6e7681}
+  .cmd pre .p{color:var(--green)}
+  .cmd pre .s{color:#a5d6ff}
+  .cmd pre .v{color:#ffa657}
+  .copy{
+    position:absolute;top:8px;left:8px;font:600 11px/1 var(--mono);
+    background:var(--bg3);color:var(--dim);border:1px solid var(--border);
+    border-radius:6px;padding:6px 9px;cursor:pointer;opacity:0;transition:.15s;
+  }
+  .cmd:hover .copy{opacity:1}
+  .copy:hover{color:var(--fg);border-color:#484f58}
+  .copy.done{color:var(--green);border-color:rgba(63,185,80,.5)}
+  table{width:100%;border-collapse:collapse;margin:0 0 16px;font-size:14.5px}
+  th,td{text-align:right;padding:9px 12px;border-bottom:1px solid var(--border)}
+  th{color:var(--dim);font-weight:600;font-size:13px;text-transform:uppercase;letter-spacing:.04em}
+  td:first-child{font-family:var(--mono);color:#ffa657;white-space:nowrap;font-size:13px}
+  .callout{
+    border:1px solid var(--border);border-right:3px solid var(--yellow);
+    background:var(--bg2);border-radius:8px;padding:12px 16px;margin:0 0 16px;
+    font-size:14.5px;color:var(--dim);
+  }
+  .callout.warn{border-right-color:var(--red)}
+  .callout b{color:var(--fg)}
+  ol,ul{color:var(--dim);padding-inline-start:22px;margin:0 0 16px}
+  ol li,ul li{margin:6px 0}
+  footer{padding:32px 0 56px;color:var(--dim);font-size:14px}
+  footer a{color:var(--accent);text-decoration:none}
+  footer a:hover{text-decoration:underline}
+  #english{direction:ltr;text-align:left}
+  #english th,#english td{text-align:left}
+  #english .callout{border-right:1px solid var(--border);border-left:3px solid var(--yellow)}
+  #english .callout.warn{border-left-color:var(--red)}
+  #english .copy{left:auto;right:8px}
+  @media (max-width:600px){
+    header{padding:36px 0 28px}
+    h1{font-size:1.5rem}
+    .cmd pre{font-size:12.5px}
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="wrap">
+    <h1><code>win-access.ps1</code></h1>
+    <p class="lead">
+      شل PowerShell موقت روی هر ویندوزی در شبکه محلی — بدون نصب، بدون سرویس، بدون OpenSSH.
+      یک فایل، یک توکن، و تمام.
+    </p>
+    <div class="badges">
+      <span class="badge">Windows 10/11</span>
+      <span class="badge">PowerShell <b>5.1+</b></span>
+      <span class="badge">No admin <b>required</b></span>
+      <span class="badge">LAN only</span>
+      <span class="badge">Zero install</span>
+    </div>
+  </div>
+</header>
+
+<nav>
+  <div class="wrap">
+    <a href="#run">اجرا</a>
+    <a href="#connect">اتصال</a>
+    <a href="#options">پارامترها</a>
+    <a href="#trouble">عیب‌یابی</a>
+    <a href="#cleanup">پاک‌سازی</a>
+    <span class="sep"></span>
+    <a class="lang" href="#english">English</a>
+  </div>
+</nav>
+
+<div class="wrap">
+
+<section id="run">
+  <h2><span class="n">۱</span> دانلود و اجرا روی ویندوز</h2>
+  <p>یک پنجره PowerShell باز کن (ترجیحاً <strong>Run as administrator</strong> تا رول فایروال خودش ساخته و در پایان پاک شود) و دستورها را به ترتیب بزن:</p>
+
+  <div class="cmd">
+    <button class="copy">copy</button>
+    <pre><span class="c"># 1) دانلود اسکریپت</span>
+Invoke-WebRequest -Uri <span class="s">"https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-access.ps1"</span> -OutFile <span class="s">"$HOME\Downloads\win-access.ps1"</span></pre>
+  </div>
+
+  <div class="cmd">
+    <button class="copy">copy</button>
+    <pre><span class="c"># 2) اگر فایل را با مرورگر گرفتی، مهر «از اینترنت آمده» را بردار</span>
+Unblock-File <span class="s">"$HOME\Downloads\win-access.ps1"</span></pre>
+  </div>
+
+  <div class="cmd">
+    <button class="copy">copy</button>
+    <pre><span class="c"># 3) اجرا — بنر address / port / token را چاپ می‌کند</span>
+powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$HOME\Downloads\win-access.ps1"</span></pre>
+  </div>
+
+  <h3>گزینه‌دار: پورت و توکن ثابت</h3>
+  <div class="cmd">
+    <button class="copy">copy</button>
+    <pre>powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$HOME\Downloads\win-access.ps1"</span> <span class="v">-Port 2222 -Token 12345678 -Timeout 300</span></pre>
+  </div>
+
+  <h3>اجرا بدون ذخیره فایل (in-memory)</h3>
+  <div class="cmd">
+    <button class="copy">copy</button>
+    <pre><span class="c"># بدون ذخیره روی دیسک</span>
+<span class="p">iex</span> (<span class="p">irm</span> <span class="s">"https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-access.ps1"</span>)
+
+<span class="c"># با پارامتر</span>
+<span class="p">$u</span>=<span class="s">"https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-access.ps1"</span>
+<span class="p">&amp;</span> ([scriptblock]::Create((<span class="p">irm $u</span>))) <span class="v">-Port 2222 -Token 12345678</span></pre>
+  </div>
+
+  <h3>curl.exe (ویندوز ۱۰/۱۱)</h3>
+  <div class="cmd">
+    <button class="copy">copy</button>
+    <pre>curl.exe -L -o <span class="s">"$HOME\Downloads\win-access.ps1"</span> <span class="s">"https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-access.ps1"</span></pre>
+  </div>
+
+  <div class="callout">
+    <b>نکته:</b> توکن ۸ رقمی هر بار تصادفی ساخته می‌شود، مگر اینکه با <code>-Token</code> بدهی.
+    اگر پورت ۲۲۲۲ اشغال باشد، خودش پورت آزاد بعدی را انتخاب می‌کند.
+  </div>
+</section>
+
+<section id="connect">
+  <h2><span class="n">۲</span> اتصال از لینوکس</h2>
+  <p>یک کلاینت کوچک پایتون (فقط stdlib) که دستور را روی ویندوز اجرا می‌کند:</p>
+
+  <div class="cmd">
+    <button class="copy">copy</button>
+    <pre>python3 - <span class="v">&lt;host&gt; &lt;port&gt; &lt;token&gt;</span> <span class="s">"Get-Process | Select -First 5"</span> <span class="c">&lt;&lt;'PY' ... PY</span></pre>
+  </div>
+
+  <p>یا فایل <code>winrun.py</code> را یک‌بار بساز و بعد فقط صدا بزن:</p>
+  <div class="cmd">
+    <button class="copy">copy</button>
+    <pre><span class="p">cat</span> &gt; /tmp/winrun.py <span class="c">&lt;&lt;'PY'</span>
+import base64, socket, sys
+h, p, t, cmd = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+s = socket.create_connection((h, p), 10); f = s.makefile("rb")
+def send(x): s.sendall((x + "\n").encode())
+def line():
+    r = f.readline()
+    if not r: sys.exit("connection closed")
+    return r.decode().rstrip("\r\n")
+send("AUTH " + t)
+if not line().startswith("OK"): sys.exit("auth failed")
+send("EXEC " + base64.b64encode(cmd.encode()).decode())
+head = line().split(" ")
+out = b"".join(base64.b64decode(line()) for _ in range(int(head[3])))
+sys.stdout.write(out.decode("utf-8", "replace") + "\n")
+send("QUIT"); s.close()
+sys.exit(int(head[1]))
+<span class="c">PY</span></pre>
+  </div>
+
+  <div class="cmd">
+    <button class="copy">copy</button>
+    <pre>python3 /tmp/winrun.py <span class="v">192.168.0.12 2222 12345678</span> <span class="s">"$env:COMPUTERNAME; whoami"</span></pre>
+  </div>
+
+  <div class="callout">
+    <b>حالت بین دستورها ذخیره نمی‌شود.</b> کارهای چندمرحله‌ای را در <strong>یک</strong> <code>EXEC</code> بفرست
+    (با <code>;</code> یا newline) و مسیرهای مطلق بده. خروجی بالای ۴۰۰٬۰۰۰ کاراکتر بریده می‌شود،
+    پس روی خود ویندوز فیلتر کن (<code>-Tail 200</code>).
+  </div>
+</section>
+
+<section id="options">
+  <h2><span class="n">۳</span> پارامترها و پروتکل</h2>
+  <table>
+    <thead><tr><th>پارامتر</th><th>پیش‌فرض</th><th>توضیح</th></tr></thead>
+    <tbody>
+      <tr><td>-Port</td><td>2222</td><td>پورت TCP؛ اگر اشغال باشد ۵۰ پورت بعدی بررسی می‌شود</td></tr>
+      <tr><td>-Token</td><td>تصادفی ۸ رقمی</td><td>رمز مشترک؛ روی شبکهٔ غیرمطمئن بلندتر بده</td></tr>
+      <tr><td>-Timeout</td><td>300</td><td>حداکثر زمان هر دستور (ثانیه)؛ بعد از آن فرزند کشته می‌شود</td></tr>
+    </tbody>
+  </table>
+
+  <p>پروتکل خط‌محور، با base64 برای اینکه متن فارسی سالم بماند:</p>
+  <div class="cmd">
+    <button class="copy">copy</button>
+    <pre>client: AUTH &lt;token&gt;          server: OK &lt;host&gt; &lt;os&gt;  |  DENY
+client: EXEC &lt;b64 script&gt;     server: R &lt;exit&gt; &lt;timeout 0|1&gt; &lt;nchunks&gt;
+                              سپس n خط base64 (تکه‌های ۶۰۰۰ بایتی)
+client: CWD &lt;b64 path&gt; / PWD  server: D &lt;b64 path&gt;  |  E &lt;b64 msg&gt;
+client: PING -&gt; PONG          client: QUIT -&gt; BYE</pre>
+  </div>
+  <p class="note">هم‌زمان فقط یک کلاینت؛ خروجی و خطاها ادغام شده‌اند و کد خروج فرزند برگردانده می‌شود.</p>
+</section>
+
+<section id="trouble">
+  <h2><span class="n">۴</span> عیب‌یابی</h2>
+  <table>
+    <thead><tr><th>نشانه</th><th>علت / راه‌حل</th></tr></thead>
+    <tbody>
+      <tr><td>ping جواب نمی‌دهد</td><td>فایروال ویندوز ICMP را می‌بندد — بی‌خطر است؛ اتصال TCP تست شود</td></tr>
+      <tr><td>connection refused</td><td>فایروال: اسکریپت را elevated اجرا کن یا پروفایل شبکه را Private کن</td></tr>
+      <tr><td>auth failed</td><td>توکن غلط — توکن هر اجرا عوض می‌شود، بنر را دوباره بخوان</td></tr>
+      <tr><td>connection closed</td><td>پنجرهٔ سرور بسته شده؛ دوباره استارت کن</td></tr>
+      <tr><td>need AUTH &lt;token&gt;</td><td>چیز دیگری روی آن پورت نشسته (<code>Get-NetTCPConnection -LocalPort 2222</code>)</td></tr>
+      <tr><td>Defender فایل را حذف کرد</td><td>اسکریپتی که گوش می‌دهد و اجرا می‌کند شبیه بک‌دور است؛ allow کن یا exclusion بگذار</td></tr>
+      <tr><td>خروجی بریده شد</td><td>روی ویندوز محدودش کن (<code>-Tail 200</code>، <code>Select -Last 50</code>)</td></tr>
+    </tbody>
+  </table>
+
+  <h3>لیسنر یتیم (پنجره رفته، پورت باز مانده)</h3>
+  <div class="cmd">
+    <button class="copy">copy</button>
+    <pre>Get-NetTCPConnection -LocalPort 2222 -State Listen | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }</pre>
+  </div>
+</section>
+
+<section id="cleanup">
+  <h2><span class="n">۵</span> پاک‌سازی</h2>
+  <p>در پنجرهٔ ویندوز <kbd>Ctrl+C</kbd> بزن: لیسنر می‌ایستد و رول فایروال <code>win-access-temp-&lt;port&gt;</code> پاک می‌شود. اگر فایل را موقت کپی کرده بودی، پاکش کن.</p>
+  <div class="callout warn">
+    <b>امنیت:</b> ترافیک روی LAN بدون رمزنگاری است و توکن ۸ رقمی تنها احراز هویت است — روی شبکهٔ شلوغ
+    قابل brute-force است. کارت که تمام شد لیسنر را ببند، یا <code>-Token</code> بلند بده.
+  </div>
+
+  <h3>جایگزین: OpenSSH دائم (فقط وقتی ادمین هستی و شل پایدار می‌خواهی)</h3>
+  <div class="cmd">
+    <button class="copy">copy</button>
+    <pre>Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+Set-Service sshd -StartupType Automatic; Start-Service sshd
+New-NetFirewallRule -Name sshd -DisplayName <span class="s">'OpenSSH Server'</span> -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22</pre>
+  </div>
+</section>
+
+</div>
+
+<section id="english">
+  <div class="wrap">
+    <h2><span class="n">EN</span> Quick start</h2>
+    <p>Temporary remote PowerShell on any Windows 10/11 box over the LAN. Single file, no install, no service, no OpenSSH. Admin is only used to add and remove one firewall rule.</p>
+
+    <h3>1. Download and run (elevated PowerShell preferred)</h3>
+    <div class="cmd">
+      <button class="copy">copy</button>
+      <pre>Invoke-WebRequest -Uri <span class="s">"https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-access.ps1"</span> -OutFile <span class="s">"$HOME\Downloads\win-access.ps1"</span>
+Unblock-File <span class="s">"$HOME\Downloads\win-access.ps1"</span>
+powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$HOME\Downloads\win-access.ps1"</span></pre>
+    </div>
+
+    <h3>2. Run with fixed port and token</h3>
+    <div class="cmd">
+      <button class="copy">copy</button>
+      <pre>powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$HOME\Downloads\win-access.ps1"</span> <span class="v">-Port 2222 -Token 12345678 -Timeout 300</span></pre>
+    </div>
+
+    <h3>3. Connect from Linux</h3>
+    <div class="cmd">
+      <button class="copy">copy</button>
+      <pre>python3 /tmp/winrun.py <span class="v">192.168.0.12 2222 12345678</span> <span class="s">"Get-Process | Select -First 5"</span></pre>
+    </div>
+
+    <h3>Options</h3>
+    <table>
+      <thead><tr><th>Option</th><th>Default</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td>-Port</td><td>2222</td><td>TCP port; the next free one is picked if busy</td></tr>
+        <tr><td>-Token</td><td>random 8 digits</td><td>Shared secret; use longer on untrusted LANs</td></tr>
+        <tr><td>-Timeout</td><td>300</td><td>Per-command timeout in seconds</td></tr>
+      </tbody>
+    </table>
+
+    <div class="callout warn">
+      <b>Security:</b> plaintext on the LAN and an 8-digit token is the only auth. Stop the listener as soon
+      as you are done — <kbd>Ctrl+C</kbd> removes the <code>win-access-temp-&lt;port&gt;</code> firewall rule.
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <p>
+      اسکریپت: <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-access.ps1">dot_config/scripts/win-access.ps1</a>
+      &nbsp;·&nbsp;
+      مخزن: <a href="https://github.com/mehdichamani/dotfiles">mehdichamani/dotfiles</a>
+    </p>
+  </div>
+</footer>
+
+<script>
+document.querySelectorAll('.copy').forEach(function (btn) {
+  btn.addEventListener('click', function () {
+    var pre = btn.parentElement.querySelector('pre');
+    var text = pre.innerText;
+    var done = function () {
+      btn.textContent = 'copied';
+      btn.classList.add('done');
+      setTimeout(function () { btn.textContent = 'copy'; btn.classList.remove('done'); }, 1400);
+    };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(done);
+    } else {
+      var ta = document.createElement('textarea');
+      ta.value = text; document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); document.body.removeChild(ta); done();
+    }
+  });
+});
+document.querySelectorAll('pre').forEach(function (pre) {
+  pre.addEventListener('click', function () {
+    var b = pre.parentElement.querySelector('.copy');
+    if (b) b.click();
+  });
+});
+</script>
+</body>
+</html>

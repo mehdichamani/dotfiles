@@ -74,6 +74,13 @@ Runs a password-protected OpenCode web server in a detached tmux session, identi
 - **Desktop:** `SUPER + A` starts the server (if needed) and opens the local web UI.
 - **No systemd, no IP/TUN detection, no Termux widget.** One implementation for both devices.
 
+### 5. 🪟 `win-access` — Temporary Windows Shell over LAN
+Single-file PowerShell listener (`dot_config/scripts/win-access.ps1`) that gives you a remote
+PowerShell on any Windows 10/11 box with no install, no service and no OpenSSH. Token-authenticated,
+one client at a time, and the firewall rule is removed on exit.
+
+📖 **[Quick-connect guide → https://mehdichamani.github.io/dotfiles/](https://mehdichamani.github.io/dotfiles/)**
+
 ---
 
 ## 💻 Environment & Architecture
@@ -188,6 +195,13 @@ chezmoi apply
 - **پسورد:** از `~/.ssh/secrets/opencode.env` (mode 600) خوانده می‌شود؛ `oc` خودش نمی‌سازد و چاپ نمی‌کند.
 - **دسکتاپ:** `SUPER + A` سرور را (در صورت نیاز) بالا می‌آورد و رابط وب لوکال را باز می‌کند.
 - **بدون systemd، بدون تشخیص IP/TUN و بدون ویجت Termux.** یک پیاده‌سازی برای هر دو دستگاه.
+
+### ۵. 🪟 `win-access` — شل موقت ویندوز روی شبکه محلی
+لیسنر تک‌فایلی PowerShell (`dot_config/scripts/win-access.ps1`) که روی هر ویندوز ۱۰/۱۱ بدون نصب،
+بدون سرویس و بدون OpenSSH یک شل PowerShell راه‌دور می‌دهد. با توکن احراز هویت می‌کند، هم‌زمان یک
+کلاینت می‌پذیرد و رول فایروال را در پایان پاک می‌کند.
+
+📖 **[راهنمای اتصال سریع ← https://mehdichamani.github.io/dotfiles/](https://mehdichamani.github.io/dotfiles/)**
 
 ---
 
