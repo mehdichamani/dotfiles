@@ -272,7 +272,27 @@ banner_stage() {
 }
 
 on_target_lan() {
-    ip -4 -o addr show scope global 2>/dev/null | grep -qF "inet ${LAN_PREFIX}"
+    # Primary: netlink-based address listing (Linux / desktops).
+    if ip -4 -o addr show scope global 2>/dev/null | grep -qF "inet ${LAN_PREFIX}"; then
+        return 0
+    fi
+    # Fallback: Android/Termux denies netlink to unprivileged users, so ask the
+    # kernel which local address would be used to reach the target LAN.
+    python3 - "$LAN_PREFIX" <<'PY' 2>/dev/null
+import socket
+import sys
+
+prefix = sys.argv[1]
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+try:
+    sock.connect((prefix + "1", 9))
+    local_ip = sock.getsockname()[0]
+except OSError:
+    sys.exit(1)
+finally:
+    sock.close()
+sys.exit(0 if local_ip.startswith(prefix) else 1)
+PY
 }
 
 unlock_via_ip() {
