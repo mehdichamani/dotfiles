@@ -369,40 +369,40 @@ home_flow() {
         elif ping_ok "$HOME_WG_GW"; then
             mode="wg-jump"
         else
-            die "مودم خانه در LAN پیدا نشد (${HOME_MODEM_LAN_IP}) و WireGuard هم وصل نیست (${HOME_WG_GW})."
+            die "Home modem not found on the LAN (${HOME_MODEM_LAN_IP}) and WireGuard is not connected (${HOME_WG_GW})."
         fi
     elif ping_ok "$HOME_WG_GW"; then
         mode="wg-jump"
     else
-        die "WireGuard خانه وصل نیست (${HOME_WG_GW} پاسخ نمی‌دهد). ابتدا اتصال wg-home را فعال کن."
+        die "Home WireGuard is not connected (${HOME_WG_GW} does not respond). Bring up wg-home first."
     fi
 
     if [[ "$mode" == "wg-jump" ]] && ! ssh_ok "$HOME_MODEM_WG_HOST"; then
-        die "مودم خانه از طریق WireGuard در دسترس نیست (${HOME_MODEM_WG_HOST} / ${HOME_MODEM_WG_IP})."
+        die "Home modem is unreachable over WireGuard (${HOME_MODEM_WG_HOST} / ${HOME_MODEM_WG_IP})."
     fi
 
     if [[ "$mode" == "lan" ]]; then
-        log_info "مسیر: LAN خانه (مودم ${HOME_MODEM_LAN_IP} در دسترس است)"
+        log_info "Path: home LAN (modem ${HOME_MODEM_LAN_IP} reachable)"
     else
-        log_info "مسیر: WireGuard → ${HOME_MODEM_WG_HOST} → jump به tinyssh"
+        log_info "Path: WireGuard -> ${HOME_MODEM_WG_HOST} -> jump to tinyssh"
     fi
 
-    echo -ne "${GRAY}[*] بررسی وضعیت ${TARGET_LABEL}... ${RESET}"
+    echo -ne "${GRAY}[*] Checking ${TARGET_LABEL} state... ${RESET}"
     home_detect "$mode"
     case "$H_STATE" in
         ONLINE)
             echo -e "${GREEN}${BOLD}ONLINE${RESET} ${GRAY}(${H_IP})${RESET}"
-            log_ok "سیستم روشن است و OS بالا آمده."
-            log_info "برای اتصال: s home"
+            log_ok "System is up and the OS has booted."
+            log_info "To connect: s home"
             exit 0
             ;;
         UNLOCK_READY)
             echo -e "${YELLOW}${BOLD}EARLY-BOOT${RESET} ${GRAY}(${H_IP})${RESET}"
-            log_ok "سیستم در مرحله early-boot (tinyssh) است."
+            log_ok "System is in early-boot (tinyssh)."
             ;;
         AMBIGUOUS)
             echo -e "${YELLOW}${BOLD}REACHABLE${RESET} ${GRAY}(${H_IP})${RESET}"
-            log_warn "پورت آنلاک باز است ولی نوع سرور مشخص نشد؛ تلاش unlock انجام می‌شود."
+            log_warn "Unlock port is open but the server type is unclear; attempting unlock anyway."
             ;;
         *)
             echo -e "${YELLOW}OFFLINE${RESET}"
@@ -413,26 +413,26 @@ home_flow() {
     limit="$READY_TIMEOUT"
     if [[ "$H_STATE" == "OFFLINE" ]]; then
         limit="$WAKE_TIMEOUT"
-        echo -e "\n${BOLD}[1/2] ارسال Magic Packet...${RESET}"
+        echo -e "\n${BOLD}[1/2] Sending Magic Packet...${RESET}"
 
         if [[ "$mode" == "lan" ]]; then
             log_step "broadcast L2 (${BROADCAST_IP})"
             send_local_broadcast_magic_packet "$TARGET_MAC" "$BROADCAST_IP"
             ssh_run "$HOME_MODEM_LAN_HOST" /usr/bin/wake >/dev/null 2>&1 \
-                || log_warn "دستور wake از ${HOME_MODEM_LAN_HOST} اجرا نشد؛ broadcast محلی ارسال شد."
+                || log_warn "Wake command via ${HOME_MODEM_LAN_HOST} failed; local broadcast was sent."
         else
-            log_step "wake از طریق ${HOME_MODEM_WG_HOST}"
+            log_step "wake via ${HOME_MODEM_WG_HOST}"
             ssh_run "$HOME_MODEM_WG_HOST" /usr/bin/wake >/dev/null 2>&1 \
-                || die "ارسال WoL از طریق مودم ناموفق بود (${HOME_MODEM_WG_HOST})."
+                || die "Failed to send WoL through the modem (${HOME_MODEM_WG_HOST})."
         fi
-        log_ok "WoL ارسال شد."
+        log_ok "WoL sent."
     fi
 
     # --- wait ---------------------------------------------------------------
     if [[ "$H_STATE" != "OFFLINE" ]]; then
         H_STATE="UNLOCK_READY"
     else
-        echo -e "\n${BOLD}[2/2] انتظار برای endpoint آنلاک (port ${UNLOCK_PORT})...${RESET}"
+        echo -e "\n${BOLD}[2/2] Waiting for the unlock endpoint (port ${UNLOCK_PORT})...${RESET}"
         local spinner=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
         local start
         start=$(date +%s)
@@ -448,8 +448,8 @@ home_flow() {
             case "$H_STATE" in
                 ONLINE)
                     echo ""
-                    log_ok "سیستم به OS بوت شد (${elapsed}s)."
-                    log_info "برای اتصال: s home"
+                    log_ok "System booted to the OS (${elapsed}s)."
+                    log_info "To connect: s home"
                     exit 0
                     ;;
                 UNLOCK_READY)
@@ -462,20 +462,20 @@ home_flow() {
 
         if [[ "$H_STATE" != "UNLOCK_READY" ]]; then
             echo ""
-            log_err "سیستم در ${limit} ثانیه به مرحله unlock نرسید."
+            log_err "System did not reach the unlock stage within ${limit}s."
             if [[ "$mode" == "wg-jump" ]]; then
-                log_info "مودم در دسترس بود؛ بررسی کن که WoL واقعاً ارسال شده و PC بوت می‌شود."
+                log_info "Modem was reachable; verify the WoL packet was actually sent and the PC boots."
             fi
             exit 1
         fi
     fi
 
-    log_ok "endpoint آنلاک آماده است${H_IP:+ ($H_IP)}."
+    log_ok "Unlock endpoint ready${H_IP:+ ($H_IP)}."
 
     # --- manual mode --------------------------------------------------------
     if [[ "$AUTO_UNLOCK" != true ]]; then
         local choice
-        read -r -p "$(echo -e "${BOLD}${CYAN}اتصال به prompt آنلاک؟ [Y/n]: ${RESET}")" choice
+        read -r -p "$(echo -e "${BOLD}${CYAN}Connect to the unlock prompt? [Y/n]: ${RESET}")" choice
         [[ "$choice" =~ ^[Nn]$ ]] && exit 0
         if [[ "$mode" == "lan" ]]; then
             connect_interactive "$UNLOCK_HOST"
@@ -489,8 +489,8 @@ home_flow() {
     key_file="$HOME/.ssh/secrets/${UNLOCK_KEY_ID}.key"
     echo ""
     if [[ ! -f "$key_file" ]]; then
-        log_warn "فایل کلید پیدا نشد: ${key_file}"
-        log_info "fallback به ورود دستی رمز."
+        log_warn "Keyfile not found: ${key_file}"
+        log_info "Falling back to manual password login."
         if [[ "$mode" == "lan" ]]; then
             connect_interactive "$UNLOCK_HOST"
         else
@@ -499,7 +499,7 @@ home_flow() {
         exit $?
     fi
 
-    echo -e "${CYAN}🔓 ارسال keyfile و بوت به دسکتاپ (mode 2)...${RESET}"
+    echo -e "${CYAN}🔓 Sending keyfile and booting to desktop (mode 2)...${RESET}"
     if [[ "$mode" == "lan" ]]; then
         send_keyfile "$UNLOCK_HOST" "" "$key_file"
     else
@@ -508,7 +508,7 @@ home_flow() {
     rc=$?
 
     if (( rc == 0 )); then
-        log_ok "آنلاک با موفقیت ارسال شد."
+        log_ok "Unlock sent successfully."
         exit 0
     fi
 
@@ -519,14 +519,14 @@ home_flow() {
     fi
 
     if [[ "$stage" == "OS" ]]; then
-        log_ok "سیستم از قبل بوت شده است (OpenSSH)."
-        log_info "برای اتصال: s home"
+        log_ok "System is already booted (OpenSSH)."
+        log_info "To connect: s home"
         exit 0
     fi
 
-    log_err "آنلاک ناموفق بود (exit ${rc})."
+    log_err "Unlock failed (exit ${rc})."
     if [[ "$mode" == "wg-jump" ]]; then
-        log_info "مسیر jump به tinyssh برقرار نشد یا کلید پذیرفته نشد."
+        log_info "The jump path to tinyssh failed, or the key was rejected."
     fi
     exit "$rc"
 }
@@ -582,19 +582,19 @@ work_flow() {
 
     if on_target_lan; then
         mode="lan"
-        log_info "مسیر: LAN محل کار (${LAN_PREFIX}x)"
+        log_info "Path: work LAN (${LAN_PREFIX}x)"
     else
         mode="remote"
-        log_info "مسیر: بیرون از LAN محل کار (WAN)"
+        log_info "Path: outside the work LAN (WAN)"
     fi
 
-    echo -ne "${GRAY}[*] بررسی وضعیت ${TARGET_LABEL}... ${RESET}"
+    echo -ne "${GRAY}[*] Checking ${TARGET_LABEL} state... ${RESET}"
     work_detect "$mode"
     case "$W_STATE" in
         ONLINE)
             echo -e "${GREEN}${BOLD}ONLINE${RESET} ${GRAY}(${W_IP})${RESET}"
-            log_ok "سیستم روشن است و OS بالا آمده."
-            log_info "برای اتصال: s work"
+            log_ok "System is up and the OS has booted."
+            log_info "To connect: s work"
             exit 0
             ;;
         REACHABLE)
@@ -609,7 +609,7 @@ work_flow() {
     limit="$READY_TIMEOUT"
     if [[ "$W_STATE" == "OFFLINE" ]]; then
         limit="$WAKE_TIMEOUT"
-        echo -e "\n${BOLD}[1/2] ارسال Magic Packet...${RESET}"
+        echo -e "\n${BOLD}[1/2] Sending Magic Packet...${RESET}"
         local router_ok=0
         local node
 
@@ -619,7 +619,7 @@ work_flow() {
         fi
 
         for node in "${WAKE_ROUTERS[@]}"; do
-            log_step "wake از طریق ${node}"
+            log_step "wake via ${node}"
             if run_s "$node" "wake-workpc" >/dev/null 2>&1; then
                 router_ok=1
             fi
@@ -627,17 +627,17 @@ work_flow() {
 
         if (( ! router_ok )); then
             if [[ "$mode" == "remote" ]]; then
-                die "هیچ روتر work در دسترس نبود (router-mastermind/router-pishgaman). اتصال WAN/VPN را بررسی کن."
+                die "No work router was reachable (router-mastermind/router-pishgaman). Check the WAN/VPN connection."
             fi
-            log_warn "هیچ روتری فرمان wake را تأیید نکرد؛ broadcast محلی ارسال شد."
+            log_warn "No router confirmed the wake command; local broadcast was sent."
         else
-            log_ok "WoL ارسال شد."
+            log_ok "WoL sent."
         fi
     fi
 
     # --- wait ---------------------------------------------------------------
     if [[ "$W_STATE" == "OFFLINE" ]]; then
-        echo -e "\n${BOLD}[2/2] انتظار برای endpoint آنلاک (port ${UNLOCK_PORT})...${RESET}"
+        echo -e "\n${BOLD}[2/2] Waiting for the unlock endpoint (port ${UNLOCK_PORT})...${RESET}"
         local spinner=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
         local start
         start=$(date +%s)
@@ -653,8 +653,8 @@ work_flow() {
             case "$W_STATE" in
                 ONLINE)
                     echo ""
-                    log_ok "سیستم به OS بوت شد (${elapsed}s)."
-                    log_info "برای اتصال: s work"
+                    log_ok "System booted to the OS (${elapsed}s)."
+                    log_info "To connect: s work"
                     exit 0
                     ;;
                 REACHABLE)
@@ -667,20 +667,20 @@ work_flow() {
 
         if [[ "$W_STATE" == "OFFLINE" ]]; then
             echo ""
-            log_err "سیستم در ${limit} ثانیه در دسترس نشد."
+            log_err "System did not become reachable within ${limit}s."
             if [[ "$mode" == "remote" ]]; then
-                log_info "unlock بیرونی کار به port-forward پورت ${UNLOCK_PORT} روی WAN یا VPN نیاز دارد."
+                log_info "Remote work unlock needs a port-forward for port ${UNLOCK_PORT} on the WAN, or a VPN."
             fi
             exit 1
         fi
     fi
 
-    log_ok "endpoint آنلاک آماده است${W_IP:+ ($W_IP)}."
+    log_ok "Unlock endpoint ready${W_IP:+ ($W_IP)}."
 
     # --- manual mode --------------------------------------------------------
     if [[ "$AUTO_UNLOCK" != true ]]; then
         local choice
-        read -r -p "$(echo -e "${BOLD}${CYAN}اتصال به prompt آنلاک؟ [Y/n]: ${RESET}")" choice
+        read -r -p "$(echo -e "${BOLD}${CYAN}Connect to the unlock prompt? [Y/n]: ${RESET}")" choice
         [[ "$choice" =~ ^[Nn]$ ]] && exit 0
         if [[ "$mode" == "lan" ]]; then
             connect_interactive "$UNLOCK_HOST"
@@ -694,8 +694,8 @@ work_flow() {
     key_file="$HOME/.ssh/secrets/${UNLOCK_KEY_ID}.key"
     echo ""
     if [[ ! -f "$key_file" ]]; then
-        log_warn "فایل کلید پیدا نشد: ${key_file}"
-        log_info "fallback به ورود دستی رمز."
+        log_warn "Keyfile not found: ${key_file}"
+        log_info "Falling back to manual password login."
         if [[ "$mode" == "lan" ]]; then
             connect_interactive "$UNLOCK_HOST"
         else
@@ -704,7 +704,7 @@ work_flow() {
         exit $?
     fi
 
-    echo -e "${CYAN}🔓 ارسال keyfile و بوت به دسکتاپ (mode 2)...${RESET}"
+    echo -e "${CYAN}🔓 Sending keyfile and booting to desktop (mode 2)...${RESET}"
     if [[ "$mode" == "lan" ]]; then
         send_keyfile "$UNLOCK_HOST" "" "$key_file"
     else
@@ -713,14 +713,14 @@ work_flow() {
     rc=$?
 
     if (( rc == 0 )); then
-        log_ok "آنلاک با موفقیت ارسال شد."
+        log_ok "Unlock sent successfully."
         exit 0
     fi
 
-    log_err "آنلاک ناموفق بود (exit ${rc})."
+    log_err "Unlock failed (exit ${rc})."
     if [[ "$mode" == "remote" ]]; then
-        log_info "unlock بیرونی کار به port-forward پورت ${UNLOCK_PORT} روی WAN یا VPN نیاز دارد."
-        log_info "Tailscale از wk حذف شده؛ برای مسیر TS از hostهای دستی SSH استفاده کن."
+        log_info "Remote work unlock needs a port-forward for port ${UNLOCK_PORT} on the WAN, or a VPN."
+        log_info "Tailscale was removed from wk; use the manual SSH hosts for the TS path."
     fi
     exit "$rc"
 }
