@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>win-access — اتصال سریع</title>
-<meta name="description" content="سه دستور برای گرفتن شل PowerShell موقت روی ویندوز از داخل شبکه محلی.">
+<title>win-access + win-ssh — اتصال سریع</title>
+<meta name="description" content="سه دستور برای شل PowerShell موقت روی ویندوز، و یک قدم اضافه برای SSH واقعی و انتقال فایل روی شبکه محلی.">
 <style>
   :root{
     --bg:#0d1117; --bg2:#161b22; --bg3:#21262d; --fg:#e6edf3; --dim:#8b949e;
@@ -63,7 +63,7 @@
 <div class="wrap">
 
   <h1>win-access.ps1</h1>
-  <p>شل PowerShell موقت روی ویندوز، از داخل شبکه محلی. <b>سه دستور</b> و تمام.</p>
+  <p>شل PowerShell موقت روی ویندوز، از داخل شبکه محلی. <b>سه دستور</b> برای شروع، و اگر فایل سنگین داشتی یک قدم بیشتر تا SSH واقعی.</p>
 
   <div class="cmd">
     <div class="lbl">۱ — دانلود</div>
@@ -80,11 +80,55 @@
   <div class="cmd">
     <div class="lbl">۳ — اجرا</div>
     <button class="copy">copy</button>
-    <pre>powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$HOME\Downloads\win-access.ps1"</span> <span class="v">-Port 2222 -Token 12345678</span></pre>
+    <pre>powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$HOME\Downloads\win-access.ps1"</span> <span class="v">-Life 30</span></pre>
   </div>
 
   <div class="note">
-    بنر بالا <code>port</code> و <code>token</code> را چاپ می‌کند. <code>Ctrl+C</code> لیسنر و رول فایروال را پاک می‌کند.
+    بنر بالا <code>elevation</code>، <code>address</code>، <code>port</code> و <code>token</code> را چاپ می‌کند؛
+    توکن هر اجرا ۸ رقم تصادفی است (با <code>-Token</code> می‌توانی ثابتش کنی، ولی بهتر است نکنی).
+    <code>-Life 30</code> یعنی بعد از ۳۰ دقیقه خودش خاموش می‌شود؛ <code>Ctrl+C</code> هم لیسنر و رول فایروال را پاک می‌کند.
+  </div>
+
+  <h2 id="ssh">فایل سنگین یا شل واقعی؟ برو روی SSH</h2>
+  <p>
+    کانال <code>win-access</code> برای چند کیلوبایت خوب است، ولی برای <code>scp</code>، تونل و شل تعاملی
+    کند و محدود است. <code>win-ssh.ps1</code> همان ویندوز را موقتاً سرور SSH می‌کند: در تست واقعی
+    <b>۹۱MB/s آپلود و ۱۰۲MB/s دانلود</b> روی شبکهٔ گیگابیتی.
+  </p>
+
+  <div class="cmd">
+    <div class="lbl">۱ — روی لینوکس: کلید یک‌بارمصرف</div>
+    <button class="copy">copy</button>
+    <pre>ssh-keygen -q -t ed25519 -f /tmp/wa-session -N <span class="s">''</span> -C wa-session
+cat /tmp/wa-session.pub   <span class="c"># این یک خط را روی ویندوز لازم داری</span></pre>
+  </div>
+
+  <div class="cmd">
+    <div class="lbl">۲ — روی ویندوز: اسکریپت + باینری</div>
+    <button class="copy">copy</button>
+    <pre><span class="v">$d</span> = <span class="s">"$env:USERPROFILE\Desktop\wa"</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force
+iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-ssh.ps1 -OutFile <span class="s">"$d\win-ssh.ps1"</span>
+iwr https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-Win64.zip -OutFile <span class="s">"$d\OpenSSH-Win64.zip"</span>
+<span class="c"># کلید عمومی را در $d\session.pub ذخیره کن (همان یک خط)</span></pre>
+  </div>
+
+  <div class="cmd">
+    <div class="lbl">۳ — ویندوز، PowerShell با دسترسی ادمین</div>
+    <button class="copy">copy</button>
+    <pre>powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$env:USERPROFILE\Desktop\wa\win-ssh.ps1"</span> <span class="v">-Port 2222 -LifeMinutes 30</span></pre>
+  </div>
+
+  <div class="cmd">
+    <div class="lbl">۴ — از لینوکس وصل شو</div>
+    <button class="copy">copy</button>
+    <pre>ssh -i /tmp/wa-session -p 2222 &lt;user&gt;@&lt;ip&gt;
+scp -i /tmp/wa-session -P 2222 ./file &lt;user&gt;@&lt;ip&gt;:C:/Users/&lt;user&gt;/</pre>
+  </div>
+
+  <div class="note">
+    در پایان، خودش <code>sshd</code> را می‌خواباند، رول فایروال را حذف می‌کند، خط کلید را پاک می‌کند و
+    پوستهٔ پیش‌فرض ویندوز را برمی‌گرداند. کلید خصوصی هیچ‌وقت از لینوکس خارج نمی‌شود و کاربر ویندوز باید
+    Administrator باشد. اگر کلاینت در ساب‌نت دیگری است: <code>-RemoteAddress 10.0.0.0/8</code>.
   </div>
 
   <h2 id="dns">اگه دانلود نشد — DNS فیلتر شده</h2>
@@ -127,7 +171,9 @@ Clear-DnsClientCache</pre>
   <footer>
     <a href="https://mehdichamani.github.io/">← همهٔ ابزارها</a>
     &nbsp;·&nbsp;
-    <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-access.ps1">سورس اسکریپت</a>
+    <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-access.ps1">سورس win-access</a>
+    &nbsp;·&nbsp;
+    <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-ssh.ps1">سورس win-ssh</a>
   </footer>
 
 </div>

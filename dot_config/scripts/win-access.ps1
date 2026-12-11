@@ -14,14 +14,21 @@
     -Port 2222      TCP port (a free one is picked if busy)
     -Token 12345678 shared secret, 8 digits by default
     -Timeout 300    per-command timeout in seconds
+    -Life 30        stop by itself after N minutes (0 = until Ctrl+C)
+    -Idle 120       drop a client that sends nothing for N seconds
 
-  Stop with Ctrl+C. The inbound firewall rule is removed on exit.
+  Stop with Ctrl+C. The inbound firewall rule is removed on exit, and rules
+  left behind by a crashed run are purged on the next start (they all carry
+  the group name "win-access").
 #>
 [CmdletBinding()]
 param(
   [int]$Port = 2222,
   [string]$Token = '',
-  [int]$Timeout = 300
+  [int]$Timeout = 300,
+  [int]$Life = 0,
+  [int]$Idle = 120,
+  [string]$Group = 'win-access'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -185,15 +192,56 @@ if (-not (Test-PortFree $Port)) { $Port = Get-FreePort $Port }
 
 $RuleName = "win-access-temp-$Port"
 $ruleAdded = $false
+$fwMode = 'none'
+
+function Remove-WaRules {
+  param([string]$Keep = '')
+  if (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue) {
+    try {
+      $rules = @(Get-NetFirewallRule -Group $Group -ErrorAction SilentlyContinue)
+      if ($Keep) { $rules = @($rules | Where-Object { $_.DisplayName -ne $Keep }) }
+      $rules | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+    } catch { }
+  } else {
+    try { & netsh advfirewall firewall delete rule name=all group=$Group | Out-Null } catch { }
+  }
+}
+
+function Remove-WaRule {
+  param([string]$Name)
+  if (Get-Command Remove-NetFirewallRule -ErrorAction SilentlyContinue) {
+    try { Get-NetFirewallRule -DisplayName $Name -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue } catch { }
+  } else {
+    try { & netsh advfirewall firewall delete rule name=$Name | Out-Null } catch { }
+  }
+}
+
 if ($isAdmin) {
-  try {
-    if (-not (Get-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue)) {
-      New-NetFirewallRule -DisplayName $RuleName -Direction Inbound -Action Allow `
+  # A crashed run leaves its rule behind; clear the group, but keep a rule with
+  # our own name so two instances on different ports do not steal each other.
+  Remove-WaRules -Keep $RuleName
+  $haveRule = $false
+  if (Get-Command Get-NetFirewallRule -ErrorAction SilentlyContinue) {
+    try { $haveRule = [bool](Get-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue) } catch { }
+  }
+  if (-not $haveRule -and (Get-Command New-NetFirewallRule -ErrorAction SilentlyContinue)) {
+    try {
+      New-NetFirewallRule -DisplayName $RuleName -Group $Group -Direction Inbound -Action Allow `
         -Protocol TCP -LocalPort $Port -Profile Any -ErrorAction Stop | Out-Null
       $ruleAdded = $true
+      $fwMode = 'netsecurity'
+    } catch {
+      Write-Host "! could not add firewall rule: $($_.Exception.Message)" -ForegroundColor Yellow
     }
-  } catch {
-    Write-Host "! could not add firewall rule: $($_.Exception.Message)" -ForegroundColor Yellow
+  } elseif ($haveRule) {
+    $ruleAdded = $true
+    $fwMode = 'netsecurity (existing)'
+  }
+  if (-not $ruleAdded) {
+    try { & netsh advfirewall firewall delete rule name=$RuleName | Out-Null } catch { }
+    & netsh advfirewall firewall add rule name=$RuleName group=$Group dir=in action=allow protocol=TCP localport=$Port | Out-Null
+    if ($LASTEXITCODE -eq 0) { $ruleAdded = $true; $fwMode = 'netsh' }
+    else { Write-Host '! netsh could not add the firewall rule (firewall may be disabled)' -ForegroundColor Yellow }
   }
 }
 
@@ -201,15 +249,20 @@ $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::An
 $listener.Start()
 $addrs = Get-LanAddresses
 
+$deadline = $null
+if ($Life -gt 0) { $deadline = (Get-Date).AddMinutes($Life) }
+
 Write-Host ''
 Write-Host '==============================================================' -ForegroundColor Cyan
 Write-Host ' win-access: temporary remote command access' -ForegroundColor Cyan
 Write-Host '==============================================================' -ForegroundColor Cyan
 Write-Host (' computer   : ' + $env:COMPUTERNAME + '  (user: ' + $env:USERNAME + ')')
+Write-Host (' elevation  : ' + $(if ($isAdmin) { 'admin (firewall rule handled)' } else { 'user (no firewall rule)' }))
 Write-Host (' address    : ' + ($addrs -join ', '))
 Write-Host (' port       : ' + $Port)
 Write-Host (' token      : ' + $Token)
-Write-Host (' timeout    : ' + $Timeout + ' s per command')
+Write-Host (' timeout    : ' + $Timeout + ' s per command, ' + $Idle + ' s idle')
+Write-Host (' lifetime   : ' + $(if ($deadline) { $Life.ToString() + ' min, stops at ' + $deadline.ToString('HH:mm') } else { 'until Ctrl+C' }))
 Write-Host '--------------------------------------------------------------'
 Write-Host ' send the address + port + token to the agent, then leave this'
 Write-Host ' window open. One client at a time. Stop with Ctrl+C.'
@@ -221,7 +274,7 @@ if (-not $isAdmin) {
   Write-Host '      (or in an admin prompt: New-NetFirewallRule -DisplayName win-access-temp' -ForegroundColor Yellow
   Write-Host ('       -Direction Inbound -Action Allow -Protocol TCP -LocalPort ' + $Port) -ForegroundColor Yellow
 } elseif ($ruleAdded) {
-  Write-Host (' firewall   : inbound TCP ' + $Port + ' opened (removed on exit)')
+  Write-Host (' firewall   : inbound TCP ' + $Port + ' opened via ' + $fwMode + ' (removed on exit)')
 }
 Write-Host '==============================================================' -ForegroundColor Cyan
 Write-Host ''
@@ -230,6 +283,16 @@ $cwd = (Get-Location).ProviderPath
 
 try {
   while ($true) {
+    if ($deadline -and (Get-Date) -ge $deadline) {
+      Write-Host ('[' + (Get-Date).ToString('HH:mm:ss') + '] lifetime reached, stopping')
+      break
+    }
+
+    # Pending() instead of a blocking AcceptTcpClient() so Ctrl+C and the
+    # lifetime check keep working while nobody is connected.
+    try { $hasClient = $listener.Pending() } catch { if ($deadline -and (Get-Date) -ge $deadline) { break } else { throw } }
+    if (-not $hasClient) { Start-Sleep -Milliseconds 250; continue }
+
     $client = $listener.AcceptTcpClient()
     $stamp = (Get-Date).ToString('HH:mm:ss')
     Write-Host "[$stamp] connection from $($client.Client.RemoteEndPoint)"
@@ -237,6 +300,8 @@ try {
     $reader = $null; $writer = $null
     try {
       $stream = $client.GetStream()
+      # A client that connects and then says nothing must not hold the slot.
+      $client.ReceiveTimeout = [Math]::Min($Idle, 20) * 1000
       $reader = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8)
       $writer = New-Object System.IO.StreamWriter($stream, (New-Object System.Text.UTF8Encoding($false)))
       $writer.NewLine = "`n"
@@ -253,6 +318,8 @@ try {
         continue
       }
       $writer.WriteLine('OK ' + $env:COMPUTERNAME + ' ' + [System.Environment]::OSVersion.VersionString)
+      $client.ReceiveTimeout = $Idle * 1000
+      $sessionTimeout = $Timeout
 
       $done = $false
       while (-not $done) {
@@ -286,16 +353,31 @@ try {
             $preview = ($script -replace "`r?`n", ' ; ')
             if ($preview.Length -gt 140) { $preview = $preview.Substring(0, 140) + '...' }
             Write-Host "[$stamp] exec: $preview"
-            $r = Invoke-Remote -Script $script -Cwd $cwd -TimeoutSec $Timeout -MaxChars 400000
+            $r = Invoke-Remote -Script $script -Cwd $cwd -TimeoutSec $sessionTimeout -MaxChars 400000
             $toFlag = 0; if ($r.TimedOut) { $toFlag = 1 }
             Send-Chunked -Writer $writer -Header ('R ' + $r.Code + ' ' + $toFlag) -Text $r.Text
+          }
+          'TIMEOUT' {
+            # Raise the per-command limit for this connection (long transfers).
+            $sec = 0
+            if ([int]::TryParse($rest.Trim(), [ref]$sec) -and $sec -gt 0) {
+              $sessionTimeout = $sec
+              $writer.WriteLine('T ' + $sessionTimeout)
+            } else {
+              $writer.WriteLine('E ' + (To-B64 'TIMEOUT needs a positive number of seconds'))
+            }
           }
           'QUIT' { $writer.WriteLine('BYE'); $done = $true }
           default { $writer.WriteLine('E ' + (To-B64 "unknown verb: $verb")) }
         }
       }
     } catch {
-      Write-Host "[$stamp] client error: $($_.Exception.Message)" -ForegroundColor Yellow
+      $msg = $_.Exception.Message
+      if ($msg -match 'timed out|timeout') {
+        Write-Host "[$stamp] client idle too long, dropped" -ForegroundColor Yellow
+      } else {
+        Write-Host "[$stamp] client error: $msg" -ForegroundColor Yellow
+      }
     } finally {
       if ($writer) { try { $writer.Flush() } catch { } }
       try { $client.Close() } catch { }
@@ -304,9 +386,8 @@ try {
   }
 } finally {
   try { $listener.Stop() } catch { }
-  if ($ruleAdded) {
-    try { Remove-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue } catch { }
-  }
+  # Only our own rule here; leftovers from crashed runs were purged at startup.
+  if ($ruleAdded) { try { Remove-WaRule -Name $RuleName } catch { } }
   Write-Host ''
   Write-Host 'win-access stopped.'
 }
