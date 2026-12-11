@@ -13,7 +13,7 @@
 .EXAMPLE
     s work reboot
 .EXAMPLE
-    s it-miz
+    s it-miz-cisco-switch
 #>
 function s {
     [CmdletBinding()]

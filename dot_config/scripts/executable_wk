@@ -88,7 +88,7 @@ if [[ "$TARGET" == "homepc" ]]; then
     HOME_MODEM_LAN_IP="192.168.0.1"
     HOME_MODEM_LAN_HOST="x28-home"
     HOME_WG_GW="10.50.0.1"
-    HOME_MODEM_WG_HOST="x28-wireguard"
+    HOME_MODEM_WG_HOST="x28-wg"
     HOME_MODEM_WG_IP="10.50.0.5"
     UNLOCK_HOST_WG="home-unlock-wg"
 else
@@ -101,7 +101,7 @@ else
     # initramfs netconf, so it is a clean "OS is up" signal (LAN only).
     OS_ROUTES=("172.20.0.100")
     REMOTE_ROUTES=("217.219.149.57" "5.202.33.161")
-    WAKE_ROUTERS=("router-mastermind" "router-pishgaman")
+    WAKE_ROUTERS=("mastermind-mikrotik-router" "pishgaman-mikrotik-router")
     UNLOCK_KEY_ID="work-unlock"
     UNLOCK_HOST="work-unlock"
 
@@ -627,7 +627,7 @@ work_flow() {
 
         if (( ! router_ok )); then
             if [[ "$mode" == "remote" ]]; then
-                die "No work router was reachable (router-mastermind/router-pishgaman). Check the WAN/VPN connection."
+                die "No work router was reachable (mastermind-mikrotik-router/pishgaman-mikrotik-router). Check the WAN/VPN connection."
             fi
             log_warn "No router confirmed the wake command; local broadcast was sent."
         else

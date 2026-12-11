@@ -132,13 +132,19 @@ def cmd_resolve(args: argparse.Namespace) -> int:
             dev = v
             break
 
-    # If target is not in devices.toml, return as-is
+    # If target is not in devices.toml, return as-is (keep the action/command)
     if not dev:
+        direct_args = list(args.extra_args)
+        if args.action:
+            direct_args.insert(0, args.action)
         output = {
             "target": args.target,
             "route": args.target,
             "type": "direct",
-            "ssh_args": args.extra_args,
+            "os": "",
+            "shell": "",
+            "action_type": "custom" if args.action else "shell",
+            "ssh_args": direct_args,
         }
         print(json.dumps(output))
         return 0
@@ -247,6 +253,31 @@ def cmd_list_actions(args: argparse.Namespace) -> int:
     commands = dev.get("commands", {})
     for c, val in commands.items():
         print(f"⚡ {c:<12} │ Exec: {val}")
+    return 0
+
+
+def cmd_local_info(args: argparse.Namespace) -> int:
+    """Describe the machine running this script, from devices.toml."""
+    devices = load_devices()
+    local_id = get_local_host_id()
+    key = None
+    dev = {}
+    for k, v in devices.items():
+        if k.lower() == local_id or v.get("name", "").lower() == local_id:
+            key, dev = k, v
+            break
+    print(
+        json.dumps(
+            {
+                "id": local_id,
+                "key": key or "",
+                "name": dev.get("name", local_id),
+                "os": dev.get("os", ""),
+                "shell": dev.get("shell", ""),
+                "known": bool(key),
+            }
+        )
+    )
     return 0
 
 
@@ -619,6 +650,11 @@ def main() -> int:
     p_prev = subparsers.add_parser("preview")
     p_prev.add_argument("target", help="Device target")
 
+    # local-info
+    subparsers.add_parser(
+        "local-info", help="Show the local device (from ~/.config/name)"
+    )
+
     # complete
     p_comp = subparsers.add_parser("complete")
     p_comp.add_argument(
@@ -645,6 +681,8 @@ def main() -> int:
         return cmd_list_actions(args)
     elif args.cmd == "preview":
         return cmd_preview(args)
+    elif args.cmd == "local-info":
+        return cmd_local_info(args)
     elif args.cmd == "complete":
         return cmd_complete(args)
     elif args.cmd == "dotsync":

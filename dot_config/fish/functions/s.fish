@@ -11,7 +11,7 @@ function s --description "Fast, ergonomic SSH, tunnels and command runner powere
                 echo -e "\033[1;33mUsage:\033[0m s [<target>] [--bash|-b] [<tunnel | command | -L port>] [extra_args...]"
                 echo "       s                          (Interactive device & action picker)"
                 echo "       s <target>                 (Connect to fastest route of target)"
-                echo "       s <target> '<cmd>'         (Execute remote command in fish by default)"
+                echo "       s <target> '<cmd>'         (Execute remote command in the device shell)"
                 echo "       s <target> --bash '<cmd>'  (Execute remote command in bash)"
                 echo "       s <target> rdp | vnc       (Launch tunnel/remote desktop)"
                 echo "       s <target> reboot | lock   (Execute remote command directly)"
@@ -104,28 +104,53 @@ function s --description "Fast, ergonomic SSH, tunnels and command runner powere
 
     set -l best_route (echo "$json_res" | python3 -c "import sys, json; print(json.load(sys.stdin).get('route', ''))")
     set -l act_type (echo "$json_res" | python3 -c "import sys, json; print(json.load(sys.stdin).get('action_type', ''))")
+    set -l target_os (echo "$json_res" | python3 -c "import sys, json; print(json.load(sys.stdin).get('os', ''))")
+    set -l target_shell (echo "$json_res" | python3 -c "import sys, json; print(json.load(sys.stdin).get('shell', ''))" | string lower)
     set -l ssh_args (echo "$json_res" | python3 -c "import sys, json; print('\n'.join(json.load(sys.stdin).get('ssh_args', [])))")
+
+    # Only fall back to the old name heuristic when the target is not in devices.toml
+    if test -z "$target_os"; and string match -qi "*win*" -- "$target"
+        set target_os windows
+    end
+
+    # Unknown hosts: pick a conservative default shell from the OS
+    if test -z "$target_shell"
+        if test "$target_os" = windows
+            set target_shell powershell
+        else
+            set target_shell bash
+        end
+    end
 
     test -z "$best_route"; and set best_route "$target"
 
     # Handle RDP / VNC helper launching
-    if string match -q "tunnel:rdp*" -- "$act_type"
-        echo -e "🖥️  \033[1;36m[RDP Tunnel]\033[0m Connecting via \033[1;32m$best_route\033[0m (127.0.0.1:3390)..."
-        if test -n "$TERMUX_VERSION"; or string match -qi "*s24*" (cat ~/.config/name 2>/dev/null)
-            if command -q am
-                am start -n com.microsoft.rdc.androidx/com.microsoft.windowsapp.ui.HomeActivity >/dev/null 2>&1
-            end
-        else if command -q remmina
-            remmina -c "rdp://127.0.0.1:3390" >/dev/null 2>&1 &
+    if string match -q "tunnel:*" -- "$act_type"
+        # Which OS is the machine running this command? (from devices.toml)
+        set -l local_os (python3 ~/.config/scripts/mesh_core.py local-info 2>/dev/null | python3 -c "import sys, json; print(json.load(sys.stdin).get('os', ''))")
+        set -l is_android 0
+        if test "$local_os" = android; or test -n "$TERMUX_VERSION"
+            set is_android 1
         end
-    else if string match -q "tunnel:vnc*" -- "$act_type"
-        echo -e "🖼️  \033[1;36m[VNC Tunnel]\033[0m Connecting via \033[1;32m$best_route\033[0m (127.0.0.1:5901)..."
-        if test -n "$TERMUX_VERSION"; or string match -qi "*s24*" (cat ~/.config/name 2>/dev/null)
-            if command -q am
-                am start -n com.realvnc.viewer.android/.app.ConnectionChooserActivity >/dev/null 2>&1
+
+        if string match -q "tunnel:rdp*" -- "$act_type"
+            echo -e "🖥️  \033[1;36m[RDP Tunnel]\033[0m Connecting via \033[1;32m$best_route\033[0m (127.0.0.1:3390)..."
+            if test $is_android -eq 1
+                if command -q am
+                    am start -n com.microsoft.rdc.androidx/com.microsoft.windowsapp.ui.HomeActivity >/dev/null 2>&1
+                end
+            else if command -q remmina
+                remmina -c "rdp://127.0.0.1:3390" >/dev/null 2>&1 &
             end
-        else if command -q remmina
-            remmina -c "vnc://127.0.0.1:5901" >/dev/null 2>&1 &
+        else if string match -q "tunnel:vnc*" -- "$act_type"
+            echo -e "🖼️  \033[1;36m[VNC Tunnel]\033[0m Connecting via \033[1;32m$best_route\033[0m (127.0.0.1:5901)..."
+            if test $is_android -eq 1
+                if command -q am
+                    am start -n com.realvnc.viewer.android/.app.ConnectionChooserActivity >/dev/null 2>&1
+                end
+            else if command -q remmina
+                remmina -c "vnc://127.0.0.1:5901" >/dev/null 2>&1 &
+            end
         end
     else if string match -q "command:*" -- "$act_type"
         echo -e "⚡ \033[1;33m[Executing]\033[0m on $best_route: $ssh_args"
@@ -133,12 +158,22 @@ function s --description "Fast, ergonomic SSH, tunnels and command runner powere
         echo -e "🚀 \033[1;32m[Connecting]\033[0m -> $best_route"
     end
 
-    # Wrap custom remote commands in fish by default (unless --bash/-b, winvm, or already wrapped)
-    if test "$act_type" = "custom" -a $use_bash -eq 0
-        if not string match -qi "*win*" -- "$target"
+    # Wrap custom commands in the device's configured shell (POSIX shells only).
+    # Windows and network CLIs get the command as-is.
+    if test "$act_type" = "custom"
+        set -l wrap_shell ""
+        if test $use_bash -eq 1
+            if contains -- "$target_shell" fish bash sh ash zsh dash
+                set wrap_shell bash
+            end
+        else if contains -- "$target_shell" fish bash sh ash zsh dash
+            set wrap_shell "$target_shell"
+        end
+
+        if test -n "$wrap_shell"
             set -l joined_cmd (string join " " -- $ssh_args)
-            if not string match -qr '^(fish|bash|sh)\s+-c\b' -- "$joined_cmd"
-                set ssh_args fish -c (string escape -- "$joined_cmd")
+            if not string match -qr '^(fish|bash|sh|ash|zsh|dash)\s+-c\b' -- "$joined_cmd"
+                set ssh_args $wrap_shell -c (string escape -- "$joined_cmd")
             end
         end
     end
