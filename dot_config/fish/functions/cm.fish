@@ -9,7 +9,7 @@ function cm --description "Unified Chezmoi Dotfiles & Mesh Manager"
             echo "Subcommands:"
             echo "  sync [<peer>] [-n]  Sync dotfiles P2P with all or a specific peer device"
             echo "  apply [deep|none]   Apply dotfiles changes to system (deep=auto reload desktop, none=skip reload)"
-            echo "  patch [num|status]  List/apply system patches (1: icon-font, 2: plymouth, 3: playwright-browser)"
+            echo "  patch [num|status]  List/apply system patches (1: icon-font, 2: plymouth, 3: playwright-browser, 4: montop)"
             echo "  install             Run package verification & installer scripts"
             echo "  diff                Show differences between target and destination (chezmoi diff)"
             echo "  status              Show status of managed files (chezmoi status)"
@@ -224,4 +224,5 @@ complete -c cm -f -n '__fish_seen_subcommand_from apply' -a 'none' -d 'Apply dot
 complete -c cm -f -n '__fish_seen_subcommand_from patch' -a '1' -d 'Patch 1: omarchy-icon-font'
 complete -c cm -f -n '__fish_seen_subcommand_from patch' -a '2' -d 'Patch 2: plymouth-branding'
 complete -c cm -f -n '__fish_seen_subcommand_from patch' -a '3' -d 'Patch 3: playwright-browser'
+complete -c cm -f -n '__fish_seen_subcommand_from patch' -a '4' -d 'Patch 4: montop'
 complete -c cm -f -n '__fish_seen_subcommand_from patch' -a 'status' -d 'Check all patches status'
