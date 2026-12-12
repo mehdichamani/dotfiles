@@ -246,6 +246,9 @@ function oc --description "Run a password-protected OpenCode server in a detache
             else
                 xdg-open $url >/dev/null 2>&1 &
             end
+            # Never let the backgrounded launcher decide the exit status:
+            # fish 4.x can return 1 here, which triggered a false "Failed" notification.
+            return 0
 
         case logs attach
             if not tmux has-session -t oc 2>/dev/null
