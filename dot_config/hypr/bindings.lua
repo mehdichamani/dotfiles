@@ -76,7 +76,7 @@ o.bind("SUPER + SHIFT + S", "LocalSend", { launch = "localsend" })
 
 -- WinApps Windows RDP (SUPER + SHIFT + W, replaces default Omawrite binding)
 hl.unbind("SUPER + SHIFT + W")
-o.bind("SUPER + SHIFT + W", "Windows RDP", "fish -c \"/home/unreal/projects/winapps/setup.fish rdp\"")
+o.bind("SUPER + SHIFT + W", "Windows RDP", "fish -c \"$HOME/projects/winapps/setup.fish rdp\"")
 
 
 -- Clipboard manager (replace default Universal paste with Clipboard manager history)

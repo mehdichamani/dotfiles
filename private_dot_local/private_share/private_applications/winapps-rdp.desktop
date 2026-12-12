@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Windows Desktop (RDP)
+Comment=Connect to the full Windows VM desktop session via FreeRDP
+Exec=fish -c "\\$HOME/projects/winapps/setup.fish rdp"
+Icon=winapps
+Terminal=false
+Categories=System;RemoteAccess;Network;
+Keywords=windows;vm;winapps;rdp;freerdp;
+StartupNotify=true

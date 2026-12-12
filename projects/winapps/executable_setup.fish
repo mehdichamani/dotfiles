@@ -7,9 +7,15 @@ set SCRIPT_DIR (path resolve (dirname (status filename)))
 set SECRETS_FILE "$HOME/.ssh/secrets/winapps.env"
 set ENV_FILE "$SCRIPT_DIR/.env"
 set DAEMON_SCRIPT "$SCRIPT_DIR/winapps_daemon.py"
-set STATE_FILE "/tmp/winapps_state.json"
-set CMD_SOCK "/home/unreal/.config/winapps/daemon.sock"
+set CMD_SOCK "$HOME/.config/winapps/daemon.sock"
+set STATE_DIR "$XDG_RUNTIME_DIR/winapps"
+if test -z "$XDG_RUNTIME_DIR"
+    set STATE_DIR "/run/user/"(id -u)"/winapps"
+end
+set STATE_FILE "$STATE_DIR/state.json"
+set LOG_DIR "$HOME/.local/state/winapps"
 set ICON_FILE "$SCRIPT_DIR/winapps.png"
+set SYSTEMD_UNIT "$HOME/.config/systemd/user/winapps-idle.service"
 
 # تابع بارگذاری و اعتبارسنجی فایل .env محلی
 function load_local_env
@@ -237,14 +243,27 @@ end
 
 # مدیریت دیمن پایتونی مانیتورینگ
 function ensure_daemon
+    # Prefer the systemd user unit (restart on failure + journald logs).
+    if test -f "$SYSTEMD_UNIT"
+        systemctl --user daemon-reload &>/dev/null
+        if systemctl --user enable --now winapps-idle.service &>/dev/null
+            return 0
+        end
+        _log_warn "سرویس systemd دیمن فعال نشد؛ اجرای مستقیم به عنوان جایگزین."
+    end
+
     if not pgrep -f "$DAEMON_SCRIPT" &>/dev/null
         _log_info "در حال اجرای دیمن مانیتورینگ رویدادمحور Hyprland..."
-        nohup python3 "$DAEMON_SCRIPT" </dev/null &>/dev/null &
+        mkdir -p "$LOG_DIR"
+        nohup python3 "$DAEMON_SCRIPT" </dev/null >>"$LOG_DIR/daemon.log" 2>&1 &
         disown
     end
 end
 
 function stop_daemon
+    if test -f "$SYSTEMD_UNIT"
+        systemctl --user stop winapps-idle.service &>/dev/null
+    end
     set -l pid (pgrep -f "$DAEMON_SCRIPT")
     if test -n "$pid"
         kill -TERM $pid &>/dev/null
@@ -254,8 +273,22 @@ end
 # 3. دستورات کانتینر
 function vm_up
     check_secrets
-    check_environment
+    if not check_environment
+        _log_error "بررسی پیش‌نیازها با خطا مواجه شد؛ راه‌اندازی متوقف شد."
+        return 1
+    end
     ensure_offline_image
+
+    # If the container was auto-paused by the idle timer, unpause instead of
+    # trying to start it again.
+    if test (docker inspect -f '{{.State.Status}}' WinApps 2>/dev/null) = "paused"
+        _log_info "کانتینر معلق است؛ در حال از سرگیری (unpause)..."
+        docker unpause WinApps &>/dev/null
+        ensure_daemon
+        _log_success "کانتینر فعال شد."
+        return 0
+    end
+
     _log_info "در حال راه‌اندازی کانتینر Windows VM..."
     docker compose -f "$SCRIPT_DIR/compose.yml" up -d
     ensure_daemon
@@ -264,9 +297,7 @@ function vm_up
     echo "🌐 کنسول وب VNC جهت مشاهده و تکمیل نصب:"
     echo "   http://127.0.0.1:8006"
     echo ""
-    echo "🔑 مشخصات لاگین خودکار:"
-    echo "   کاربر: "(get_secret USERNAME)
-    echo "   رمز:   "(get_secret PASSWORD)
+    echo "🔑 کاربر ویندوز: "(get_secret USERNAME)" (رمز در $SECRETS_FILE)"
 end
 
 function vm_down
@@ -274,7 +305,7 @@ function vm_down
     if test (docker inspect -f '{{.State.Status}}' WinApps 2>/dev/null) = "paused"
         docker unpause WinApps &>/dev/null
     end
-    docker compose -f "$SCRIPT_DIR/compose.yml" down
+    docker compose -f "$SCRIPT_DIR/compose.yml" down -t 120
     stop_daemon
     _log_success "کانتینر و دیمن متوقف شدند."
 end
@@ -303,7 +334,7 @@ function vm_clean_exit
 
     if test "$cont_status" = "running"
         _log_info "در حال توقف منظم کانتینر و ذخیره ایمن دیسک Windows VM..."
-        docker compose -f "$SCRIPT_DIR/compose.yml" stop -t 15
+        docker compose -f "$SCRIPT_DIR/compose.yml" stop -t 120
         stop_daemon
         _log_success "کانتینر با موفقیت خاموش شد."
     end
@@ -348,7 +379,7 @@ function vm_rdp
         docker unpause WinApps &>/dev/null
     else if test "$cont_status" != "running"
         _log_info "کانتینر خاموش است، ابتدا در حال روشن کردن..."
-        vm_up
+        vm_up; or return 1
     end
 
     _log_info "در حال انتظار برای آماده شدن سرویس RDP ویندوز..."
@@ -389,13 +420,26 @@ finally:
     sleep 1
 
     _log_info "در حال اتصال RDP با FreeRDP..."
+    set -l rdp_bin
     if command -v xfreerdp3 &>/dev/null
-        nohup xfreerdp3 /v:127.0.0.1:3389 /u:"$user" /p:"$pass" /sec:nla /cert:ignore /dynamic-resolution /sound /microphone +clipboard &>/dev/null &
+        set rdp_bin xfreerdp3
     else if command -v xfreerdp &>/dev/null
-        nohup xfreerdp /v:127.0.0.1:3389 /u:"$user" /p:"$pass" /sec:nla /cert:ignore /dynamic-resolution /sound /microphone +clipboard &>/dev/null &
+        set rdp_bin xfreerdp
     else
         _log_error "نرم‌افزار freerdp پیدا نشد!"
+        return 1
     end
+
+    set -l rdp_args /v:127.0.0.1:3389 /u:"$user" /sec:nla /cert:tofu /dynamic-resolution /sound /microphone +clipboard
+    mkdir -p "$LOG_DIR"
+    if $rdp_bin /help 2>/dev/null | string match -q '*from-stdin*'
+        # رمز از طریق stdin پاس می‌شود تا در خروجی ps دیده نشود.
+        printf '%s\n' "$pass" | nohup $rdp_bin $rdp_args /from-stdin:force >>"$LOG_DIR/xfreerdp.log" 2>&1 &
+    else
+        _log_warn "این نسخه FreeRDP از /from-stdin پشتیبانی نمی‌کند؛ رمز روی خط فرمان قرار می‌گیرد."
+        nohup $rdp_bin $rdp_args /p:"$pass" >>"$LOG_DIR/xfreerdp.log" 2>&1 &
+    end
+    disown
     ensure_daemon
 end
 
@@ -452,37 +496,37 @@ end
 
 # ساخت لانچرهای دسکتاپ (RDP و Web) و نصب آیکون‌ها
 function install_launcher
+    set -l dry_run 0
+    if contains -- --dry-run $argv
+        set dry_run 1
+    end
+
     set -l apps_dir "$HOME/.local/share/applications"
     set -l icons_dir "$HOME/.local/share/icons/hicolor"
-    mkdir -p "$apps_dir"
 
-    # نصب آیکون‌ها در تم سیستم (PNG و SVG)
+    # آیکون‌ها در تم سیستم نصب می‌شوند؛ خود فایل‌های .desktop توسط chezmoi
+    # مدیریت می‌شوند تا منبع حقیقت یکی باشد.
     if test -f "$ICON_FILE"
-        mkdir -p "$icons_dir/48x48/apps" "$icons_dir/scalable/apps"
-        cp -f "$ICON_FILE" "$icons_dir/48x48/apps/winapps.png"
-        if test -f "$SCRIPT_DIR/winapps.svg"
-            cp -f "$SCRIPT_DIR/winapps.svg" "$icons_dir/scalable/apps/winapps.svg"
+        if test $dry_run -eq 1
+            _log_info "[dry-run] نصب آیکون در $icons_dir/48x48/apps/winapps.png"
+        else
+            mkdir -p "$icons_dir/48x48/apps" "$icons_dir/scalable/apps"
+            cp -f "$ICON_FILE" "$icons_dir/48x48/apps/winapps.png"
+            if test -f "$SCRIPT_DIR/winapps.svg"
+                cp -f "$SCRIPT_DIR/winapps.svg" "$icons_dir/scalable/apps/winapps.svg"
+            end
+            gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null
         end
-        gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null
     end
 
-    # انتخاب دقیق‌ترین مسیر یا نام آیکون
-    set -l icon_target "winapps"
-    if test -f "$ICON_FILE"
-        set icon_target "$ICON_FILE"
+    if test $dry_run -eq 1
+        _log_info "[dry-run] فایل‌های .desktop با chezmoi مدیریت می‌شوند (winapps-rdp/web)."
+        _log_info "[dry-run] به‌روزرسانی دیتابیس دسکتاپ در $apps_dir"
+        return 0
     end
-
-    # لانچر ۱: اتصال مستقیم RDP
-    set -l rdp_file "$apps_dir/winapps-rdp.desktop"
-    printf "[Desktop Entry]\nName=Windows Desktop (RDP)\nComment=Connect to full Windows VM desktop session via FreeRDP\nExec=fish -c \"%s/setup.fish rdp\"\nType=Application\nCategories=System;RemoteAccess;Network;\nIcon=%s\nStartupNotify=true\n" "$SCRIPT_DIR" "$icon_target" > "$rdp_file"
-    _log_success "لانچر Windows Desktop (RDP) در $rdp_file ایجاد شد."
-
-    # لانچر ۲: کنسول وب (XDG / Web VNC)
-    set -l web_file "$apps_dir/winapps-web.desktop"
-    printf "[Desktop Entry]\nName=Windows Console (Web)\nComment=Open Windows Web VNC console in default browser\nExec=fish -c \"%s/setup.fish web\"\nType=Application\nCategories=System;RemoteAccess;Network;\nIcon=%s\nStartupNotify=true\n" "$SCRIPT_DIR" "$icon_target" > "$web_file"
-    _log_success "لانچر Windows Console (Web) در $web_file ایجاد شد."
 
     update-desktop-database "$apps_dir" 2>/dev/null
+    _log_success "آیکون‌ها نصب و دیتابیس دسکتاپ به‌روزرسانی شد."
 end
 
 # منوی کاربری
@@ -524,7 +568,9 @@ switch "$action"
     case "stop-daemon"
         stop_daemon
     case "install-launcher" "install-launchers"
-        install_launcher
+        install_launcher $argv[2..-1]
+    case "test"
+        python3 -m unittest discover -s "$SCRIPT_DIR/tests" -v
     case "*"
         echo (set_color green)"===================================================="(set_color normal)
         echo (set_color cyan)"       مدیریت اتصال Windows VM (FreeRDP) در Omarchy"(set_color normal)
@@ -532,13 +578,20 @@ switch "$action"
         echo "فرامین اجرایی:"
         echo "  ./setup.fish deps               نصب پیش‌نیازها و تنظیم دسترسی گروه‌ها"
         echo "  ./setup.fish check              بررسی جامع سلامت محیط (ایمیج داکر، ISO، KVM، سکرت‌ها)"
-        echo "  ./setup.fish up                 روشن کردن کانتینر و فعال‌سازی مانیتورینگ"
+        echo "  ./setup.fish up                 روشن/از سرگیری کانتینر و فعال‌سازی مانیتورینگ"
         echo "  ./setup.fish down               خاموش کردن کانتینر و متوقف کردن دیمن"
+        echo "  ./setup.fish pause              فریز کردن کانتینر (resume فوری)"
+        echo "  ./setup.fish unpause            از سرگیری کانتینر فریز شده"
+        echo "  ./setup.fish status             وضعیت کانتینر و تایمر Idle"
+        echo "  ./setup.fish logs               مشاهده لاگ کانتینر"
         echo "  ./setup.fish web                باز کردن کنسول تحت وب در مرورگر (http://localhost:8006)"
         echo "  ./setup.fish rdp                اتصال مستقیم به محیط کامل دسکتاپ با FreeRDP"
         echo "  ./setup.fish idle-status        مشاهده وضعیت زنده زمان و تایمر خاموشی"
         echo "  ./setup.fish idle-reset         ریست کردن تایمر خاموشی (تمدید ۳۰ دقیقه)"
         echo "  ./setup.fish idle-cancel        لغو خاموشی خودکار (روشن ماندن دائم)"
-        echo "  ./setup.fish install-launcher   ایجاد شرت‌کات دسکتاپ اتصال به ویندوز"
+        echo "  ./setup.fish daemon             فعال‌سازی سرویس/دیمن مانیتورینگ"
+        echo "  ./setup.fish stop-daemon        توقف دیمن مانیتورینگ"
+        echo "  ./setup.fish install-launchers  نصب آیکون‌ها و به‌روزرسانی دیتابیس دسکتاپ"
+        echo "  ./setup.fish test               اجرای تست‌های واحد دیمن"
         echo ""
 end

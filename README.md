@@ -110,7 +110,7 @@ purged on the next start, so a crashed run never leaves a rule behind.
 ### Additional Projects in Repository
 - **[cf-ssh-sync](./projects/cf-ssh-sync/README.md):** Zero-Knowledge AES-256 encrypted SSH key sync service using Cloudflare Workers and a cross-platform client (Linux, Android, Windows, macOS).
 - **[Jellyfin Media Server](./projects/jellyfin/README.md):** Dockerized home media server setup with host proxy routing for metadata and posters.
-- **[WinApps Docker VM](./projects/winapps/guide.md):** Docker-based Windows VM environment with automated FreeRDP desktop integration.
+- **[WinApps Docker VM](./projects/winapps/README.md):** Docker-based Windows VM environment with automated FreeRDP desktop integration.
 
 ---
 
@@ -246,7 +246,7 @@ chezmoi apply
 ### پروژه‌ها و مستندات دیگر در این مخزن
 - **[پروژه cf-ssh-sync](./projects/cf-ssh-sync/README.md):** همگام‌سازی امن و سرتاسر رمزنگاری‌شده (Zero-Knowledge AES-256) کلیدهای SSH با استفاده از Cloudflare Workers در لینوکس، ویندوز، مک و اندروید.
 - **[سرور چندرسانه‌ای Jellyfin](./projects/jellyfin/README.md):** راه‌اندازی کانتینر Jellyfin به همراه راهنمای هدایت ترافیک متادیتا و پوسترها از پروکسی میزبان.
-- **[ماشین مجازی ویندوز WinApps](./projects/winapps/guide.md):** محیط کانتینری ویندوز در داکر به همراه یکپارچگی لانچر ریموت دسکتاپ (FreeRDP) در لینوکس.
+- **[ماشین مجازی ویندوز WinApps](./projects/winapps/README.md):** محیط کانتینری ویندوز در داکر به همراه یکپارچگی لانچر ریموت دسکتاپ (FreeRDP) در لینوکس.
 
 ---
 

@@ -60,28 +60,49 @@ Panel {
     actionRefreshTimer.restart()
   }
 
-  function startContainer(id) { runCmd("docker start " + id) }
-  function stopContainer(id) { runCmd("docker stop " + id) }
-  function restartContainer(id) { runCmd("docker restart " + id) }
-  function startProject(name) { runCmd("docker compose -p " + name + " start") }
-  function stopProject(name) { runCmd("docker compose -p " + name + " stop") }
-  function restartProject(name) { runCmd("docker compose -p " + name + " restart") }
+  function startContainer(id) { runCmd("docker unpause " + id + " >/dev/null 2>&1 || docker start " + id) }
+  function stopContainer(id) { runCmd("docker stop -t 120 " + id) }
+  function restartContainer(id) { runCmd("docker restart -t 120 " + id) }
+  function startProject(name) {
+    if (name === "winapps") {
+      // A paused container must be unpaused, a stopped one started.
+      runCmd("docker unpause WinApps >/dev/null 2>&1 || docker start WinApps")
+    } else {
+      runCmd("docker compose -p " + name + " start")
+    }
+  }
+  function stopProject(name) {
+    if (name === "winapps") {
+      runCmd("docker stop -t 120 WinApps")
+    } else {
+      runCmd("docker compose -p " + name + " stop")
+    }
+  }
+  function restartProject(name) {
+    if (name === "winapps") {
+      runCmd("docker unpause WinApps >/dev/null 2>&1; docker restart -t 120 WinApps")
+    } else {
+      runCmd("docker compose -p " + name + " restart")
+    }
+  }
   function openLogs(id) { runCmd("omarchy-launch-floating-terminal-with-presentation \"docker logs -f --tail 100 " + id + "\"") }
   function openExec(id) { runCmd("omarchy-launch-floating-terminal-with-presentation \"docker exec -it " + id + " sh || docker exec -it " + id + " bash\"") }
   function sendWinappsCmd(cmd) {
-    var pyCmd = "python3 -c \"import socket; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect('/home/unreal/.config/winapps/daemon.sock'); s.sendall(b'" + cmd + "\\n'); s.close()\""
+    var pyCmd = "python3 -c \"import os, socket; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(2); s.connect(os.path.expanduser('~/.config/winapps/daemon.sock')); s.sendall(b'" + cmd + "\\n'); s.close()\""
     runCmd(pyCmd)
   }
 
   function resetWinappsIdle() { sendWinappsCmd("reset") }
   function cancelWinappsIdle() { sendWinappsCmd("cancel") }
+  function resumeWinapps() { sendWinappsCmd("resume") }
+  function pauseWinapps() { sendWinappsCmd("pause") }
   function applyWinappsBaseTimeout(minutes) { sendWinappsCmd("set_timeout " + minutes) }
   function applyWinappsCurrentTimeout(minutes) { sendWinappsCmd("set_current " + minutes) }
 
   // Background WinApps state reader
   Process {
     id: winappsStateProc
-    command: ["sh", "-c", "cat /tmp/winapps_state.json 2>/dev/null || echo '{}'"]
+    command: ["sh", "-c", "cat \"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/winapps/state.json\" 2>/dev/null || echo '{}'"]
     running: false
     stdout: StdioCollector {
       waitForEnd: true
@@ -451,19 +472,50 @@ Panel {
                       }
                     }
 
+                    // WinApps Resume / Pause controls
+                    PanelActionButton {
+                      visible: projCol.proj.name === "winapps" && root.winappsState.state === "paused"
+                      iconText: "󰐊"
+                      tooltipText: "Resume Windows VM (unpause)"
+                      foreground: root.accent
+                      fontFamily: root.fontFamily
+                      onClicked: root.resumeWinapps()
+                    }
+
+                    PanelActionButton {
+                      visible: projCol.proj.name === "winapps" && projCol.proj.anyRunning && root.winappsState.state !== "paused"
+                      iconText: "󰏤"
+                      tooltipText: "Pause Windows VM now"
+                      foreground: root.dim
+                      fontFamily: root.fontFamily
+                      onClicked: root.pauseWinapps()
+                    }
+
                     // WinApps Idle Status Badge (if applicable)
                     Rectangle {
-                      visible: projCol.proj.name === "winapps" && (root.winappsState.state === "idle" || root.winappsState.state === "disabled")
+                      visible: projCol.proj.name === "winapps" && (root.winappsState.state === "idle" || root.winappsState.state === "disabled" || root.winappsState.state === "paused")
                       implicitWidth: winappsIdleText.implicitWidth + Style.space(8)
                       implicitHeight: Style.space(18)
                       radius: Style.cornerRadius
-                      color: root.winappsState.state === "disabled" ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.25) : Qt.rgba(0.9, 0.7, 0.2, 0.25)
+                      color: {
+                        if (root.winappsState.state === "disabled") return Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.25)
+                        if (root.winappsState.state === "paused") return Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.25)
+                        return Qt.rgba(0.9, 0.7, 0.2, 0.25)
+                      }
 
                       Text {
                         id: winappsIdleText
                         anchors.centerIn: parent
-                        text: root.winappsState.state === "disabled" ? "⏳ ∞" : ("⏳ " + Math.ceil(root.winappsState.remaining / 60) + "m")
-                        color: root.winappsState.state === "disabled" ? root.accent : "#EBCB8B"
+                        text: {
+                          if (root.winappsState.state === "disabled") return "⏳ ∞"
+                          if (root.winappsState.state === "paused") return "⏸ paused"
+                          return "⏳ " + Math.ceil(root.winappsState.remaining / 60) + "m"
+                        }
+                        color: {
+                          if (root.winappsState.state === "disabled") return root.accent
+                          if (root.winappsState.state === "paused") return root.urgent
+                          return "#EBCB8B"
+                        }
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.caption
                         font.bold: true

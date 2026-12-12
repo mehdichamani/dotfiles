@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Windows Console (Web)
+Comment=Open the Windows Web VNC console in the default browser
+Exec=fish -c "\\$HOME/projects/winapps/setup.fish web"
+Icon=winapps
+Terminal=false
+Categories=System;RemoteAccess;Network;
+Keywords=windows;vm;winapps;vnc;console;
+StartupNotify=true

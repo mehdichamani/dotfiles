@@ -1,0 +1,15 @@
+[Unit]
+Description=WinApps idle monitor (pauses the Windows VM after inactivity)
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 %h/projects/winapps/winapps_daemon.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target
