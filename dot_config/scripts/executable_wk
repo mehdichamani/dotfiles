@@ -2,17 +2,20 @@
 # ==============================================================================
 # Smart Wake-on-LAN & Early-Boot Unlock Orchestrator (wk)
 #
-# homepc
+# home
 #   LAN      -> L2 WoL + unlock through `home-unlock`
 #   remote   -> WireGuard -> WoL via x28 -> jump -> unlock through `home-unlock-wg`
-# workpc
+# work
 #   LAN      -> L2 WoL + MikroTik routers -> unlock through `work-unlock`
 #   remote   -> MikroTik WAN routers -> WAN probe -> unlock via port-forward
+# winserver3 (Windows Server 2025, no initramfs unlock)
+#   LAN      -> L2 WoL + mastermind router -> wait for port 22
+#   remote   -> mastermind WAN router only (no SSH probe across the WAN)
 #
 # Stage detection is banner-based: an open port 22456 is not enough, because
 # the initramfs (tinyssh) and the booted OS (OpenSSH) share it.
 #
-# Supports: homepc | workpc
+# Supports: home | work | winserver3
 # ==============================================================================
 
 set -uo pipefail
@@ -36,7 +39,7 @@ TARGET=""
 AUTO_UNLOCK=true
 
 usage() {
-    echo -e "${BOLD}${CYAN}Usage:${RESET} wk ${YELLOW}<homepc | workpc>${RESET} ${GRAY}[--auto | -a | --manual | -m]${RESET}"
+    echo -e "${BOLD}${CYAN}Usage:${RESET} wk ${YELLOW}<home | work | winserver3>${RESET} ${GRAY}[--auto | -a | --manual | -m]${RESET}"
 }
 
 for arg in "$@"; do
@@ -47,7 +50,7 @@ for arg in "$@"; do
         -a|--auto|--desktop)
             AUTO_UNLOCK=true
             ;;
-        homepc|workpc)
+        home|work|winserver3)
             TARGET="$arg"
             ;;
         *)
@@ -72,7 +75,7 @@ fi
 #                 exists in both stages; probing it from a foreign 192.168.x
 #                 network could hit an unrelated machine)
 # ------------------------------------------------------------------------------
-if [[ "$TARGET" == "homepc" ]]; then
+if [[ "$TARGET" == "home" ]]; then
     TARGET_LABEL="Home PC"
     TARGET_MAC="bc:fc:e7:3b:8f:44"
     LAN_PREFIX="192.168.0."
@@ -91,7 +94,7 @@ if [[ "$TARGET" == "homepc" ]]; then
     HOME_MODEM_WG_HOST="x28-wg"
     HOME_MODEM_WG_IP="10.50.0.5"
     UNLOCK_HOST_WG="home-unlock-wg"
-else
+elif [[ "$TARGET" == "work" ]]; then
     TARGET_LABEL="Work PC"
     TARGET_MAC="10:e7:c6:33:cb:5c"
     LAN_PREFIX="192.168.1."
@@ -106,6 +109,29 @@ else
     UNLOCK_HOST="work-unlock"
 
     # Unused on work, defined to keep `set -u` happy.
+    HOME_MODEM_LAN_IP=""
+    HOME_MODEM_LAN_HOST=""
+    HOME_WG_GW=""
+    HOME_MODEM_WG_HOST=""
+    HOME_MODEM_WG_IP=""
+    UNLOCK_HOST_WG=""
+else
+    TARGET_LABEL="Windows Server 3"
+    TARGET_MAC="18:60:24:ec:08:c7"
+    LAN_PREFIX="192.168.1."
+    LAN_IP="192.168.1.60"
+    BROADCAST_IP="192.168.1.255"
+    OS_ROUTES=()
+    REMOTE_ROUTES=()
+    # The server sits on the mastermind LAN bridge; WAN router is the remote path.
+    WAKE_ROUTERS=("mastermind-mikrotik-router" "mastermind-wan-mikrotik-router")
+    WIN_SSH_PORT="22"
+    WIN_WAKE_ACTION="wake-winserver3"
+    WIN_READY_TIMEOUT="${WIN_READY_TIMEOUT:-180}"
+
+    # Windows Server has no early-boot unlock stage.
+    UNLOCK_KEY_ID=""
+    UNLOCK_HOST=""
     HOME_MODEM_LAN_IP=""
     HOME_MODEM_LAN_HOST=""
     HOME_WG_GW=""
@@ -178,11 +204,13 @@ run_s() {
     fi
 }
 
-# TCP probe (port $UNLOCK_PORT) over many hosts, concurrently. Prints responders.
-probe_tcp() {
+# TCP probe over many hosts, concurrently. Prints responders.
+probe_tcp_port() {
+    local port="$1"
+    shift
     local -a hosts=("$@")
     (( ${#hosts[@]} == 0 )) && return 0
-    python3 - "$UNLOCK_PORT" "$PROBE_TIMEOUT" "${hosts[@]}" <<'PY' 2>/dev/null
+    python3 - "$port" "$PROBE_TIMEOUT" "${hosts[@]}" <<'PY' 2>/dev/null
 import concurrent.futures
 import socket
 import sys
@@ -205,6 +233,11 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=len(hosts)) as pool:
         if result:
             print(result)
 PY
+}
+
+# TCP probe on the early-boot/unlock port.
+probe_tcp() {
+    probe_tcp_port "$UNLOCK_PORT" "$@"
 }
 
 ping_ok() {
@@ -271,14 +304,15 @@ banner_stage() {
     esac
 }
 
-on_target_lan() {
+on_lan() {
+    local prefix="$1"
     # Primary: netlink-based address listing (Linux / desktops).
-    if ip -4 -o addr show scope global 2>/dev/null | grep -qF "inet ${LAN_PREFIX}"; then
+    if ip -4 -o addr show scope global 2>/dev/null | grep -qF "inet ${prefix}"; then
         return 0
     fi
     # Fallback: Android/Termux denies netlink to unprivileged users, so ask the
     # kernel which local address would be used to reach the target LAN.
-    python3 - "$LAN_PREFIX" <<'PY' 2>/dev/null
+    python3 - "$prefix" <<'PY' 2>/dev/null
 import socket
 import sys
 
@@ -293,6 +327,10 @@ finally:
     sock.close()
 sys.exit(0 if local_ip.startswith(prefix) else 1)
 PY
+}
+
+on_target_lan() {
+    on_lan "$LAN_PREFIX"
 }
 
 unlock_via_ip() {
@@ -640,7 +678,7 @@ work_flow() {
 
         for node in "${WAKE_ROUTERS[@]}"; do
             log_step "wake via ${node}"
-            if run_s "$node" "wake-workpc" >/dev/null 2>&1; then
+            if run_s "$node" "wake-work" >/dev/null 2>&1; then
                 router_ok=1
             fi
         done
@@ -746,6 +784,101 @@ work_flow() {
 }
 
 # ==============================================================================
+# Windows Server flow (no initramfs unlock: WoL + wait for sshd)
+# ==============================================================================
+
+WIN_STATE="OFFLINE"
+WIN_IP=""
+
+winserver_detect() {
+    WIN_STATE="OFFLINE"
+    WIN_IP=""
+    if [[ -n "$(probe_tcp_port "$WIN_SSH_PORT" "$LAN_IP")" ]]; then
+        WIN_STATE="ONLINE"
+        WIN_IP="$LAN_IP"
+    fi
+}
+
+winserver_flow() {
+    local mode router_ok=0 node limit elapsed start
+    local spinner=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
+
+    if on_target_lan; then
+        mode="lan"
+        log_info "Path: work LAN (${LAN_PREFIX}x)"
+    else
+        mode="remote"
+        log_info "Path: outside the work LAN (WAN)"
+    fi
+
+    echo -ne "${GRAY}[*] Checking ${TARGET_LABEL} state... ${RESET}"
+    winserver_detect
+    if [[ "$WIN_STATE" == "ONLINE" ]]; then
+        echo -e "${GREEN}${BOLD}ONLINE${RESET} ${GRAY}(${WIN_IP})${RESET}"
+        log_ok "Server is up and sshd answers."
+        log_info "To connect: s winserver3"
+        exit 0
+    fi
+    echo -e "${YELLOW}OFFLINE${RESET}"
+
+    # --- wake ---------------------------------------------------------------
+    echo -e "\n${BOLD}[1/2] Sending Magic Packet...${RESET}"
+    if [[ "$mode" == "lan" ]]; then
+        log_step "broadcast L2 (${BROADCAST_IP})"
+        send_local_broadcast_magic_packet "$TARGET_MAC" "$BROADCAST_IP"
+    fi
+
+    for node in "${WAKE_ROUTERS[@]}"; do
+        log_step "wake via ${node}"
+        if run_s "$node" "$WIN_WAKE_ACTION" >/dev/null 2>&1; then
+            router_ok=1
+        fi
+    done
+
+    if (( ! router_ok )); then
+        if [[ "$mode" == "remote" ]]; then
+            die "No wake router was reachable (mastermind-mikrotik-router/mastermind-wan-mikrotik-router). Check the WAN/VPN connection."
+        fi
+        log_warn "No router confirmed the wake command; local broadcast was sent."
+    else
+        log_ok "WoL sent."
+    fi
+
+    if [[ "$mode" == "remote" ]]; then
+        log_info "Wake packet sent over the WAN. sshd on ${LAN_IP} is not reachable from here,"
+        log_info "so reachability cannot be verified remotely. Give it 1-2 minutes, then: s winserver3"
+        exit 0
+    fi
+
+    # --- wait ---------------------------------------------------------------
+    limit="$WIN_READY_TIMEOUT"
+    echo -e "\n${BOLD}[2/2] Waiting for SSH (port ${WIN_SSH_PORT})...${RESET}"
+    start=$(date +%s)
+    while true; do
+        elapsed=$(( $(date +%s) - start ))
+        if (( elapsed >= limit )); then
+            break
+        fi
+        echo -ne "\r  ${CYAN}${spinner[$((elapsed % 10))]}${RESET} Waiting... [${elapsed}s] "
+        winserver_detect
+        if [[ "$WIN_STATE" == "ONLINE" ]]; then
+            echo ""
+            log_ok "Server is up (${elapsed}s)."
+            log_info "To connect: s winserver3"
+            exit 0
+        fi
+        sleep 2
+    done
+
+    echo ""
+    log_err "Server did not answer on port ${WIN_SSH_PORT} within ${limit}s."
+    if [[ "$mode" == "remote" ]]; then
+        log_info "Remote wake needs the mastermind WAN router; the SSH probe still targets the LAN IP."
+    fi
+    exit 1
+}
+
+# ==============================================================================
 # Main
 # ==============================================================================
 
@@ -755,10 +888,10 @@ echo -e "${BOLD}${CYAN}          ⚡ SMART WAKE-ON-LAN CONTROLLER ⚡        ${R
 echo -e "${BOLD}${BLUE}====================================================${RESET}"
 echo -e "${GRAY}Target Host:${RESET} ${TARGET_LABEL} (${BOLD}${TARGET_MAC}${RESET})\n"
 
-if [[ "$TARGET" == "homepc" ]]; then
-    home_flow
-else
-    work_flow
-fi
+case "$TARGET" in
+    home)        home_flow ;;
+    winserver3)  winserver_flow ;;
+    *)           work_flow ;;
+esac
 
 exit 0
