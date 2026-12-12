@@ -81,7 +81,7 @@ if [[ "$TARGET" == "home" ]]; then
     LAN_PREFIX="192.168.0."
     LAN_IP="192.168.0.100"
     BROADCAST_IP="192.168.0.255"
-    OS_ROUTES=("10.50.0.2")
+    OS_ROUTES=("10.50.0.100")
     REMOTE_ROUTES=()
     WAKE_ROUTERS=()
     UNLOCK_KEY_ID="home-unlock"
@@ -92,7 +92,7 @@ if [[ "$TARGET" == "home" ]]; then
     HOME_MODEM_LAN_HOST="x28-home"
     HOME_WG_GW="10.50.0.1"
     HOME_MODEM_WG_HOST="x28-wg"
-    HOME_MODEM_WG_IP="10.50.0.5"
+    HOME_MODEM_WG_IP="10.50.0.102"
     UNLOCK_HOST_WG="home-unlock-wg"
 elif [[ "$TARGET" == "work" ]]; then
     TARGET_LABEL="Work PC"
