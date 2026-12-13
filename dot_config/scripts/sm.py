@@ -381,7 +381,12 @@ def restore_backup(paths: Paths, backup: Path, prune: bool) -> bool:
 def write_journal(paths: Paths, entry: Dict[str, Any]) -> None:
     _ensure_state(paths.state_dir)
     entry = dict(entry, started=_stamp())
-    (paths.state_dir / "journal.json").write_text(json.dumps(entry, indent=2), encoding="utf-8")
+    journal = paths.state_dir / "journal.json"
+    journal.write_text(json.dumps(entry, indent=2), encoding="utf-8")
+    try:
+        journal.chmod(0o600)
+    except Exception:
+        pass
 
 
 def clear_journal(paths: Paths) -> None:
@@ -561,7 +566,12 @@ def save_state(paths: Paths, rev: Optional[int], vault_url: str) -> None:
         "device": get_current_host_name(paths.name_file),
         "updated": _stamp(),
     }
-    (paths.state_dir / "state.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    state_file = paths.state_dir / "state.json"
+    state_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    try:
+        state_file.chmod(0o600)
+    except Exception:
+        pass
 
 
 def fetch_cloud_payload(vault_url: str, version: Optional[int]) -> Optional[Tuple[bytes, Optional[int]]]:
