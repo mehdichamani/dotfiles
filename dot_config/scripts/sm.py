@@ -27,7 +27,6 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
-import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
@@ -53,8 +52,8 @@ IGNORE_PATTERNS = {
     "authorized_keys.old",
 }
 
-# Dependencies per operation. `age` becomes required in the encryption phase.
-DEPS_CLOUD = ("tar", "openssl")
+# Dependencies per operation.
+DEPS_CLOUD = ("tar", "age")
 DEPS_SYNC = ("tar",)
 
 
@@ -174,7 +173,7 @@ def install_hint(name: str) -> str:
     """Return a platform-appropriate install command for a missing dependency."""
     prefix = os.environ.get("PREFIX", "")
     if "com.termux" in prefix:
-        pkg = "age" if name == "age" else ("tar" if name == "tar" else "openssl")
+        pkg = name
         return f"pkg install {pkg}"
     if shutil.which("pacman"):
         return f"sudo pacman -S {name}"
@@ -232,17 +231,6 @@ def validate_tar_members(path: Path, gzipped: bool) -> Optional[str]:
     for line in result.stdout.splitlines():
         if line.strip() and _unsafe_member(line.strip()):
             return line.strip()
-    return None
-
-
-def validate_zip_members(path: Path) -> Optional[str]:
-    try:
-        with zipfile.ZipFile(path) as archive:
-            for name in archive.namelist():
-                if _unsafe_member(name):
-                    return name
-    except Exception:
-        return None
     return None
 
 
@@ -468,66 +456,37 @@ def extract_remote_target(paths: Paths, host: str, target_dir: Path) -> bool:
 
 
 # ==============================================================================
-# ENCRYPTION (openssl for now; age in the next phase)
+# ENCRYPTION (age: scrypt + ChaCha20-Poly1305, passphrase mode)
 # ==============================================================================
 
 
 def decrypt_payload(ciphertext_bytes: bytes, target_dir: Path) -> bool:
-    """Decrypt an openssl AES-256-CBC payload and extract it into target_dir."""
-    try:
-        passphrase = getpass.getpass(f"{CYAN}🔒 Enter master passphrase for cloud vault: {RESET}")
-    except (KeyboardInterrupt, EOFError):
-        print("\nAborted.")
-        sys.exit(1)
-    if not passphrase:
-        print(f"{RED}❌ Passphrase cannot be empty.{RESET}", file=sys.stderr)
-        return False
+    """Decrypt an age passphrase payload and extract the tar inside it."""
+    with tempfile.TemporaryDirectory(prefix="sm_decrypt_") as stage:
+        enc_path = Path(stage) / "payload.age"
+        tar_path = Path(stage) / "payload.tar"
+        enc_path.write_bytes(ciphertext_bytes)
 
-    with tempfile.NamedTemporaryFile("wb", delete=False) as enc_file, \
-            tempfile.NamedTemporaryFile("wb", delete=False) as dec_file:
-        enc_path = Path(enc_file.name)
-        dec_path = Path(dec_file.name)
-        enc_file.write(ciphertext_bytes)
+        result = subprocess.run(["age", "-d", "-o", str(tar_path), str(enc_path)])
+        if result.returncode != 0 or not tar_path.exists():
+            print(
+                f"{RED}❌ Decryption failed: wrong passphrase or tampered payload.{RESET}",
+                file=sys.stderr,
+            )
+            return False
 
-    try:
-        base = ["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2",
-                "-in", str(enc_path), "-out", str(dec_path), "-pass", f"pass:{passphrase}"]
-        result = subprocess.run(base + ["-salt"], capture_output=True)
+        gzipped = tar_path.read_bytes()[:2] == b"\x1f\x8b"
+        unsafe = validate_tar_members(tar_path, gzipped=gzipped)
+        if unsafe:
+            print(f"{RED}❌ Refusing to extract unsafe path: {unsafe}{RESET}", file=sys.stderr)
+            return False
+
+        cmd = ["tar", "-xzf" if gzipped else "-xf", str(tar_path), "-C", str(target_dir)]
+        result = subprocess.run(cmd, capture_output=True, text=True)
         if result.returncode != 0:
-            result = subprocess.run(base, capture_output=True)
-            if result.returncode != 0:
-                print(f"{RED}❌ Decryption failed. Incorrect passphrase or corrupted payload.{RESET}",
-                      file=sys.stderr)
-                return False
-
-        magic = dec_path.read_bytes()[:4]
-        if magic.startswith(b"\x1f\x8b"):
-            unsafe = validate_tar_members(dec_path, gzipped=True)
-            if unsafe:
-                print(f"{RED}❌ Refusing to extract unsafe path: {unsafe}{RESET}", file=sys.stderr)
-                return False
-            result = subprocess.run(["tar", "-xzf", str(dec_path), "-C", str(target_dir)],
-                                    capture_output=True)
-            if result.returncode != 0:
-                print(f"{RED}❌ Failed to unpack tar.gz archive.{RESET}", file=sys.stderr)
-                return False
-        elif magic.startswith(b"PK\x03\x04"):
-            unsafe = validate_zip_members(dec_path)
-            if unsafe:
-                print(f"{RED}❌ Refusing to extract unsafe path: {unsafe}{RESET}", file=sys.stderr)
-                return False
-            with zipfile.ZipFile(dec_path) as archive:
-                archive.extractall(target_dir)
-        else:
-            unsafe = validate_tar_members(dec_path, gzipped=False)
-            if unsafe:
-                print(f"{RED}❌ Refusing to extract unsafe path: {unsafe}{RESET}", file=sys.stderr)
-                return False
-            result = subprocess.run(["tar", "-xf", str(dec_path), "-C", str(target_dir)],
-                                    capture_output=True)
-            if result.returncode != 0:
-                print(f"{RED}❌ Failed to unpack tar archive.{RESET}", file=sys.stderr)
-                return False
+            print(f"{RED}❌ Failed to unpack payload: {result.stderr.strip()}{RESET}",
+                  file=sys.stderr)
+            return False
 
         # Normalize nested 'ssh' or '.ssh' directories from older payloads.
         for sub in ("ssh", ".ssh"):
@@ -540,16 +499,67 @@ def decrypt_payload(ciphertext_bytes: bytes, target_dir: Path) -> bool:
                     shutil.move(str(item), str(target_dir))
                 nested.rmdir()
         return True
+
+
+def build_payload(ssh_dir: Path, out_path: Path) -> bool:
+    """tar the ssh dir and encrypt it with age -p (prompts on the terminal)."""
+    tar_cmd = ["tar", "--warning=no-file-changed", "--exclude=.git",
+               "--exclude=known_hosts*", "-czf", "-", "-C", str(ssh_dir), "."]
+    try:
+        producer = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        consumer = subprocess.Popen(["age", "-p", "-o", str(out_path)], stdin=producer.stdout)
+        producer.stdout.close()
+        age_rc = consumer.wait()
+        _, tar_err = producer.communicate()
     except Exception as exc:
-        print(f"{RED}❌ Extraction error: {exc}{RESET}", file=sys.stderr)
+        print(f"{RED}❌ Encryption failed: {exc}{RESET}", file=sys.stderr)
         return False
-    finally:
-        for path in (enc_path, dec_path):
-            if path.exists():
-                path.unlink()
+
+    if age_rc != 0 or producer.returncode != 0:
+        print(f"{RED}❌ Encryption failed: {tar_err.decode().strip()}{RESET}", file=sys.stderr)
+        if out_path.exists():
+            out_path.unlink()
+        return False
+    return True
 
 
-def fetch_cloud_payload(vault_url: str, version: Optional[int]) -> Optional[bytes]:
+def fetch_meta(vault_url: str) -> Optional[Dict[str, Any]]:
+    """Return the remote snapshot metadata (rev, device, time, size)."""
+    request = urllib.request.Request(
+        f"{vault_url.rstrip('/')}/api/meta",
+        headers={"User-Agent": "cf-ssh-sync/client"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def load_state(paths: Paths) -> Dict[str, Any]:
+    state_file = paths.state_dir / "state.json"
+    if not state_file.is_file():
+        return {}
+    try:
+        return json.loads(state_file.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_state(paths: Paths, rev: Optional[int], vault_url: str) -> None:
+    if rev is None:
+        return
+    _ensure_state(paths.state_dir)
+    payload = {
+        "vault": vault_url,
+        "rev": rev,
+        "device": get_current_host_name(paths.name_file),
+        "updated": _stamp(),
+    }
+    (paths.state_dir / "state.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def fetch_cloud_payload(vault_url: str, version: Optional[int]) -> Optional[Tuple[bytes, Optional[int]]]:
     url = f"{vault_url.rstrip('/')}/data"
     if version is not None and version > 0:
         url += f"?v={version}"
@@ -557,7 +567,9 @@ def fetch_cloud_payload(vault_url: str, version: Optional[int]) -> Optional[byte
     request = urllib.request.Request(url, headers={"User-Agent": "cf-ssh-sync/client"})
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
-            return response.read()
+            rev_header = response.headers.get("X-Vault-Rev", "")
+            rev = int(rev_header) if rev_header.isdigit() else None
+            return response.read(), rev
     except urllib.error.HTTPError as exc:
         label = f"version {version}" if version else "latest"
         if exc.code == 404:
@@ -569,96 +581,91 @@ def fetch_cloud_payload(vault_url: str, version: Optional[int]) -> Optional[byte
     return None
 
 
-def extract_cloud_target(vault_url: str, version: Optional[int], target_dir: Path) -> bool:
-    payload = fetch_cloud_payload(vault_url, version)
-    if payload is None:
+def extract_cloud_target(
+    paths: Paths, vault_url: str, version: Optional[int], target_dir: Path
+) -> bool:
+    fetched = fetch_cloud_payload(vault_url, version)
+    if fetched is None:
         return False
-    return decrypt_payload(payload, target_dir)
+    payload, rev = fetched
+    if not decrypt_payload(payload, target_dir):
+        return False
+    if version is None:
+        save_state(paths, rev, vault_url)
+    return True
 
 
-def upload_local_to_cloud(ssh_dir: Path, vault_url: str, sync_token: Optional[str]) -> bool:
-    """Encrypt ~/.ssh and upload the payload to the cloud vault."""
+def upload_local_to_cloud(
+    paths: Paths, vault_url: str, sync_token: Optional[str], force: bool = False
+) -> int:
+    """Encrypt the ssh dir with age and upload it. Returns 0/1/3 (3 = conflict)."""
+    ssh_dir = paths.ssh_dir
     if not ssh_dir.is_dir():
         print(f"{RED}❌ Local directory {ssh_dir} does not exist.{RESET}", file=sys.stderr)
-        return False
+        return 1
 
-    try:
-        passphrase = getpass.getpass(f"{CYAN}🔒 Enter encryption passphrase for uploading to cloud: {RESET}")
-    except (KeyboardInterrupt, EOFError):
-        print("\nAborted.")
-        return False
-    if not passphrase:
-        print(f"{RED}❌ Passphrase cannot be empty.{RESET}", file=sys.stderr)
-        return False
+    meta = fetch_meta(vault_url)
+    state = load_state(paths)
+    known_rev = state.get("rev")
+    remote_rev = meta.get("rev") if meta else None
 
+    if not force and known_rev is not None and remote_rev is not None and known_rev != remote_rev:
+        print(f"\n{RED}{BOLD}❌ Conflict: the cloud vault moved ahead of this device.{RESET}")
+        print(f"   this device last saw rev {known_rev}, remote is rev {remote_rev}")
+        if meta:
+            print(f"   last writer : {meta.get('device', '?')} at {meta.get('updated', '?')}")
+        print(f"\n   {CYAN}sm pull{RESET}   merge the remote snapshot first")
+        print(f"   {CYAN}sm push --force{RESET}   overwrite the remote snapshot\n")
+        return 3
+
+    require_tty("push")
     token = sync_token
     if not token:
         try:
             token = getpass.getpass(f"{YELLOW}🔑 Enter SYNC_TOKEN (press Enter if not required): {RESET}").strip()
         except (KeyboardInterrupt, EOFError):
             print("\nAborted.")
-            return False
+            return 1
 
-    print(f"\n{BOLD}{CYAN}🚀 Archiving & encrypting {ssh_dir} with AES-256-CBC...{RESET}")
-    with tempfile.TemporaryDirectory(prefix="ssh_upload_") as stage, \
-            tempfile.NamedTemporaryFile(prefix="payload_", suffix=".enc", delete=False) as enc_file:
-        enc_path = Path(enc_file.name)
-        stage_ssh = Path(stage) / "ssh"
-        stage_ssh.mkdir(parents=True, exist_ok=True)
+    print(f"\n{BOLD}{CYAN}🚀 Archiving {ssh_dir} and encrypting with age...{RESET}")
+    with tempfile.TemporaryDirectory(prefix="ssh_upload_") as stage:
+        enc_path = Path(stage) / "payload.age"
+        if not build_payload(ssh_dir, enc_path):
+            return 1
 
-        for item in ssh_dir.iterdir():
-            if should_ignore(item.name):
-                continue
-            dest = stage_ssh / item.name
-            if item.is_dir():
-                shutil.copytree(str(item), str(dest), dirs_exist_ok=True)
-            else:
-                shutil.copy2(str(item), str(dest))
+        headers = {
+            "Content-Type": "application/octet-stream",
+            "User-Agent": "cf-ssh-sync/client",
+            "X-Device": get_current_host_name(paths.name_file),
+        }
+        if token:
+            headers["X-Sync-Token"] = token
+        if known_rev is not None and not force:
+            headers["If-Match"] = str(known_rev)
 
-        tar_cmd = ["tar", "--warning=no-file-changed", "--exclude=.git",
-                   "--exclude=known_hosts*", "-C", stage, "-czf", "-", "."]
-        enc_cmd = ["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt",
-                   "-pass", f"pass:{passphrase}", "-out", str(enc_path)]
+        print(f"{CYAN}🌐 Uploading encrypted payload to {vault_url}...{RESET}")
+        request = urllib.request.Request(
+            f"{vault_url.rstrip('/')}/data", data=enc_path.read_bytes(),
+            headers=headers, method="POST",
+        )
         try:
-            producer = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            consumer = subprocess.Popen(enc_cmd, stdin=producer.stdout,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            producer.stdout.close()
-            _, enc_err = consumer.communicate()
-            _, tar_err = producer.communicate()
-            if producer.returncode != 0 or consumer.returncode != 0:
-                print(f"{RED}❌ Encryption failed: {enc_err.decode().strip() or tar_err.decode().strip()}{RESET}")
-                return False
-
-            payload = enc_path.read_bytes()
-            headers = {
-                "Content-Type": "application/octet-stream",
-                "User-Agent": "cf-ssh-sync/client",
-            }
-            if token:
-                headers["X-Sync-Token"] = token
-            print(f"{CYAN}🌐 Uploading encrypted payload to {vault_url}...{RESET}")
-            request = urllib.request.Request(
-                f"{vault_url.rstrip('/')}/data", data=payload, headers=headers, method="POST"
-            )
-            with urllib.request.urlopen(request, timeout=20) as response:
-                if response.status in (200, 201):
-                    print(f"{GREEN}✔ Successfully pushed encrypted vault payload to Cloudflare KV!{RESET}\n")
-                    return True
-                print(f"{RED}❌ Upload returned HTTP {response.status}{RESET}")
-                return False
+            with urllib.request.urlopen(request, timeout=30) as response:
+                rev = response.headers.get("X-Vault-Rev")
+                save_state(paths, int(rev) if rev and rev.isdigit() else None, vault_url)
+                print(f"{GREEN}✔ Pushed to Cloud Vault (rev {rev or '?'}).{RESET}\n")
+                return 0
         except urllib.error.HTTPError as exc:
             if exc.code == 401:
                 print(f"{RED}❌ Unauthorized (401): Invalid or missing SYNC_TOKEN.{RESET}")
+            elif exc.code == 409:
+                print(f"{RED}❌ Conflict (409): another device pushed in the meantime. "
+                      f"Run 'sm pull' or 'sm push --force'.{RESET}")
             else:
                 print(f"{RED}❌ HTTP Error {exc.code}: {exc.reason}{RESET}")
-            return False
+            return 1
         except Exception as exc:
             print(f"{RED}❌ Upload error: {exc}{RESET}")
-            return False
-        finally:
-            if enc_path.exists():
-                enc_path.unlink()
+            return 1
 
 
 def restore_cloud_to_local(cloud_dir: Path, ssh_dir: Path, prune: bool = False) -> None:
@@ -847,9 +854,8 @@ def cmd_push(args: argparse.Namespace, paths: Paths) -> int:
         return 2
 
     require_deps(*DEPS_CLOUD)
-    require_tty("push")
     print(f"{BOLD}{MAGENTA}== Push SSH & Secrets to Cloud Vault ({vault_url}) =={RESET}")
-    return 0 if upload_local_to_cloud(paths.ssh_dir, vault_url, sync_token) else 1
+    return upload_local_to_cloud(paths, vault_url, sync_token, force=getattr(args, "force", False))
 
 
 def cmd_pull(args: argparse.Namespace, paths: Paths) -> int:
@@ -864,7 +870,7 @@ def cmd_pull(args: argparse.Namespace, paths: Paths) -> int:
     with tempfile.TemporaryDirectory(prefix="ssh_pull_") as stage:
         stage_dir = Path(stage) / "vault"
         stage_dir.mkdir(parents=True, exist_ok=True)
-        if not extract_cloud_target(vault_url, args.version, stage_dir):
+        if not extract_cloud_target(paths, vault_url, args.version, stage_dir):
             return 1
 
         identical, _ = compare_directories(
@@ -1094,7 +1100,7 @@ def cmd_status(args: argparse.Namespace, paths: Paths) -> int:
     with tempfile.TemporaryDirectory(prefix="ssh_status_") as stage:
         stage_dir = Path(stage) / "cloud"
         stage_dir.mkdir(parents=True, exist_ok=True)
-        if not extract_cloud_target(vault_url, None, stage_dir):
+        if not extract_cloud_target(paths, vault_url, None, stage_dir):
             return 1
 
         local_files = get_dir_file_hashes(paths.ssh_dir)
@@ -1205,13 +1211,10 @@ def cmd_doctor(args: argparse.Namespace, paths: Paths) -> int:
     print(f"  device     : {get_current_host_name(paths.name_file)}")
 
     print(f"\n{BOLD}Dependencies{RESET}")
-    for name in ("tar", "openssl", "age"):
+    for name in ("tar", "age"):
         found = shutil.which(name)
         if found:
             print(f"  {GREEN}✔{RESET} {name:<8} {DIM}{found}{RESET}")
-        elif name == "age":
-            print(f"  {YELLOW}○{RESET} age      not installed — {DIM}required by the encryption phase{RESET}")
-            print(f"             {DIM}{install_hint('age')}{RESET}")
         else:
             print(f"  {RED}✖{RESET} {name:<8} missing → {BOLD}{install_hint(name)}{RESET}")
 
@@ -1286,7 +1289,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="subcommand")
 
-    subparsers.add_parser("push", aliases=["send"], help="Encrypt and upload local ~/.ssh to Cloud Vault")
+    push = subparsers.add_parser("push", aliases=["send"], help="Encrypt and upload local ~/.ssh to Cloud Vault")
+    push.add_argument("--force", action="store_true",
+                      help="Push even if another device advanced the cloud vault")
 
     pull = subparsers.add_parser("pull", aliases=["get"],
                                  help="Download, diff and apply a Cloud Vault snapshot")
