@@ -13,6 +13,8 @@ complete -c sm -n '__fish_is_first_token' -a pull    -d "Pull and decrypt Cloud 
 complete -c sm -n '__fish_is_first_token' -a get     -d "Alias for pull"
 complete -c sm -n '__fish_is_first_token' -a status  -d "Check local status against cloud"
 complete -c sm -n '__fish_is_first_token' -a history -d "List cloud snapshot versions"
+complete -c sm -n '__fish_is_first_token' -a rekey   -d "Re-encrypt with a new passphrase"
+complete -c sm -n '__fish_is_first_token' -a purge   -d "Delete historical snapshots"
 complete -c sm -n '__fish_is_first_token' -a backup  -d "List local backups"
 complete -c sm -n '__fish_is_first_token' -a restore -d "Restore a local backup"
 complete -c sm -n '__fish_is_first_token' -a undo    -d "Undo the last write"

@@ -7,6 +7,11 @@ Commands
   sync [peer]     P2P sync ~/.ssh with mesh peers from devices.toml
   status          Compare local ~/.ssh with the latest cloud snapshot
   history         List cloud snapshot versions
+  purge           Delete all historical cloud snapshots
+  rekey           Re-encrypt the vault with a new master passphrase
+  backup          List local backups of ~/.ssh
+  restore [x]     Restore a local backup (name, index or 'latest')
+  undo            Undo the last write (restore the newest backup)
   doctor          Check dependencies, paths, permissions and connectivity
 
 The core is this single Python file; the fish/PowerShell wrappers only call it.
@@ -31,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 DEFAULT_VAULT_URL = "https://ssh.ajbv.ir"
 
 # Terminal colors
@@ -721,6 +726,41 @@ def fetch_history(vault_url: str) -> List[dict]:
         return []
 
 
+def purge_history(vault_url: str, sync_token: Optional[str]) -> bool:
+    """Delete every historical snapshot (they stay openable with the old passphrase)."""
+    token = sync_token
+    if not token:
+        try:
+            token = getpass.getpass(f"{YELLOW}🔑 Enter SYNC_TOKEN: {RESET}").strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\nAborted.")
+            return False
+
+    headers = {"User-Agent": "cf-ssh-sync/client"}
+    if token:
+        headers["X-Sync-Token"] = token
+    request = urllib.request.Request(
+        f"{vault_url.rstrip('/')}/api/history", headers=headers, method="DELETE"
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            if response.status in (200, 204):
+                print(f"{GREEN}✔ Old snapshots deleted.{RESET}")
+                return True
+            print(f"{RED}❌ Purge returned HTTP {response.status}{RESET}")
+            return False
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            print(f"{RED}❌ Unauthorized (401): invalid or missing SYNC_TOKEN.{RESET}")
+        elif exc.code in (404, 405):
+            print(f"{YELLOW}○ This worker does not support purging history; nothing deleted.{RESET}")
+        else:
+            print(f"{RED}❌ HTTP Error {exc.code}: {exc.reason}{RESET}")
+    except Exception as exc:
+        print(f"{RED}❌ Purge failed: {exc}{RESET}")
+    return False
+
+
 # ==============================================================================
 # COMPARISON
 # ==============================================================================
@@ -856,6 +896,65 @@ def cmd_push(args: argparse.Namespace, paths: Paths) -> int:
     require_deps(*DEPS_CLOUD)
     print(f"{BOLD}{MAGENTA}== Push SSH & Secrets to Cloud Vault ({vault_url}) =={RESET}")
     return upload_local_to_cloud(paths, vault_url, sync_token, force=getattr(args, "force", False))
+
+
+def cmd_rekey(args: argparse.Namespace, paths: Paths) -> int:
+    """Re-encrypt ~/.ssh with a new passphrase (passphrase mode = no key material)."""
+    vault_url, sync_token, explicit_url = load_vault_config(paths)
+    if paths.sandbox and not explicit_url:
+        print(
+            f"{RED}❌ حالت sandbox: ارسال به والت ابری مسدود است.{RESET}\n"
+            f"{DIM}برای آزمایش، SM_VAULT_URL را صریح به یک worker محلی (wrangler dev) بده.{RESET}",
+            file=sys.stderr,
+        )
+        return 2
+
+    require_deps(*DEPS_CLOUD)
+    print(f"{BOLD}{MAGENTA}== Rekey the Cloud Vault ({vault_url}) =={RESET}")
+    print(
+        f"{DIM}Local ~/.ssh is re-encrypted with a new passphrase and uploaded.\n"
+        f"Every other device needs the new passphrase on its next pull.\n"
+        f"Older snapshots stay openable with the OLD passphrase until deleted.{RESET}\n"
+    )
+
+    meta = fetch_meta(vault_url)
+    known_rev = load_state(paths).get("rev")
+    remote_rev = meta.get("rev") if meta else None
+    if not args.force and known_rev is not None and remote_rev is not None and known_rev != remote_rev:
+        print(f"{RED}{BOLD}❌ Conflict: the cloud vault moved ahead of this device.{RESET}")
+        print(f"   this device last saw rev {known_rev}, remote is rev {remote_rev}")
+        print(f"   {CYAN}sm pull{RESET} first, or {CYAN}sm rekey --force{RESET}\n")
+        return 3
+
+    require_tty("rekey")
+    print(f"{YELLOW}Type the NEW passphrase twice when age asks (do not leave it empty).{RESET}")
+    rc = upload_local_to_cloud(paths, vault_url, sync_token, force=args.force)
+    if rc != 0:
+        return rc
+
+    if args.keep_history:
+        print(f"{YELLOW}○ Old snapshots kept — they still open with the old passphrase.{RESET}\n")
+        return 0
+
+    history = fetch_history(vault_url)
+    if not history:
+        return 0
+
+    if not args.purge:
+        try:
+            answer = input(
+                f"{YELLOW}⚠️  Delete {len(history)} old snapshot(s) now? "
+                f"They were encrypted with the old passphrase. [y/N]: {RESET}"
+            ).strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print("\nCancelled.")
+            return 130
+        if answer not in ("y", "yes"):
+            print(f"{DIM}Kept. Delete later with: sm purge{RESET}\n")
+            return 0
+
+    purge_history(vault_url, sync_token)
+    return 0
 
 
 def cmd_pull(args: argparse.Namespace, paths: Paths) -> int:
@@ -1141,6 +1240,37 @@ def cmd_history(args: argparse.Namespace, paths: Paths) -> int:
     return 0
 
 
+def cmd_purge(args: argparse.Namespace, paths: Paths) -> int:
+    """Delete all historical snapshots (they stay openable with old passphrases)."""
+    vault_url, sync_token, explicit_url = load_vault_config(paths)
+    if paths.sandbox and not explicit_url:
+        print(f"{RED}❌ حالت sandbox: عملیات روی والت ابری مسدود است.{RESET}", file=sys.stderr)
+        return 2
+
+    history = fetch_history(vault_url)
+    if not history:
+        print(f"{GREEN}✔ No snapshots to delete.{RESET}")
+        return 0
+
+    print(f"{BOLD}🗑  Snapshot history on {vault_url}{RESET}\n")
+    for entry in history:
+        print(f"  v{entry.get('version', '?')}  rev {entry.get('rev', '?')}  "
+              f"{entry.get('timestamp', '?')}  {entry.get('size', 0):,} bytes")
+    print(f"\n{YELLOW}These snapshots are still decryptable with older passphrases.{RESET}")
+
+    if not args.yes:
+        try:
+            answer = input(f"{YELLOW}⚠️  Delete all of them? [y/N]: {RESET}").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print("\nCancelled.")
+            return 130
+        if answer not in ("y", "yes"):
+            print("Aborted.")
+            return 0
+
+    return 0 if purge_history(vault_url, sync_token) else 1
+
+
 def cmd_backup(args: argparse.Namespace, paths: Paths) -> int:
     backups = list_backups(paths.state_dir)
     if not backups:
@@ -1319,6 +1449,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("status", help="Compare local ~/.ssh with the latest cloud snapshot")
     subparsers.add_parser("history", help="List cloud snapshot versions")
+
+    purge = subparsers.add_parser("purge", help="Delete all historical cloud snapshots")
+    purge.add_argument("-y", "--yes", action="store_true", help="Delete without confirmation")
+
+    rekey = subparsers.add_parser("rekey", help="Re-encrypt the vault with a new master passphrase")
+    rekey.add_argument("--force", action="store_true", help="Ignore the rev conflict check")
+    rekey.add_argument("--keep-history", action="store_true",
+                       help="Keep old snapshots (openable with the old passphrase)")
+    rekey.add_argument("--purge", action="store_true",
+                       help="Delete old snapshots without asking")
     subparsers.add_parser("backup", help="List local backups")
 
     restore = subparsers.add_parser("restore", help="Restore a local backup into ~/.ssh")
@@ -1353,6 +1493,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_status(args, paths)
     if command == "history":
         return cmd_history(args, paths)
+    if command == "purge":
+        return cmd_purge(args, paths)
+    if command == "rekey":
+        return cmd_rekey(args, paths)
     if command == "backup":
         return cmd_backup(args, paths)
     if command == "restore":

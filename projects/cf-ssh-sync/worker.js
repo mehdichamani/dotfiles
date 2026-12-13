@@ -8,6 +8,7 @@
  *   POST /data        upload ciphertext        (X-Sync-Token, optional If-Match)
  *   GET  /api/meta    { rev, updated, size, device }
  *   GET  /api/history [{ version, rev, timestamp, size, device }, ...]
+ *   DELETE /api/history  drop every snapshot        (X-Sync-Token)
  *   GET  /            short usage text
  */
 
@@ -54,6 +55,7 @@ export default {
           '  POST /data         upload ciphertext (X-Sync-Token)',
           '  GET  /api/meta     current revision',
           '  GET  /api/history  snapshot list',
+          '  DELETE /api/history purge snapshots (X-Sync-Token)',
           '',
           'Use the "sm" client: sm push / sm pull / sm status.',
         ].join('\n')
@@ -73,6 +75,20 @@ export default {
     if (path === '/api/history' && request.method === 'GET') {
       const meta = await readMeta(env);
       return json(Array.isArray(meta.history) ? meta.history : []);
+    }
+
+    // Delete every historical snapshot (used after changing the passphrase).
+    if (path === '/api/history' && request.method === 'DELETE') {
+      if (!authorized(request, env)) return json({ error: 'unauthorized' }, 401);
+      for (let i = 1; i <= MAX_VERSIONS; i += 1) {
+        await env.SSH_KV.delete(`ssh_payload_v${i}`);
+      }
+      const meta = await readMeta(env);
+      await env.SSH_KV.put(
+        'ssh_payload_meta',
+        JSON.stringify({ ...meta, history: [] })
+      );
+      return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
     }
 
     if (path === '/data' && request.method === 'GET') {
