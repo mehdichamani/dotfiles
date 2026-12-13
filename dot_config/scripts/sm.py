@@ -1222,13 +1222,20 @@ def cmd_doctor(args: argparse.Namespace, paths: Paths) -> int:
     vault_url, token, explicit = load_vault_config(paths)
     print(f"  url        : {vault_url}{' (explicit)' if explicit else ' (default)'}")
     print(f"  token      : {'set' if token else 'not set'}")
-    history = fetch_history(vault_url)
-    if history:
-        latest = history[0]
-        print(f"  remote     : {GREEN}reachable{RESET} — latest {latest.get('timestamp', '?')}, "
-              f"{latest.get('size', 0):,} bytes")
+    meta = fetch_meta(vault_url)
+    known_rev = load_state(paths).get("rev")
+    if meta is None:
+        print(f"  remote     : {RED}unreachable{RESET}")
+    elif not meta.get("rev"):
+        print(f"  remote     : {GREEN}reachable{RESET} — empty (no snapshot uploaded yet)")
     else:
-        print(f"  remote     : {YELLOW}unreachable or empty{RESET}")
+        remote_rev = meta.get("rev")
+        print(f"  remote     : {GREEN}reachable{RESET} — rev {remote_rev}, "
+              f"{meta.get('size', 0):,} bytes, {meta.get('device', '?')} at {meta.get('updated', '?')}")
+        if known_rev is not None and remote_rev != known_rev:
+            print(f"  {YELLOW}!{RESET} vault moved ahead (this device saw rev {known_rev}) → "
+                  f"{DIM}sm pull{RESET}")
+    print(f"  this device: rev {known_rev if known_rev is not None else 'unknown'}")
 
     print(f"\n{BOLD}Permissions{RESET}")
     secrets_dir = paths.ssh_dir / "secrets"
