@@ -13,7 +13,11 @@ complete -c sm -n '__fish_is_first_token' -a pull    -d "Pull and decrypt Cloud 
 complete -c sm -n '__fish_is_first_token' -a get     -d "Alias for pull"
 complete -c sm -n '__fish_is_first_token' -a status  -d "Check local status against cloud"
 complete -c sm -n '__fish_is_first_token' -a history -d "List cloud snapshot versions"
+complete -c sm -n '__fish_is_first_token' -a backup  -d "List local backups"
+complete -c sm -n '__fish_is_first_token' -a restore -d "Restore a local backup"
+complete -c sm -n '__fish_is_first_token' -a undo    -d "Undo the last write"
 complete -c sm -n '__fish_is_first_token' -a doctor  -d "Check dependencies and paths"
+complete -c sm -n '__fish_seen_subcommand_from pull get' -l prune -d "Delete local files missing from the snapshot"
 
 # Flags
 complete -c sm -n '__fish_seen_subcommand_from sync pull get' -s n -l dry-run -d "Preview changes without applying"

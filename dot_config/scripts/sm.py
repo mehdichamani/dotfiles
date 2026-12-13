@@ -15,6 +15,7 @@ The core is this single Python file; the fish/PowerShell wrappers only call it.
 from __future__ import annotations
 
 import argparse
+import datetime
 import getpass
 import hashlib
 import json
@@ -290,6 +291,123 @@ def apply_permissions(ssh_dir: Path) -> None:
 
 
 # ==============================================================================
+# LOCAL BACKUPS (safety net for every write into ~/.ssh)
+# ==============================================================================
+
+BACKUP_KEEP = 10
+
+
+def _stamp() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def _ensure_state(state_dir: Path) -> None:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        state_dir.chmod(0o700)
+    except Exception:
+        pass
+
+
+def create_backup(paths: Paths, reason: str) -> Optional[Path]:
+    """Snapshot the whole ssh dir into state/backups and prune old copies."""
+    if not paths.ssh_dir.is_dir():
+        return None
+    backup_dir = paths.state_dir / "backups"
+    _ensure_state(paths.state_dir)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        backup_dir.chmod(0o700)
+    except Exception:
+        pass
+
+    dest = backup_dir / f"{_stamp()}-{reason}.tar.gz"
+    result = subprocess.run(
+        ["tar", "--warning=no-file-changed", "--exclude=.git", "-czf", str(dest),
+         "-C", str(paths.ssh_dir), "."],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        print(f"{YELLOW}⚠️  Backup failed: {result.stderr.strip()}{RESET}", file=sys.stderr)
+        if dest.exists():
+            dest.unlink()
+        return None
+    try:
+        dest.chmod(0o600)
+    except Exception:
+        pass
+    print(f"{DIM}🗂  backup: {dest.name}{RESET}")
+
+    old = sorted(backup_dir.glob("*.tar.gz"), key=lambda p: p.stat().st_mtime)
+    for stale in old[:-BACKUP_KEEP]:
+        try:
+            stale.unlink()
+        except Exception:
+            pass
+    return dest
+
+
+def list_backups(state_dir: Path) -> List[Path]:
+    backup_dir = state_dir / "backups"
+    if not backup_dir.is_dir():
+        return []
+    return sorted(backup_dir.glob("*.tar.gz"), key=lambda p: p.stat().st_mtime)
+
+
+def _resolve_backup(state_dir: Path, target: str) -> Optional[Path]:
+    backups = list_backups(state_dir)
+    if not backups:
+        return None
+    if target in ("", "latest", "-1"):
+        return backups[-1]
+    if target.isdigit():
+        index = int(target)
+        newest_first = list(reversed(backups))
+        return newest_first[index - 1] if 1 <= index <= len(newest_first) else None
+    for path in reversed(backups):
+        if path.name == target or path.name.startswith(target) or target in path.name:
+            return path
+    return None
+
+
+def restore_backup(paths: Paths, backup: Path, prune: bool) -> bool:
+    """Extract a backup over the ssh dir; optionally delete files it lacks."""
+    print(f"{CYAN}⏪ Restoring {backup.name} into {paths.ssh_dir}...{RESET}")
+    with tempfile.TemporaryDirectory(prefix="ssh_restore_") as stage:
+        stage_dir = Path(stage) / "restore"
+        stage_dir.mkdir()
+        result = subprocess.run(["tar", "-xzf", str(backup), "-C", str(stage_dir)],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            print(f"{RED}❌ Could not unpack {backup.name}: {result.stderr.strip()}{RESET}")
+            return False
+        restore_cloud_to_local(stage_dir, paths.ssh_dir, prune=prune)
+    return True
+
+
+def write_journal(paths: Paths, entry: Dict[str, Any]) -> None:
+    _ensure_state(paths.state_dir)
+    entry = dict(entry, started=_stamp())
+    (paths.state_dir / "journal.json").write_text(json.dumps(entry, indent=2), encoding="utf-8")
+
+
+def clear_journal(paths: Paths) -> None:
+    journal = paths.state_dir / "journal.json"
+    if journal.exists():
+        journal.unlink()
+
+
+def read_journal(paths: Paths) -> Optional[Dict[str, Any]]:
+    journal = paths.state_dir / "journal.json"
+    if not journal.exists():
+        return None
+    try:
+        return json.loads(journal.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+# ==============================================================================
 # REMOTE (P2P) HELPERS
 # ==============================================================================
 
@@ -543,8 +661,11 @@ def upload_local_to_cloud(ssh_dir: Path, vault_url: str, sync_token: Optional[st
                 enc_path.unlink()
 
 
-def restore_cloud_to_local(cloud_dir: Path, ssh_dir: Path) -> None:
-    """Merge an extracted vault snapshot into the local ssh dir."""
+def restore_cloud_to_local(cloud_dir: Path, ssh_dir: Path, prune: bool = False) -> None:
+    """Merge an extracted vault snapshot into the local ssh dir.
+
+    With prune=True, files that do not exist in the snapshot are deleted.
+    """
     print(f"\n{BOLD}{CYAN}📥 Restoring vault into {ssh_dir}...{RESET}")
     ssh_dir.mkdir(parents=True, exist_ok=True)
     for item in cloud_dir.iterdir():
@@ -555,6 +676,27 @@ def restore_cloud_to_local(cloud_dir: Path, ssh_dir: Path) -> None:
             shutil.copytree(str(item), str(dest), dirs_exist_ok=True)
         else:
             shutil.copy2(str(item), str(dest))
+
+    if prune:
+        source_files = set(get_dir_file_hashes(cloud_dir))
+        removed = 0
+        for rel in get_dir_file_hashes(ssh_dir):
+            if rel not in source_files:
+                try:
+                    (ssh_dir / rel).unlink()
+                    removed += 1
+                except Exception:
+                    pass
+        for root, _, _ in os.walk(ssh_dir, topdown=False):
+            path = Path(root)
+            if path != ssh_dir and not any(path.iterdir()):
+                try:
+                    path.rmdir()
+                except Exception:
+                    pass
+        if removed:
+            print(f"{MAGENTA}🧹 Removed {removed} file(s) that were not in the snapshot.{RESET}")
+
     apply_permissions(ssh_dir)
     print(f"{GREEN}✔ Restored vault files into {ssh_dir} with strict permissions (700/600).{RESET}\n")
 
@@ -736,9 +878,10 @@ def cmd_pull(args: argparse.Namespace, paths: Paths) -> int:
             print(f"\n{YELLOW}Dry-run mode: skipped applying changes.{RESET}")
             return 0
         if not args.yes:
+            extra = " (extra local files will be deleted)" if args.prune else ""
             try:
                 answer = input(
-                    f"\n{YELLOW}⚠️  Apply changes from cloud ({label}) to {paths.ssh_dir}? [y/N]: {RESET}"
+                    f"\n{YELLOW}⚠️  Apply changes from cloud ({label}) to {paths.ssh_dir}{extra}? [y/N]: {RESET}"
                 ).strip().lower()
             except (KeyboardInterrupt, EOFError):
                 print("\nCancelled.")
@@ -747,7 +890,12 @@ def cmd_pull(args: argparse.Namespace, paths: Paths) -> int:
                 print("Aborted.")
                 return 0
 
-        restore_cloud_to_local(stage_dir, paths.ssh_dir)
+        create_backup(paths, "pre-pull")
+        write_journal(paths, {"op": "pull", "version": args.version, "prune": args.prune})
+        try:
+            restore_cloud_to_local(stage_dir, paths.ssh_dir, prune=args.prune)
+        finally:
+            clear_journal(paths)
         return 0
 
 
@@ -815,7 +963,12 @@ def sync_peer_p2p(
             if choice == "1":
                 answer = input(f"{YELLOW}⚠️  Overwrite local files with copies from '{peer}'? [y/N]: {RESET}").strip().lower()
                 if answer in ("y", "yes"):
-                    restore_cloud_to_local(remote_stage, paths.ssh_dir)
+                    create_backup(paths, f"pre-sync-{peer}")
+                    write_journal(paths, {"op": "sync-pull", "peer": peer})
+                    try:
+                        restore_cloud_to_local(remote_stage, paths.ssh_dir)
+                    finally:
+                        clear_journal(paths)
                 else:
                     print("Cancelled.")
                 return True
@@ -982,6 +1135,67 @@ def cmd_history(args: argparse.Namespace, paths: Paths) -> int:
     return 0
 
 
+def cmd_backup(args: argparse.Namespace, paths: Paths) -> int:
+    backups = list_backups(paths.state_dir)
+    if not backups:
+        print(f"{YELLOW}No local backups yet ({paths.state_dir / 'backups'}).{RESET}")
+        print(f"{DIM}One is created automatically before every pull/sync-pull.{RESET}")
+        return 0
+
+    print(f"{BOLD}🗂  Local backups ({paths.state_dir / 'backups'}){RESET}\n")
+    print(f"{'#':<4} {'NAME':<32} {'SIZE':>10}  WHEN (UTC)")
+    print("-" * 75)
+    for index, path in enumerate(reversed(backups), start=1):
+        stat = path.stat()
+        when = datetime.datetime.fromtimestamp(stat.st_mtime, datetime.timezone.utc)
+        print(f"{index:<4} {path.name:<32} {stat.st_size:>10,}  {when:%Y-%m-%d %H:%M}")
+    print(f"\n{DIM}Restore with: sm restore <name|index>   (or: sm undo){RESET}")
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace, paths: Paths) -> int:
+    target = _resolve_backup(paths.state_dir, args.target)
+    if target is None:
+        print(f"{RED}❌ No matching backup for '{args.target}'.{RESET}")
+        print(f"{DIM}List them with: sm backup{RESET}")
+        return 1
+
+    prune = not args.keep_extra
+    print(f"{BOLD}⏪ Restore {target.name}{RESET}{' (mirror)' if prune else ' (keep extra files)'}")
+
+    if not args.yes:
+        try:
+            answer = input(f"{YELLOW}⚠️  Restore {target.name} into {paths.ssh_dir}? [y/N]: {RESET}").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print("\nCancelled.")
+            return 130
+        if answer not in ("y", "yes"):
+            print("Aborted.")
+            return 0
+
+    create_backup(paths, "pre-restore")
+    write_journal(paths, {"op": "restore", "source": target.name, "prune": prune})
+    try:
+        ok = restore_backup(paths, target, prune=prune)
+    finally:
+        clear_journal(paths)
+    if ok:
+        print(f"{GREEN}✔ Restored {target.name}.{RESET}")
+    return 0 if ok else 1
+
+
+def cmd_undo(args: argparse.Namespace, paths: Paths) -> int:
+    """Restore the newest backup (the state right before the last write)."""
+    target = _resolve_backup(paths.state_dir, "latest")
+    if target is None:
+        print(f"{RED}❌ Nothing to undo: no local backups found.{RESET}")
+        return 1
+    print(f"{BOLD}↩️  Undo → {target.name}{RESET}")
+    return cmd_restore(
+        argparse.Namespace(target=target.name, keep_extra=False, yes=args.yes), paths
+    )
+
+
 def cmd_doctor(args: argparse.Namespace, paths: Paths) -> int:
     print(f"{BOLD}{MAGENTA}== sm doctor =={RESET}\n")
     print(f"  version    : {VERSION}")
@@ -1034,6 +1248,22 @@ def cmd_doctor(args: argparse.Namespace, paths: Paths) -> int:
                   f"(expected 600) → {DIM}chmod 600 {bad[0]}{RESET}")
         else:
             print(f"  {GREEN}✔{RESET} secret files are 600")
+
+    print(f"\n{BOLD}Safety net{RESET}")
+    backups = list_backups(paths.state_dir)
+    if backups:
+        newest = backups[-1]
+        print(f"  {GREEN}✔{RESET} {len(backups)} backup(s), newest {newest.name} "
+              f"({newest.stat().st_size:,} bytes)")
+    else:
+        print(f"  {YELLOW}○{RESET} no local backups yet (created before each pull/sync-pull)")
+
+    journal = read_journal(paths)
+    if journal:
+        print(f"  {RED}!{RESET} unfinished operation: {journal.get('op', '?')} "
+              f"started {journal.get('started', '?')} → {DIM}run 'sm undo' then 'sm doctor' again{RESET}")
+    else:
+        print(f"  {GREEN}✔{RESET} no unfinished operation")
     print("")
     return 0
 
@@ -1064,6 +1294,8 @@ def build_parser() -> argparse.ArgumentParser:
     pull.add_argument("-n", "--dry-run", action="store_true", help="Preview changes without writing")
     pull.add_argument("-y", "--yes", action="store_true", help="Apply without confirmation")
     pull.add_argument("-d", "--diff", action="store_true", help="Show detailed line-by-line diff")
+    pull.add_argument("--prune", action="store_true",
+                      help="Delete local files that are not in the snapshot (off by default)")
 
     sync = subparsers.add_parser("sync", help="P2P mesh sync ~/.ssh with peer devices")
     sync.add_argument("peer", nargs="?", default="", help="Specific peer (e.g. s24) or empty for all")
@@ -1075,6 +1307,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("status", help="Compare local ~/.ssh with the latest cloud snapshot")
     subparsers.add_parser("history", help="List cloud snapshot versions")
+    subparsers.add_parser("backup", help="List local backups")
+
+    restore = subparsers.add_parser("restore", help="Restore a local backup into ~/.ssh")
+    restore.add_argument("target", nargs="?", default="latest", help="Backup name, index or 'latest'")
+    restore.add_argument("--keep-extra", action="store_true",
+                         help="Keep local files that are missing from the backup")
+    restore.add_argument("-y", "--yes", action="store_true", help="Restore without confirmation")
+
+    undo = subparsers.add_parser("undo", help="Undo the last write (restore the newest backup)")
+    undo.add_argument("-y", "--yes", action="store_true", help="Restore without confirmation")
+
     subparsers.add_parser("doctor", help="Check dependencies, paths, permissions and connectivity")
     return parser
 
@@ -1098,6 +1341,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_status(args, paths)
     if command == "history":
         return cmd_history(args, paths)
+    if command == "backup":
+        return cmd_backup(args, paths)
+    if command == "restore":
+        return cmd_restore(args, paths)
+    if command == "undo":
+        return cmd_undo(args, paths)
     if command == "doctor":
         return cmd_doctor(args, paths)
 
