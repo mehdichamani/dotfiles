@@ -241,7 +241,8 @@ Panel {
                       var parts = []
                       if (root.dirtyCount > 0) parts.push(root.dirtyCount + " dirty")
                       if (root.syncCount > 0) parts.push(root.syncCount + " sync pending")
-                      return parts.join(", ") + " · " + root.totalCount + " Total"
+                      if (parts.length === 0) return root.attentionCount + " repositories with issues · " + root.totalCount + " Total"
+                      return root.attentionCount + " need attention (" + parts.join(", ") + ") · " + root.totalCount + " Total"
                     }
                     color: root.attentionCount > 0 ? root.accent : root.dim
                     font.family: root.fontFamily

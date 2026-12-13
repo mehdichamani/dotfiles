@@ -166,6 +166,8 @@ def main():
     sync_count = sum(1 for r in results if r["hasSync"])
     clean_count = sum(1 for r in results if r["isClean"])
     error_count = sum(1 for r in results if r.get("isError"))
+    # A repo counted once, even if it is both dirty and out of sync
+    attention_count = sum(1 for r in results if r["isDirty"] or r["hasSync"] or r.get("isError"))
 
     output = {
         "repos": results,
@@ -174,7 +176,7 @@ def main():
         "syncCount": sync_count,
         "cleanCount": clean_count,
         "errorCount": error_count,
-        "attentionCount": dirty_count + sync_count
+        "attentionCount": attention_count
     }
     print(json.dumps(output))
 
