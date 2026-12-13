@@ -1,0 +1,78 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // FreeModel — OpenAI-compatible gateway (free-tier models only).
+  // Docs: https://freemodel.in/docs/getting-started
+  // The provider ID is "freemodel-free" (not "freemodel") on purpose: models.dev
+  // already ships a "freemodel" provider whose catalog entries are paid (403) or
+  // dead (404) here, and they would pollute the model list.
+  // NOTE: this file is NOT tracked by chezmoi, so the key stays off git/GitHub.
+  "providers": {
+    "freemodel-free": {
+      "name": "FreeModel (free)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://freemodel.in/v1",
+        // Key lives outside git: ~/.ssh/secrets/freemodel.key (.ssh is chezmoi-ignored)
+        "apiKey": "{file:~/.ssh/secrets/freemodel.key}",
+      },
+      "models": {
+        // ✅ tool calling verified — fast, 1M context, vision, reasoning
+        "deepseek-v4.1-flash-1017": {
+          "name": "DeepSeek V4.1 Flash 1017 (free)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "reasoning": { "supported": true },
+          },
+          "limit": { "context": 1000000, "output": 65536 },
+        },
+        // ✅ tool calling verified — 1M context, text only
+        "glm-5.3-flash": {
+          "name": "GLM-5.3 Flash (free)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text"],
+            "output": ["text"],
+            "reasoning": { "supported": true },
+          },
+          "limit": { "context": 1000000, "output": 65536 },
+        },
+        // ✅ tool calling verified — vision + reasoning
+        "gpt-6.2-astra": {
+          "name": "GPT-6.2 Astra (free)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "reasoning": { "supported": true },
+          },
+          "limit": { "context": 200000, "output": 32000 },
+        },
+        // ⚠️ works, but tool calls are unreliable (sometimes answers in text)
+        "grok-4.7": {
+          "name": "Grok 4.7 (free)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "reasoning": { "supported": true },
+          },
+          "limit": { "context": 200000, "output": 32000 },
+        },
+        // ⚠️ works, but tool calls are unreliable
+        "claude-haiku-5.5": {
+          "name": "Claude Haiku 5.5 (free)",
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"],
+            "reasoning": { "supported": true },
+          },
+          "limit": { "context": 1000000, "output": 64000 },
+        },
+      },
+    },
+  },
+}
