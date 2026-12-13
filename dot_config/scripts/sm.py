@@ -1,0 +1,1113 @@
+#!/usr/bin/env python3
+"""sm — Unified SSH & Secrets Vault Manager.
+
+Commands
+  push | send     Encrypt and upload local ~/.ssh to the cloud vault
+  pull | get      Download a cloud snapshot, show the diff and apply it
+  sync [peer]     P2P sync ~/.ssh with mesh peers from devices.toml
+  status          Compare local ~/.ssh with the latest cloud snapshot
+  history         List cloud snapshot versions
+  doctor          Check dependencies, paths, permissions and connectivity
+
+The core is this single Python file; the fish/PowerShell wrappers only call it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+import zipfile
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any, Dict, List, Optional, Tuple
+
+VERSION = "0.2.0"
+DEFAULT_VAULT_URL = "https://ssh.ajbv.ir"
+
+# Terminal colors
+BOLD = "\033[1m"
+GREEN = "\033[0;32m"
+YELLOW = "\033[0;33m"
+CYAN = "\033[0;36m"
+RED = "\033[0;31m"
+MAGENTA = "\033[0;35m"
+DIM = "\033[2m"
+RESET = "\033[0m"
+
+IGNORE_PATTERNS = {
+    "known_hosts",
+    "known_hosts.old",
+    ".DS_Store",
+    ".git",
+    "authorized_keys.old",
+}
+
+# Dependencies per operation. `age` becomes required in the encryption phase.
+DEPS_CLOUD = ("tar", "openssl")
+DEPS_SYNC = ("tar",)
+
+
+# ==============================================================================
+# PATHS & ENVIRONMENT
+# ==============================================================================
+
+
+@dataclass(frozen=True)
+class Paths:
+    """All filesystem locations used by sm, resolved in one place."""
+
+    root: Optional[Path]
+    ssh_dir: Path
+    state_dir: Path
+    name_file: Path
+    devices_repo: Optional[Path]
+
+    @property
+    def sandbox(self) -> bool:
+        return self.root is not None
+
+
+def build_paths(root_arg: Optional[str]) -> Paths:
+    raw_root = root_arg or os.environ.get("SM_ROOT") or ""
+    if raw_root:
+        root = Path(raw_root).expanduser().resolve()
+        return Paths(
+            root=root,
+            ssh_dir=root / ".ssh",
+            state_dir=root / "state",
+            name_file=root / "name",
+            devices_repo=None,
+        )
+
+    home = Path.home()
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or home / ".local" / "state")
+    return Paths(
+        root=None,
+        ssh_dir=home / ".ssh",
+        state_dir=state_home / "sm",
+        name_file=home / ".config" / "name",
+        devices_repo=home / ".local" / "share" / "chezmoi" / "dot_ssh" / "devices.toml",
+    )
+
+
+def get_current_host_name(name_file: Path) -> str:
+    """Read the device name from ~/.config/name, falling back to the hostname."""
+    try:
+        if name_file.is_file():
+            value = name_file.read_text(encoding="utf-8").strip()
+            if value:
+                return value
+    except Exception:
+        pass
+    return socket.gethostname().split(".")[0]
+
+
+def get_devices_toml_path(paths: Paths) -> Path:
+    live = paths.ssh_dir / "devices.toml"
+    if live.is_file():
+        return live
+    if paths.devices_repo and paths.devices_repo.is_file():
+        return paths.devices_repo
+    return live
+
+
+def load_devices(paths: Paths) -> Dict[str, Any]:
+    path = get_devices_toml_path(paths)
+    if not path.is_file():
+        return {}
+    try:
+        import tomllib
+
+        with open(path, "rb") as fh:
+            return tomllib.load(fh).get("devices", {})
+    except Exception as exc:
+        print(f"{YELLOW}⚠️  Error loading {path}: {exc}{RESET}", file=sys.stderr)
+        return {}
+
+
+def load_vault_config(paths: Paths) -> Tuple[str, Optional[str], bool]:
+    """Return (vault_url, sync_token, vault_url_is_explicit).
+
+    Explicit means the URL came from SM_VAULT_URL or the vault env file rather
+    than the built-in default. Sandbox pushes require an explicit URL.
+    """
+    vault_url = os.environ.get("SM_VAULT_URL", "").strip() or DEFAULT_VAULT_URL
+    explicit = bool(os.environ.get("SM_VAULT_URL", "").strip())
+    sync_token = os.environ.get("SM_SYNC_TOKEN", "").strip() or None
+
+    env_file = paths.ssh_dir / "secrets" / "cf-ssh-sync.env"
+    if env_file.is_file():
+        try:
+            for line in env_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("VAULT_URL="):
+                    value = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if value:
+                        vault_url = value
+                        explicit = True
+                elif line.startswith("SYNC_TOKEN="):
+                    value = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if value:
+                        sync_token = value
+        except Exception:
+            pass
+    return vault_url, sync_token, explicit
+
+
+# ==============================================================================
+# DEPENDENCIES & GUARDS
+# ==============================================================================
+
+
+def install_hint(name: str) -> str:
+    """Return a platform-appropriate install command for a missing dependency."""
+    prefix = os.environ.get("PREFIX", "")
+    if "com.termux" in prefix:
+        pkg = "age" if name == "age" else ("tar" if name == "tar" else "openssl")
+        return f"pkg install {pkg}"
+    if shutil.which("pacman"):
+        return f"sudo pacman -S {name}"
+    if shutil.which("apt"):
+        return f"sudo apt install {name}"
+    if shutil.which("dnf"):
+        return f"sudo dnf install {name}"
+    if os.name == "nt":
+        return "winget install FiloSottile.age" if name == "age" else f"نصب {name} در ویندوز"
+    return f"{name} را با پکیج‌منیجر سیستم نصب کن"
+
+
+def require_deps(*names: str) -> None:
+    missing = [name for name in names if shutil.which(name) is None]
+    if not missing:
+        return
+    print(f"\n{RED}{BOLD}❌ پیش‌نیاز نصب نیست:{RESET}", file=sys.stderr)
+    for name in missing:
+        print(f"   {RED}•{RESET} {name}  →  {BOLD}{install_hint(name)}{RESET}", file=sys.stderr)
+    print(f"\n{DIM}بعد از نصب دوباره همین دستور را اجرا کن.{RESET}\n", file=sys.stderr)
+    sys.exit(127)
+
+
+def require_tty(reason: str) -> None:
+    if not sys.stdin.isatty():
+        print(
+            f"{RED}❌ {reason} به ترمینال تعاملی نیاز دارد.{RESET}\n"
+            f"{DIM}این دستور رمز عبور می‌پرسد؛ از یک شل تعاملی اجرا کن.{RESET}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+# ==============================================================================
+# ARCHIVE SAFETY
+# ==============================================================================
+
+
+def _unsafe_member(name: str) -> bool:
+    member = PurePosixPath(name.replace("\\", "/"))
+    if member.is_absolute():
+        return True
+    return ".." in member.parts
+
+
+def validate_tar_members(path: Path, gzipped: bool) -> Optional[str]:
+    """Return the first unsafe member name, or None if the archive is safe."""
+    cmd = ["tar", "-tzf" if gzipped else "-tf", str(path)]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except Exception:
+        return None
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        if line.strip() and _unsafe_member(line.strip()):
+            return line.strip()
+    return None
+
+
+def validate_zip_members(path: Path) -> Optional[str]:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            for name in archive.namelist():
+                if _unsafe_member(name):
+                    return name
+    except Exception:
+        return None
+    return None
+
+
+# ==============================================================================
+# LOCAL DIRECTORY HELPERS
+# ==============================================================================
+
+
+def should_ignore(rel_path: str) -> bool:
+    name = Path(rel_path).name
+    if name in IGNORE_PATTERNS or name.endswith(".tmp") or name.endswith(".swp"):
+        return True
+    return False
+
+
+def get_dir_file_hashes(base_dir: Path) -> Dict[str, str]:
+    """Recursively compute SHA256 of every relevant file in base_dir."""
+    hashes: Dict[str, str] = {}
+    if not base_dir.exists():
+        return hashes
+    for root, _, files in os.walk(base_dir):
+        for name in files:
+            full = Path(root) / name
+            rel = str(full.relative_to(base_dir))
+            if should_ignore(rel):
+                continue
+            try:
+                hashes[rel] = hashlib.sha256(full.read_bytes()).hexdigest()
+            except Exception as exc:
+                print(f"{YELLOW}⚠️  Could not read {rel}: {exc}{RESET}", file=sys.stderr)
+    return hashes
+
+
+def apply_permissions(ssh_dir: Path) -> None:
+    """700 for directories, 600 for secrets/keys and 644 for public keys."""
+    try:
+        ssh_dir.chmod(0o700)
+        for root, dirs, files in os.walk(ssh_dir):
+            for name in dirs:
+                (Path(root) / name).chmod(0o700)
+            for name in files:
+                target = Path(root) / name
+                target.chmod(0o644 if target.suffix == ".pub" else 0o600)
+    except Exception as exc:
+        print(f"{YELLOW}⚠️  Notice applying permissions: {exc}{RESET}")
+
+
+# ==============================================================================
+# REMOTE (P2P) HELPERS
+# ==============================================================================
+
+
+def resolve_ssh_host(paths: Paths, target: str) -> str:
+    """Resolve a peer name to an SSH route via mesh_core.py when available."""
+    if paths.sandbox:
+        return target
+    mesh_script = Path.home() / ".config" / "scripts" / "mesh_core.py"
+    if not mesh_script.exists():
+        return target
+    try:
+        result = subprocess.run(
+            [sys.executable, str(mesh_script), "resolve", target],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            route = json.loads(result.stdout).get("route")
+            if route:
+                return route
+    except Exception:
+        pass
+    return target
+
+
+def extract_remote_target(paths: Paths, host: str, target_dir: Path) -> bool:
+    """Extract ~/.ssh from a live remote host over SSH into target_dir."""
+    resolved = resolve_ssh_host(paths, host)
+    shown = f"'{host}' (via {resolved})" if resolved != host else f"'{host}'"
+    print(f"{CYAN}📡 Fetching ~/.ssh from live host {shown} via SSH...{RESET}")
+
+    remote_cmd = 'tar -cz -C "$HOME/.ssh" --exclude "known_hosts*" .'
+    ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7", resolved, remote_cmd]
+    try:
+        producer = subprocess.Popen(ssh_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        consumer = subprocess.Popen(
+            ["tar", "-xz", "-C", str(target_dir)],
+            stdin=producer.stdout,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        producer.stdout.close()
+        _, tar_err = consumer.communicate()
+        _, ssh_err = producer.communicate()
+
+        if producer.returncode != 0:
+            print(f"{RED}❌ Failed to connect to host '{host}': {ssh_err.decode().strip()}{RESET}")
+            return False
+        if consumer.returncode != 0:
+            print(f"{RED}❌ Failed to unpack files from '{host}': {tar_err.decode().strip()}{RESET}")
+            return False
+        return True
+    except Exception as exc:
+        print(f"{RED}❌ Error running SSH command: {exc}{RESET}")
+        return False
+
+
+# ==============================================================================
+# ENCRYPTION (openssl for now; age in the next phase)
+# ==============================================================================
+
+
+def decrypt_payload(ciphertext_bytes: bytes, target_dir: Path) -> bool:
+    """Decrypt an openssl AES-256-CBC payload and extract it into target_dir."""
+    try:
+        passphrase = getpass.getpass(f"{CYAN}🔒 Enter master passphrase for cloud vault: {RESET}")
+    except (KeyboardInterrupt, EOFError):
+        print("\nAborted.")
+        sys.exit(1)
+    if not passphrase:
+        print(f"{RED}❌ Passphrase cannot be empty.{RESET}", file=sys.stderr)
+        return False
+
+    with tempfile.NamedTemporaryFile("wb", delete=False) as enc_file, \
+            tempfile.NamedTemporaryFile("wb", delete=False) as dec_file:
+        enc_path = Path(enc_file.name)
+        dec_path = Path(dec_file.name)
+        enc_file.write(ciphertext_bytes)
+
+    try:
+        base = ["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2",
+                "-in", str(enc_path), "-out", str(dec_path), "-pass", f"pass:{passphrase}"]
+        result = subprocess.run(base + ["-salt"], capture_output=True)
+        if result.returncode != 0:
+            result = subprocess.run(base, capture_output=True)
+            if result.returncode != 0:
+                print(f"{RED}❌ Decryption failed. Incorrect passphrase or corrupted payload.{RESET}",
+                      file=sys.stderr)
+                return False
+
+        magic = dec_path.read_bytes()[:4]
+        if magic.startswith(b"\x1f\x8b"):
+            unsafe = validate_tar_members(dec_path, gzipped=True)
+            if unsafe:
+                print(f"{RED}❌ Refusing to extract unsafe path: {unsafe}{RESET}", file=sys.stderr)
+                return False
+            result = subprocess.run(["tar", "-xzf", str(dec_path), "-C", str(target_dir)],
+                                    capture_output=True)
+            if result.returncode != 0:
+                print(f"{RED}❌ Failed to unpack tar.gz archive.{RESET}", file=sys.stderr)
+                return False
+        elif magic.startswith(b"PK\x03\x04"):
+            unsafe = validate_zip_members(dec_path)
+            if unsafe:
+                print(f"{RED}❌ Refusing to extract unsafe path: {unsafe}{RESET}", file=sys.stderr)
+                return False
+            with zipfile.ZipFile(dec_path) as archive:
+                archive.extractall(target_dir)
+        else:
+            unsafe = validate_tar_members(dec_path, gzipped=False)
+            if unsafe:
+                print(f"{RED}❌ Refusing to extract unsafe path: {unsafe}{RESET}", file=sys.stderr)
+                return False
+            result = subprocess.run(["tar", "-xf", str(dec_path), "-C", str(target_dir)],
+                                    capture_output=True)
+            if result.returncode != 0:
+                print(f"{RED}❌ Failed to unpack tar archive.{RESET}", file=sys.stderr)
+                return False
+
+        # Normalize nested 'ssh' or '.ssh' directories from older payloads.
+        for sub in ("ssh", ".ssh"):
+            nested = target_dir / sub
+            if nested.is_dir():
+                for item in nested.iterdir():
+                    dest = target_dir / item.name
+                    if dest.exists():
+                        shutil.rmtree(dest) if dest.is_dir() else dest.unlink()
+                    shutil.move(str(item), str(target_dir))
+                nested.rmdir()
+        return True
+    except Exception as exc:
+        print(f"{RED}❌ Extraction error: {exc}{RESET}", file=sys.stderr)
+        return False
+    finally:
+        for path in (enc_path, dec_path):
+            if path.exists():
+                path.unlink()
+
+
+def fetch_cloud_payload(vault_url: str, version: Optional[int]) -> Optional[bytes]:
+    url = f"{vault_url.rstrip('/')}/data"
+    if version is not None and version > 0:
+        url += f"?v={version}"
+    print(f"{CYAN}🌐 Fetching cloud ({'v' + str(version) if version else 'latest'}) from {url}...{RESET}")
+    request = urllib.request.Request(url, headers={"User-Agent": "cf-ssh-sync/client"})
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        label = f"version {version}" if version else "latest"
+        if exc.code == 404:
+            print(f"{RED}❌ No snapshot found on cloud for {label}.{RESET}")
+        else:
+            print(f"{RED}❌ HTTP Error {exc.code}: {exc.reason}{RESET}")
+    except Exception as exc:
+        print(f"{RED}❌ Network connection failed: {exc}{RESET}")
+    return None
+
+
+def extract_cloud_target(vault_url: str, version: Optional[int], target_dir: Path) -> bool:
+    payload = fetch_cloud_payload(vault_url, version)
+    if payload is None:
+        return False
+    return decrypt_payload(payload, target_dir)
+
+
+def upload_local_to_cloud(ssh_dir: Path, vault_url: str, sync_token: Optional[str]) -> bool:
+    """Encrypt ~/.ssh and upload the payload to the cloud vault."""
+    if not ssh_dir.is_dir():
+        print(f"{RED}❌ Local directory {ssh_dir} does not exist.{RESET}", file=sys.stderr)
+        return False
+
+    try:
+        passphrase = getpass.getpass(f"{CYAN}🔒 Enter encryption passphrase for uploading to cloud: {RESET}")
+    except (KeyboardInterrupt, EOFError):
+        print("\nAborted.")
+        return False
+    if not passphrase:
+        print(f"{RED}❌ Passphrase cannot be empty.{RESET}", file=sys.stderr)
+        return False
+
+    token = sync_token
+    if not token:
+        try:
+            token = getpass.getpass(f"{YELLOW}🔑 Enter SYNC_TOKEN (press Enter if not required): {RESET}").strip()
+        except (KeyboardInterrupt, EOFError):
+            print("\nAborted.")
+            return False
+
+    print(f"\n{BOLD}{CYAN}🚀 Archiving & encrypting {ssh_dir} with AES-256-CBC...{RESET}")
+    with tempfile.TemporaryDirectory(prefix="ssh_upload_") as stage, \
+            tempfile.NamedTemporaryFile(prefix="payload_", suffix=".enc", delete=False) as enc_file:
+        enc_path = Path(enc_file.name)
+        stage_ssh = Path(stage) / "ssh"
+        stage_ssh.mkdir(parents=True, exist_ok=True)
+
+        for item in ssh_dir.iterdir():
+            if should_ignore(item.name):
+                continue
+            dest = stage_ssh / item.name
+            if item.is_dir():
+                shutil.copytree(str(item), str(dest), dirs_exist_ok=True)
+            else:
+                shutil.copy2(str(item), str(dest))
+
+        tar_cmd = ["tar", "--warning=no-file-changed", "--exclude=.git",
+                   "--exclude=known_hosts*", "-C", stage, "-czf", "-", "."]
+        enc_cmd = ["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-salt",
+                   "-pass", f"pass:{passphrase}", "-out", str(enc_path)]
+        try:
+            producer = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            consumer = subprocess.Popen(enc_cmd, stdin=producer.stdout,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            producer.stdout.close()
+            _, enc_err = consumer.communicate()
+            _, tar_err = producer.communicate()
+            if producer.returncode != 0 or consumer.returncode != 0:
+                print(f"{RED}❌ Encryption failed: {enc_err.decode().strip() or tar_err.decode().strip()}{RESET}")
+                return False
+
+            payload = enc_path.read_bytes()
+            headers = {
+                "Content-Type": "application/octet-stream",
+                "User-Agent": "cf-ssh-sync/client",
+            }
+            if token:
+                headers["X-Sync-Token"] = token
+            print(f"{CYAN}🌐 Uploading encrypted payload to {vault_url}...{RESET}")
+            request = urllib.request.Request(
+                f"{vault_url.rstrip('/')}/data", data=payload, headers=headers, method="POST"
+            )
+            with urllib.request.urlopen(request, timeout=20) as response:
+                if response.status in (200, 201):
+                    print(f"{GREEN}✔ Successfully pushed encrypted vault payload to Cloudflare KV!{RESET}\n")
+                    return True
+                print(f"{RED}❌ Upload returned HTTP {response.status}{RESET}")
+                return False
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                print(f"{RED}❌ Unauthorized (401): Invalid or missing SYNC_TOKEN.{RESET}")
+            else:
+                print(f"{RED}❌ HTTP Error {exc.code}: {exc.reason}{RESET}")
+            return False
+        except Exception as exc:
+            print(f"{RED}❌ Upload error: {exc}{RESET}")
+            return False
+        finally:
+            if enc_path.exists():
+                enc_path.unlink()
+
+
+def restore_cloud_to_local(cloud_dir: Path, ssh_dir: Path) -> None:
+    """Merge an extracted vault snapshot into the local ssh dir."""
+    print(f"\n{BOLD}{CYAN}📥 Restoring vault into {ssh_dir}...{RESET}")
+    ssh_dir.mkdir(parents=True, exist_ok=True)
+    for item in cloud_dir.iterdir():
+        if should_ignore(item.name):
+            continue
+        dest = ssh_dir / item.name
+        if item.is_dir():
+            shutil.copytree(str(item), str(dest), dirs_exist_ok=True)
+        else:
+            shutil.copy2(str(item), str(dest))
+    apply_permissions(ssh_dir)
+    print(f"{GREEN}✔ Restored vault files into {ssh_dir} with strict permissions (700/600).{RESET}\n")
+
+
+def fetch_history(vault_url: str) -> List[dict]:
+    request = urllib.request.Request(
+        f"{vault_url.rstrip('/')}/api/history",
+        headers={"User-Agent": "cf-ssh-sync/client"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except Exception as exc:
+        print(f"{RED}❌ Failed to fetch cloud history: {exc}{RESET}", file=sys.stderr)
+        return []
+
+
+# ==============================================================================
+# COMPARISON
+# ==============================================================================
+
+
+def compare_directories(
+    left_name: str,
+    left_dir: Path,
+    right_name: str,
+    right_dir: Path,
+    interactive_diff: bool = False,
+) -> Tuple[bool, Dict[str, List[str]]]:
+    left_files = get_dir_file_hashes(left_dir)
+    right_files = get_dir_file_hashes(right_dir)
+
+    all_keys = sorted(set(left_files).union(right_files))
+    synced: List[str] = []
+    modified: List[str] = []
+    only_left: List[str] = []
+    only_right: List[str] = []
+
+    for key in all_keys:
+        in_left = key in left_files
+        in_right = key in right_files
+        if in_left and in_right:
+            (synced if left_files[key] == right_files[key] else modified).append(key)
+        elif in_left:
+            only_left.append(key)
+        else:
+            only_right.append(key)
+
+    summary = {
+        "synced": synced,
+        "modified": modified,
+        "only_left": only_left,
+        "only_right": only_right,
+    }
+
+    print(f"\n{BOLD}{'=' * 65}{RESET}")
+    print(f"{BOLD}📊 Comparison Summary: {CYAN}{left_name}{RESET} {BOLD}vs{RESET} {CYAN}{right_name}{RESET}")
+    print(f"{BOLD}{'=' * 65}{RESET}\n")
+
+    if not modified and not only_left and not only_right:
+        print(f"  {GREEN}✔ 100% IDENTICAL - Both sides match completely ({len(synced)} files).{RESET}\n")
+        return True, summary
+
+    print(f"  {GREEN}● Synced (Identical):{RESET}   {len(synced)}")
+    print(f"  {YELLOW}● Modified (Changed):{RESET}   {len(modified)}")
+    print(f"  {MAGENTA}● Only in {left_name}:{RESET}    {len(only_left)}")
+    print(f"  {CYAN}● Only in {right_name}:{RESET}   {len(only_right)}")
+    print("-" * 65)
+
+    if modified:
+        print(f"\n{YELLOW}{BOLD}⚠️ Modified Files (Different Hashes):{RESET}")
+        for name in modified:
+            print(f"  {YELLOW}[MODIFIED]{RESET} {name}")
+
+    if only_left:
+        print(f"\n{MAGENTA}{BOLD}➕ Exists only in {left_name}:{RESET}")
+        for name in only_left:
+            print(f"  {MAGENTA}[ONLY {left_name}]{RESET} {name}")
+
+    if only_right:
+        print(f"\n{CYAN}{BOLD}➕ Exists only in {right_name}:{RESET}")
+        for name in only_right:
+            print(f"  {CYAN}[ONLY {right_name}]{RESET} {name}")
+
+    print(f"\n{BOLD}{'=' * 65}{RESET}")
+
+    if interactive_diff:
+        show_diff_details(left_name, left_dir, right_name, right_dir, summary)
+
+    return False, summary
+
+
+def show_diff_details(
+    left_name: str,
+    left_dir: Path,
+    right_name: str,
+    right_dir: Path,
+    diff_summary: Dict[str, List[str]],
+) -> None:
+    modified = diff_summary.get("modified", [])
+    only_left = diff_summary.get("only_left", [])
+    only_right = diff_summary.get("only_right", [])
+
+    if not modified and not only_left and not only_right:
+        print(f"\n{GREEN}✔ No differences to display.{RESET}")
+        return
+
+    print(f"\n{BOLD}{'=' * 65}{RESET}")
+    print(f"{BOLD}🔍 Detailed Inspection: {CYAN}{left_name}{RESET} {BOLD}vs{RESET} {CYAN}{right_name}{RESET}")
+    print(f"{BOLD}{'=' * 65}{RESET}")
+
+    if modified:
+        print(f"\n{YELLOW}{BOLD}📝 Line-by-line Diff for Modified Files:{RESET}")
+        for name in modified:
+            print(f"\n{CYAN}--- {left_name}/{name}{RESET}")
+            print(f"{CYAN}+++ {right_name}/{name}{RESET}")
+            subprocess.run(["git", "diff", "--no-index", "--color=always",
+                            str(left_dir / name), str(right_dir / name)])
+
+    if only_left:
+        print(f"\n{MAGENTA}{BOLD}➕ Exists only in {left_name}:{RESET}")
+        for name in only_left:
+            path = left_dir / name
+            print(f"  {MAGENTA}● {name}{RESET} ({path.stat().st_size if path.exists() else 0:,} bytes)")
+
+    if only_right:
+        print(f"\n{CYAN}{BOLD}➕ Exists only in {right_name}:{RESET}")
+        for name in only_right:
+            path = right_dir / name
+            print(f"  {CYAN}● {name}{RESET} ({path.stat().st_size if path.exists() else 0:,} bytes)")
+
+    print(f"\n{BOLD}{'=' * 65}{RESET}\n")
+
+
+# ==============================================================================
+# SUBCOMMANDS
+# ==============================================================================
+
+
+def cmd_push(args: argparse.Namespace, paths: Paths) -> int:
+    vault_url, sync_token, explicit_url = load_vault_config(paths)
+    if paths.sandbox and not explicit_url:
+        print(
+            f"{RED}❌ حالت sandbox: ارسال به والت ابری مسدود است.{RESET}\n"
+            f"{DIM}برای آزمایش، SM_VAULT_URL را صریح به یک worker محلی (wrangler dev) بده.{RESET}",
+            file=sys.stderr,
+        )
+        return 2
+
+    require_deps(*DEPS_CLOUD)
+    require_tty("push")
+    print(f"{BOLD}{MAGENTA}== Push SSH & Secrets to Cloud Vault ({vault_url}) =={RESET}")
+    return 0 if upload_local_to_cloud(paths.ssh_dir, vault_url, sync_token) else 1
+
+
+def cmd_pull(args: argparse.Namespace, paths: Paths) -> int:
+    vault_url, _, _ = load_vault_config(paths)
+    require_deps(*DEPS_CLOUD)
+    require_tty("pull")
+
+    host = get_current_host_name(paths.name_file)
+    label = f"v{args.version}" if args.version else "latest"
+    print(f"{BOLD}{CYAN}== Pull SSH & Secrets from Cloud Vault ({label}) =={RESET}")
+
+    with tempfile.TemporaryDirectory(prefix="ssh_pull_") as stage:
+        stage_dir = Path(stage) / "vault"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        if not extract_cloud_target(vault_url, args.version, stage_dir):
+            return 1
+
+        identical, _ = compare_directories(
+            f"local ({host})", paths.ssh_dir, f"cloud ({label})", stage_dir,
+            interactive_diff=args.diff,
+        )
+        if identical:
+            print(f"{GREEN}✔ Local {paths.ssh_dir} is already up to date with cloud ({label}).{RESET}")
+            return 0
+        if args.dry_run:
+            print(f"\n{YELLOW}Dry-run mode: skipped applying changes.{RESET}")
+            return 0
+        if not args.yes:
+            try:
+                answer = input(
+                    f"\n{YELLOW}⚠️  Apply changes from cloud ({label}) to {paths.ssh_dir}? [y/N]: {RESET}"
+                ).strip().lower()
+            except (KeyboardInterrupt, EOFError):
+                print("\nCancelled.")
+                return 130
+            if answer not in ("y", "yes"):
+                print("Aborted.")
+                return 0
+
+        restore_cloud_to_local(stage_dir, paths.ssh_dir)
+        return 0
+
+
+def sync_peer_p2p(
+    peer: str,
+    paths: Paths,
+    dry_run: bool = False,
+    interactive_diff: bool = False,
+    mirror_mode: bool = False,
+    allow_remote: bool = False,
+) -> bool:
+    host = get_current_host_name(paths.name_file)
+
+    if paths.sandbox and mirror_mode and not allow_remote:
+        print(f"{RED}❌ حالت sandbox: تغییر روی دستگاه دیگر مسدود است "
+              f"(با --allow-remote اجازه بده).{RESET}")
+        return False
+
+    with tempfile.TemporaryDirectory(prefix=f"ssh_sync_{peer}_") as stage:
+        remote_stage = Path(stage) / peer
+        remote_stage.mkdir(parents=True, exist_ok=True)
+        if not extract_remote_target(paths, peer, remote_stage):
+            return False
+
+        identical, summary = compare_directories(
+            f"local ({host})", paths.ssh_dir, f"peer:{peer}", remote_stage,
+            interactive_diff=interactive_diff,
+        )
+        if identical:
+            print(f"{GREEN}✔ Local {paths.ssh_dir} and peer '{peer}' are already identical.{RESET}\n")
+            return True
+        if dry_run:
+            print(f"{YELLOW}Dry-run: changes between local and {peer} displayed above.{RESET}\n")
+            return True
+
+        only_remote = summary.get("only_right", [])
+        if mirror_mode:
+            return execute_peer_push(peer, paths, only_remote, mirror=True)
+
+        has_details = bool(summary.get("modified") or summary.get("only_left") or only_remote)
+
+        while True:
+            print(f"\n{BOLD}⚡ P2P Sync Options for {peer}:{RESET}")
+            print(f"  {CYAN}[1]{RESET} Pull: Update local {paths.ssh_dir} from {peer}")
+            print(f"  {CYAN}[2]{RESET} Push: Update remote {peer} from local (additive)")
+            if only_remote:
+                print(f"  {MAGENTA}[3]{RESET} Push & Mirror: Overwrite and delete {len(only_remote)} extra file(s) on {peer}")
+            if has_details:
+                print(f"  {YELLOW}[d]{RESET} Details: Show full line-by-line diff and file breakdown")
+            print(f"  {DIM}[q]{RESET} Skip / No action")
+
+            choices = ["1", "2"] + (["3"] if only_remote else []) + (["d"] if has_details else []) + ["q"]
+            try:
+                choice = input(
+                    f"\n{BOLD}Select sync action with {peer} [{'/'.join(choices)}] (default: q): {RESET}"
+                ).strip().lower()
+            except (KeyboardInterrupt, EOFError):
+                print("")
+                return True
+
+            if choice in ("d", "diff", "details") and has_details:
+                show_diff_details(f"local ({host})", paths.ssh_dir, f"peer:{peer}", remote_stage, summary)
+                continue
+
+            if choice == "1":
+                answer = input(f"{YELLOW}⚠️  Overwrite local files with copies from '{peer}'? [y/N]: {RESET}").strip().lower()
+                if answer in ("y", "yes"):
+                    restore_cloud_to_local(remote_stage, paths.ssh_dir)
+                else:
+                    print("Cancelled.")
+                return True
+
+            if choice in ("2", "3"):
+                if paths.sandbox and not allow_remote:
+                    print(f"{RED}❌ حالت sandbox: نوشتن روی '{peer}' مسدود است "
+                          f"(با --allow-remote اجازه بده).{RESET}")
+                    return False
+                if choice == "2":
+                    answer = input(f"{YELLOW}⚠️  Push local files to overwrite files on '{peer}'? [y/N]: {RESET}").strip().lower()
+                    if answer in ("y", "yes"):
+                        execute_peer_push(peer, paths, only_remote, mirror=False)
+                    else:
+                        print("Cancelled.")
+                    return True
+
+                print(f"\n{MAGENTA}{BOLD}Files to be deleted on '{peer}':{RESET}")
+                for name in only_remote:
+                    print(f"  {RED}✖  {name}{RESET}")
+                answer = input(
+                    f"{RED}{BOLD}⚠️  Are you sure you want to PUSH & MIRROR "
+                    f"(deletes {len(only_remote)} file(s) on '{peer}')? [y/N]: {RESET}"
+                ).strip().lower()
+                if answer in ("y", "yes"):
+                    execute_peer_push(peer, paths, only_remote, mirror=True)
+                else:
+                    print("Cancelled.")
+                return True
+
+            return True
+
+
+def execute_peer_push(peer: str, paths: Paths, prune_files: List[str], mirror: bool = False) -> bool:
+    resolved = resolve_ssh_host(paths, peer)
+    label = "Push & Mirror" if mirror else "Push"
+    print(f"{CYAN}🚀 Streaming local {paths.ssh_dir} to remote {peer} ({resolved}) [{label}]...{RESET}")
+
+    tar_cmd = ["tar", "-cz", "--exclude=known_hosts*", "-C", str(paths.ssh_dir), "."]
+    ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", resolved,
+               'tar -xz -C "$HOME/.ssh"']
+    try:
+        producer = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE)
+        consumer = subprocess.Popen(ssh_cmd, stdin=producer.stdout,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        producer.stdout.close()
+        _, err = consumer.communicate()
+        if consumer.returncode != 0:
+            print(f"{RED}❌ Push to peer '{peer}' failed: {err.decode().strip()}{RESET}\n")
+            return False
+
+        if mirror and prune_files:
+            print(f"{MAGENTA}🧹 Pruning {len(prune_files)} extra file(s) on remote '{peer}'...{RESET}")
+            quoted = " ".join(shlex_quote(name) for name in prune_files)
+            dirs = sorted({str(Path(name).parent) for name in prune_files if "/" in name},
+                          key=len, reverse=True)
+            rmdirs = " && ".join(f"rmdir -p {shlex_quote(d)} 2>/dev/null || true" for d in dirs)
+            prune_cmd = f'cd "$HOME/.ssh" && rm -f {quoted}'
+            if rmdirs:
+                prune_cmd += f" && {rmdirs}"
+            result = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", resolved, prune_cmd],
+                capture_output=True, text=True,
+            )
+            if result.returncode == 0:
+                print(f"{GREEN}✔ Extra files deleted on '{peer}'.{RESET}")
+            else:
+                print(f"{YELLOW}⚠️  Notice during file deletion on '{peer}': {result.stderr.strip()}{RESET}")
+
+        print(f"{GREEN}✔ Successfully synced local {paths.ssh_dir} to peer '{peer}'!{RESET}\n")
+        return True
+    except Exception as exc:
+        print(f"{RED}❌ Sync push error: {exc}{RESET}\n")
+        return False
+
+
+def shlex_quote(value: str) -> str:
+    import shlex
+
+    return shlex.quote(value)
+
+
+def cmd_sync(args: argparse.Namespace, paths: Paths) -> int:
+    devices = load_devices(paths)
+    host = get_current_host_name(paths.name_file)
+
+    if args.peer:
+        key = args.peer.lower()
+        targets = {key: devices.get(key, {"name": args.peer})}
+    else:
+        targets = {
+            name: cfg for name, cfg in devices.items()
+            if isinstance(cfg, dict) and cfg.get("sync") is True and name.lower() != host.lower()
+        }
+
+    if not targets:
+        print(f"{YELLOW}No syncable peer devices found in devices.toml.{RESET}")
+        return 0
+
+    print(f"{BOLD}{MAGENTA}== P2P SSH & Secrets Mesh Sync (Host: {host}) =={RESET}")
+    print(f"Target peers: {', '.join(targets)}\n")
+
+    ok = True
+    for peer in targets:
+        if not sync_peer_p2p(
+            peer, paths,
+            dry_run=args.dry_run,
+            interactive_diff=args.diff,
+            mirror_mode=args.mirror,
+            allow_remote=getattr(args, "allow_remote", False),
+        ):
+            ok = False
+    return 0 if ok else 1
+
+
+def cmd_status(args: argparse.Namespace, paths: Paths) -> int:
+    vault_url, _, _ = load_vault_config(paths)
+    require_deps(*DEPS_CLOUD)
+    require_tty("status")
+    host = get_current_host_name(paths.name_file)
+
+    print(f"{BOLD}🔍 Inspecting local status against Cloud Vault ({vault_url})...{RESET}")
+    with tempfile.TemporaryDirectory(prefix="ssh_status_") as stage:
+        stage_dir = Path(stage) / "cloud"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        if not extract_cloud_target(vault_url, None, stage_dir):
+            return 1
+
+        local_files = get_dir_file_hashes(paths.ssh_dir)
+        cloud_files = get_dir_file_hashes(stage_dir)
+        keys = sorted(set(local_files).union(cloud_files))
+        modified = [k for k in keys if k in local_files and k in cloud_files and local_files[k] != cloud_files[k]]
+        only_local = [k for k in keys if k in local_files and k not in cloud_files]
+        only_cloud = [k for k in keys if k in cloud_files and k not in local_files]
+
+        if not modified and not only_local and not only_cloud:
+            print(f"{GREEN}✔ Local {paths.ssh_dir} is clean and in sync with Cloud Vault.{RESET}")
+            return 0
+
+        print(f"\n{BOLD}Status breakdown:{RESET}")
+        for name in modified:
+            print(f"  {YELLOW}M  {name}{RESET}")
+        for name in only_local:
+            print(f"  {MAGENTA}+  {name} (local only - run 'sm push' to upload){RESET}")
+        for name in only_cloud:
+            print(f"  {CYAN}-  {name} (cloud only - run 'sm pull' to download){RESET}")
+        return 0
+
+
+def cmd_history(args: argparse.Namespace, paths: Paths) -> int:
+    vault_url, _, _ = load_vault_config(paths)
+    print(f"{BOLD}📦 Cloud Vault History ({vault_url}){RESET}")
+    history = fetch_history(vault_url)
+    if not history:
+        print(f"{YELLOW}No snapshot history available or failed to reach worker.{RESET}")
+        return 1
+
+    print(f"\n{'VER':<8} {'TIMESTAMP (UTC)':<28} {'SIZE':<12}")
+    print("-" * 50)
+    for entry in history:
+        label = "Latest" if entry.get("version") == 0 else f"v{entry.get('version')}"
+        print(f"{BOLD}{label:<8}{RESET} {entry.get('timestamp', '-'):<28} {entry.get('size', 0):,} bytes")
+    print("\n💡 Tip: Pull any snapshot using: sm pull -v <num>")
+    return 0
+
+
+def cmd_doctor(args: argparse.Namespace, paths: Paths) -> int:
+    print(f"{BOLD}{MAGENTA}== sm doctor =={RESET}\n")
+    print(f"  version    : {VERSION}")
+    print(f"  sandbox    : {'yes → ' + str(paths.root) if paths.sandbox else 'no'}")
+    print(f"  ssh dir    : {paths.ssh_dir}")
+    print(f"  state dir  : {paths.state_dir}")
+    print(f"  device     : {get_current_host_name(paths.name_file)}")
+
+    print(f"\n{BOLD}Dependencies{RESET}")
+    for name in ("tar", "openssl", "age"):
+        found = shutil.which(name)
+        if found:
+            print(f"  {GREEN}✔{RESET} {name:<8} {DIM}{found}{RESET}")
+        elif name == "age":
+            print(f"  {YELLOW}○{RESET} age      not installed — {DIM}required by the encryption phase{RESET}")
+            print(f"             {DIM}{install_hint('age')}{RESET}")
+        else:
+            print(f"  {RED}✖{RESET} {name:<8} missing → {BOLD}{install_hint(name)}{RESET}")
+
+    print(f"\n{BOLD}Vault{RESET}")
+    vault_url, token, explicit = load_vault_config(paths)
+    print(f"  url        : {vault_url}{' (explicit)' if explicit else ' (default)'}")
+    print(f"  token      : {'set' if token else 'not set'}")
+    history = fetch_history(vault_url)
+    if history:
+        latest = history[0]
+        print(f"  remote     : {GREEN}reachable{RESET} — latest {latest.get('timestamp', '?')}, "
+              f"{latest.get('size', 0):,} bytes")
+    else:
+        print(f"  remote     : {YELLOW}unreachable or empty{RESET}")
+
+    print(f"\n{BOLD}Permissions{RESET}")
+    secrets_dir = paths.ssh_dir / "secrets"
+    for label, path, expected in (("ssh dir", paths.ssh_dir, 0o700), ("secrets", secrets_dir, 0o700)):
+        if not path.exists():
+            print(f"  {YELLOW}○{RESET} {label:<10} does not exist")
+            continue
+        mode = path.stat().st_mode & 0o777
+        mark = f"{GREEN}✔{RESET}" if mode == expected else f"{YELLOW}!{RESET}"
+        print(f"  {mark} {label:<10} {oct(mode)}")
+    if secrets_dir.is_dir():
+        bad = []
+        for item in secrets_dir.rglob("*"):
+            if item.is_file() and item.suffix != ".pub":
+                mode = item.stat().st_mode & 0o777
+                if mode & 0o077:
+                    bad.append(item)
+        if bad:
+            print(f"  {YELLOW}!{RESET} {len(bad)} file(s) readable by group/others "
+                  f"(expected 600) → {DIM}chmod 600 {bad[0]}{RESET}")
+        else:
+            print(f"  {GREEN}✔{RESET} secret files are 600")
+    print("")
+    return 0
+
+
+# ==============================================================================
+# CLI
+# ==============================================================================
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="sm",
+        description="Unified SSH & Secrets Vault Manager (cloud push/pull, P2P sync).",
+        epilog="Run 'sm doctor' to check dependencies and paths.",
+    )
+    parser.add_argument("--version", action="version", version=f"sm {VERSION}")
+    parser.add_argument(
+        "--root", metavar="DIR",
+        help="Use DIR as a sandbox root (DIR/.ssh + DIR/state) instead of $HOME",
+    )
+    subparsers = parser.add_subparsers(dest="subcommand")
+
+    subparsers.add_parser("push", aliases=["send"], help="Encrypt and upload local ~/.ssh to Cloud Vault")
+
+    pull = subparsers.add_parser("pull", aliases=["get"],
+                                 help="Download, diff and apply a Cloud Vault snapshot")
+    pull.add_argument("-v", "--version", type=int, default=None, help="Cloud snapshot version (1-5)")
+    pull.add_argument("-n", "--dry-run", action="store_true", help="Preview changes without writing")
+    pull.add_argument("-y", "--yes", action="store_true", help="Apply without confirmation")
+    pull.add_argument("-d", "--diff", action="store_true", help="Show detailed line-by-line diff")
+
+    sync = subparsers.add_parser("sync", help="P2P mesh sync ~/.ssh with peer devices")
+    sync.add_argument("peer", nargs="?", default="", help="Specific peer (e.g. s24) or empty for all")
+    sync.add_argument("-n", "--dry-run", action="store_true", help="Preview differences without writing")
+    sync.add_argument("-d", "--diff", action="store_true", help="Show detailed line-by-line diff")
+    sync.add_argument("-m", "--mirror", action="store_true", help="Push and delete extra files on the peer")
+    sync.add_argument("--allow-remote", action="store_true",
+                      help="Allow writing to the peer while running with --root")
+
+    subparsers.add_parser("status", help="Compare local ~/.ssh with the latest cloud snapshot")
+    subparsers.add_parser("history", help="List cloud snapshot versions")
+    subparsers.add_parser("doctor", help="Check dependencies, paths, permissions and connectivity")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    if not args.subcommand:
+        build_parser().print_help()
+        return 0
+
+    paths = build_paths(args.root)
+    command = args.subcommand
+
+    if command in ("push", "send"):
+        return cmd_push(args, paths)
+    if command in ("pull", "get"):
+        return cmd_pull(args, paths)
+    if command == "sync":
+        return cmd_sync(args, paths)
+    if command == "status":
+        return cmd_status(args, paths)
+    if command == "history":
+        return cmd_history(args, paths)
+    if command == "doctor":
+        return cmd_doctor(args, paths)
+
+    build_parser().print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nAborted.")
+        sys.exit(130)
