@@ -1,14 +1,64 @@
 #!/data/data/com.termux/files/usr/bin/sh
-# Full quit: release wake lock, kill tmux server + opencode + sshd, then stop Termux service.
+# Full quit: kill opencode + sshd, then tmux server, then stop the Termux service.
+# No termux-wake-unlock needed: TermuxService.onDestroy() calls actionReleaseWakeLock(),
+# so stopping the service releases the wake/wifi lock by itself (saves ~2.5s of `am` calls).
 # The destructive part runs in a detached session so this script isn't killed
 # before it finishes (tmux/opencode are this shell's ancestors).
-termux-wake-unlock >/dev/null 2>&1
 
-setsid sh -c '
-  sleep 1
-  termux-wake-unlock >/dev/null 2>&1
-  tmux kill-server >/dev/null 2>&1
-  pkill -x opencode >/dev/null 2>&1
-  pkill -x sshd >/dev/null 2>&1
-  am startservice -n com.termux/com.termux.app.TermuxService -a com.termux.service_stop >/dev/null 2>&1
-' </dev/null >/dev/null 2>&1 &
+# Draw an up arrow while the kills are being scheduled: the shell's output is scrolled
+# off the screen first, then the arrow is drawn row by row, each row scrolling the
+# previous one up, so the arrow climbs out of the screen and the app closes on it.
+draw_exit() {
+	cols=$(stty size 2>/dev/null | cut -d' ' -f2)
+	case "$cols" in '' | *[!0-9]*) cols=42 ;; esac
+	set -- $(( (cols - 17) / 2 ))
+	[ "$1" -lt 0 ] && set -- 0
+	pad=$(printf '%*s' "$1" '')
+
+	printf '\033[?25l\033[999;1H'
+	i=0
+	while [ "$i" -lt 2 ]; do        # shove the shell up and out, 8 lines at a time
+		printf '\n\n\n\n\n\n\n\n'
+		sleep 0.01
+		i=$((i + 1))
+	done
+	for row in '\033[38;5;27m        █        ' \
+	           '\033[38;5;33m       ███       ' \
+	           '\033[38;5;39m      █████      ' \
+	           '\033[38;5;45m     ███████     ' \
+	           '\033[38;5;51m    █████████    ' \
+	           '\033[38;5;87m   ███████████   ' \
+	           '\033[38;5;87m  █████████████  ' \
+	           '\033[38;5;123m ███████████████ ' \
+	           '\033[38;5;123m█████████████████' \
+	           '\033[38;5;123m     ███████     ' \
+	           '\033[38;5;123m     ███████     ' \
+	           '\033[38;5;159m     ███████     ' \
+	           '\033[38;5;231m     ███████     ' \
+	           '\033[38;5;231m     ███████     ' \
+	           '\033[38;5;231m     ███████     '; do
+		printf '\n%s%b\033[0m' "$pad" "$row"
+		sleep 0.02
+	done
+	printf '\n\n'
+}
+
+if [ -t 1 ]; then
+	setsid sh -c '
+	  sleep 1.0
+	  pkill -f "[o]pencode" >/dev/null 2>&1
+	  pkill -x sshd >/dev/null 2>&1
+	  tmux kill-server >/dev/null 2>&1
+	  am startservice -n com.termux/com.termux.app.TermuxService -a com.termux.service_stop >/dev/null 2>&1
+	' </dev/null >/dev/null 2>&1 &
+	draw_exit
+	exec sleep 10
+else
+	setsid sh -c '
+	  sleep 0.1
+	  pkill -f "[o]pencode" >/dev/null 2>&1
+	  pkill -x sshd >/dev/null 2>&1
+	  tmux kill-server >/dev/null 2>&1
+	  am startservice -n com.termux/com.termux.app.TermuxService -a com.termux.service_stop >/dev/null 2>&1
+	' </dev/null >/dev/null 2>&1 &
+fi
