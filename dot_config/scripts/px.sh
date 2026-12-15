@@ -242,33 +242,30 @@ else:
 
 _proxy_help() {
     printf "${_proxy_c_cyan}Usage:${_proxy_c_reset}\n"
-    printf "  px [URL|PORT|ALIAS]      Set proxy for CLI (Shell, NPM, Git) [Default]\n"
+    printf "  px [URL|PORT|ALIAS]      Quick: set proxy for CLI + GUI (no sudo) [Default]\n"
     printf "  px check [--json]        Test all proxies for real internet connectivity & latency\n"
     printf "  px next [flags]          Auto-switch to the next healthy working proxy\n"
-    printf "  px --gui [URL|PORT]      Set proxy for GUI (GSettings / Desktop apps)\n"
-    printf "  px --systemd [URL|PORT]  Set proxy for systemd (Docker daemon & system services)\n"
-    printf "  px --all [URL|PORT]      Set proxy for All (CLI + GUI + systemd + APT)\n"
-    printf "  px off                   Clear proxy from CLI (Shell, NPM, Git)\n"
-    printf "  px off --gui             Clear proxy from GUI (GSettings)\n"
-    printf "  px off --systemd         Clear proxy from systemd (Docker daemon)\n"
-    printf "  px off --all             Clear proxy from CLI, GUI, systemd, and APT\n"
+    printf "  px --quick [URL|PORT]    Quick: set proxy for CLI + GUI (no sudo)\n"
+    printf "  px --all [URL|PORT]      Deep: set proxy for All (CLI + GUI + systemd/Docker + APT)\n"
+    printf "  px --deep [URL|PORT]     Same as --all\n"
+    printf "  px off                   Quick: clear proxy from CLI + GUI\n"
+    printf "  px off --all             Deep: clear proxy from CLI, GUI, systemd/Docker, and APT\n"
     printf "  px status                Show current proxy status across all targets\n"
     printf "  withproxy <command>         Run a command temporarily with proxy (falls back to default preset)\n"
     printf "  noproxy <command>           Run a single command temporarily without proxy\n"
     printf "  px --help, -h            Show this help message\n"
     printf "  px                       Interactive menu\n\n"
     printf "${_proxy_c_cyan}Flags:${_proxy_c_reset}\n"
-    printf "  -g, --gui                   Target GUI (GSettings / Chromium / Electron)\n"
-    printf "  -s, --systemd, --system     Target systemd (Docker daemon & system services)\n"
-    printf "  -a, --all                   Target All (CLI + GUI + systemd + APT)\n\n"
+    printf "  -q, --quick                 Quick: CLI + GUI only (no sudo)\n"
+    printf "  -d, --deep                  Deep: CLI + GUI + systemd/Docker + APT (needs sudo)\n"
+    printf "  -a, --all                   Alias for --deep\n\n"
     printf "${_proxy_c_cyan}Examples:${_proxy_c_reset}\n"
     printf "  px check                 -> Test internet connection through all proxies\n"
     printf "  px next                  -> Auto-switch to next healthy proxy\n"
     printf "  px pattn                 -> Set to PattN (http://localhost:10808)\n"
     printf "  px firefox               -> Set to FirefoxVPN (http://localhost:10810)\n"
-    printf "  px 3067                  -> CLI (Shell, NPM, Git): http://localhost:3067\n"
-    printf "  px --gui 3067            -> GUI (GSettings): 127.0.0.1:3067\n"
-    printf "  px --all 3067            -> All: http://localhost:3067\n"
+    printf "  px 3067                  -> Quick (CLI + GUI): http://localhost:3067\n"
+    printf "  px --all 3067            -> Deep (All): http://localhost:3067\n"
     printf "  px socks5://127.0.0.1:1080\n"
     printf "  px off\n"
     printf "  px off --all\n"
@@ -329,7 +326,7 @@ _proxy_normalize() {
 _proxy_parse_url() {
     local url="$1"
     # One field per line: scheme, host, port, username, password.
-    # Credentials are URL-decoded so px --gui http://user:pass@host:port works.
+    # Credentials are URL-decoded so px --all http://user:pass@host:port works.
     python3 - "$url" <<'PY' 2>/dev/null
 import sys
 import urllib.parse
@@ -596,18 +593,25 @@ if os.path.isfile(path):
 
 _proxy_docker_restart_prompt() {
     if systemctl is-active --quiet docker 2>/dev/null; then
-        local ans
-        read -r -p "Docker daemon is active. Restart docker now to apply changes? [y/N]: " ans
-        case "$ans" in
-            [yY]|[yY][eE][sS])
-                printf "Restarting Docker daemon (requires sudo)...\n"
-                sudo systemctl restart docker
-                printf "  ${_proxy_c_green}✓ Docker Daemon restarted${_proxy_c_reset}\n"
-                ;;
-            *)
-                printf "  ${_proxy_c_yellow}↷ Skipped Docker restart (apply manually later with: sudo systemctl restart docker)${_proxy_c_reset}\n"
-                ;;
-        esac
+        local jellyfin_was_running=0
+        if [ "$(docker inspect -f '{{.State.Running}}' jellyfin 2>/dev/null)" = "true" ]; then
+            jellyfin_was_running=1
+        fi
+        printf "Restarting Docker daemon (requires sudo)...\n"
+        sudo systemctl restart docker
+        printf "  ${_proxy_c_green}✓ Docker Daemon restarted${_proxy_c_reset}\n"
+        if [ "$jellyfin_was_running" -eq 1 ]; then
+            local i
+            for i in $(seq 1 20); do
+                docker info >/dev/null 2>&1 && break
+                sleep 0.5
+            done
+            if docker start jellyfin >/dev/null 2>&1; then
+                printf "  ${_proxy_c_green}✓ Jellyfin container restarted${_proxy_c_reset}\n"
+            else
+                printf "  ${_proxy_c_yellow}! Failed to restart Jellyfin container${_proxy_c_reset}\n"
+            fi
+        fi
     fi
 }
 
@@ -767,6 +771,7 @@ px() {
     local target_cli=0
     local target_gui=0
     local target_systemd=0
+    local is_deep=0
     local is_off=0
     local is_status=0
     local target_arg=""
@@ -781,16 +786,11 @@ px() {
                 _proxy_help
                 return 0
                 ;;
-            -g|--gui)
-                target_gui=1
+            -q|--quick|quick)
+                is_deep=0
                 ;;
-            -s|--systemd|--system)
-                target_systemd=1
-                ;;
-            -a|--all)
-                target_cli=1
-                target_gui=1
-                target_systemd=1
+            -d|--deep|deep|-a|--all|all)
+                is_deep=1
                 ;;
             check|test)
                 is_check=1
@@ -822,9 +822,14 @@ px() {
         return $?
     fi
 
-    # Default to CLI if no specific target flag was passed in non-interactive invocation
-    if [ "$target_cli" -eq 0 ] && [ "$target_gui" -eq 0 ] && [ "$target_systemd" -eq 0 ]; then
+    # Default (and --quick): CLI + GUI only. --deep/--all: add systemd/Docker + APT.
+    if [ "$is_deep" -eq 1 ]; then
         target_cli=1
+        target_gui=1
+        target_systemd=1
+    else
+        target_cli=1
+        target_gui=1
     fi
 
     if [ "$is_status" -eq 1 ]; then
@@ -896,11 +901,9 @@ px() {
     _proxy_status
 
     printf "${_proxy_c_cyan}Select Target Mode:${_proxy_c_reset}\n"
-    printf "  [1] CLI      (Shell, NPM, Git) [Default]\n"
-    printf "  [2] GUI      (GSettings, Chromium, Electron)\n"
-    printf "  [3] systemd  (Docker Daemon & System Services)\n"
-    printf "  [4] All      (CLI + GUI + systemd + APT)\n"
-    
+    printf "  [1] Quick  (CLI + GUI, no sudo) [Default]\n"
+    printf "  [2] Deep   (CLI + GUI + systemd/Docker + APT)\n"
+
     local mode_choice
     read -r -p "Mode [default: 1]: " mode_choice
     target_cli=0
@@ -908,19 +911,14 @@ px() {
     target_systemd=0
 
     case "$mode_choice" in
-        2)
-            target_gui=1
-            ;;
-        3)
-            target_systemd=1
-            ;;
-        4)
+        2|d|deep|all)
             target_cli=1
             target_gui=1
             target_systemd=1
             ;;
         *)
             target_cli=1
+            target_gui=1
             ;;
     esac
 

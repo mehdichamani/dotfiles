@@ -53,11 +53,9 @@ A contextual SSH wrapper and remote execution tool available in **Fish** and **P
 ### 3. 🌐 `proxy` / `withproxy` / `noproxy` — Unified Proxy Management Suite
 A comprehensive proxy controller (`dot_config/scripts/proxy.sh`) supporting CLI, desktop GUI environments, and system services.
 
-- **Multi-Scope Configuration:**
-  - **CLI (Shell/NPM/Git):** `proxy 3067` or `proxy http://127.0.0.1:10808`
-  - **Desktop GUI (GSettings):** `proxy --gui 3067`
-  - **Systemd & Docker Daemon:** `proxy --systemd 3067`
-  - **Full System (CLI + GUI + Systemd + APT):** `proxy --all 3067`
+- **Two Scopes (Quick / Deep):**
+  - **Quick (default, no sudo):** `px 3067` — CLI (Shell/NPM/Git) + GUI (GSettings)
+  - **Deep (all):** `px --all 3067` (also `--deep` / `-d` / `-a`) — adds systemd/Docker daemon + Docker client + APT (needs sudo)
 - **One-Shot Execution Wrappers:**
   - `withproxy <cmd>`: Runs a single command with proxy environment variables injected (falls back to configured presets without altering your active shell).
   - `noproxy <cmd>`: Executes a command with all proxy environment variables stripped.
@@ -191,11 +189,9 @@ chezmoi apply
 ### ۳. 🌐 مدیریت جامع پروکسی (`proxy` / `withproxy` / `noproxy`)
 مدیریت یکپارچه وضعیت پروکسی در شل، رابط گرافیکی دسکتاپ و سرویس‌های سیستمی (`dot_config/scripts/proxy.sh`).
 
-- **پیکربندی در سطوح مختلف:**
-  - **محیط خط فرمان (CLI / Git / NPM):** `proxy 3067` یا `proxy http://127.0.0.1:10808`
-  - **محیط گرافیکی (GSettings):** `proxy --gui 3067`
-  - **سرویس داکر و سیستم‌دی:** `proxy --systemd 3067`
-  - **اعمال سراسری (CLI + GUI + Systemd + APT):** `proxy --all 3067`
+- **دو حالت Quick / Deep:**
+  - **Quick (پیش‌فرض، بدون sudo):** `px 3067` — CLI (Shell/NPM/Git) + GUI (GSettings)
+  - **Deep (همه‌چیز):** `px --all 3067` (یا `--deep` / `-d` / `-a`) — به‌همراه systemd/Docker daemon و Docker client و APT (نیازمند sudo)
 - **اجرای موقت و تفکیک‌شده فرامین:**
   - `withproxy <command>`: اجرای یک دستور خاص با اعمال متغیرهای پروکسی (بدون تغییر در محیط فعال ترمینال).
   - `noproxy <command>`: اجرای یک دستور خاص با حذف تمامی متغیرهای پروکسی.

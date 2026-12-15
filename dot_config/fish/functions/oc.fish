@@ -5,8 +5,8 @@
 # if the file is missing, oc stops with instructions and never creates it.
 #
 # oc does NOT manage or detect proxies. It simply starts opencode with the same
-# proxy variables that the current shell has (e.g. after `px`). After changing
-# the proxy, run `oc restart` so the new environment is picked up.
+# proxy variables that the current shell has (e.g. after `px`). px restarts oc
+# automatically when the proxy changes while oc is running.
 
 function __oc_secret_file --description "Path to the OpenCode server password file"
     echo $HOME/.ssh/secrets/opencode.env
