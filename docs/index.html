@@ -1,206 +1,406 @@
 <!DOCTYPE html>
-<html lang="fa" dir="rtl">
+<html lang="en" dir="ltr" data-lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>win-access + win-ssh — اتصال سریع</title>
-<meta name="description" content="سه دستور برای شل PowerShell موقت روی ویندوز، و یک قدم اضافه برای SSH واقعی و انتقال فایل روی شبکه محلی.">
+<title>win-access + win-ssh — temporary Windows shell</title>
+<meta name="description" content="Three commands for a temporary PowerShell shell on Windows, plus one step to real SSH and fast file transfer over the LAN.">
 <style>
   :root{
-    --bg:#0d1117; --bg2:#161b22; --bg3:#21262d; --fg:#e6edf3; --dim:#8b949e;
-    --border:#30363d; --accent:#58a6ff; --green:#3fb950;
+    --bg:#e9e4da; --panel:#f2eee6;
+    --fg:#4b4553; --dim:#7a7385;
+    --accent:#4d8f97; --accent-dark:#2f6b73; --accent-soft:rgba(77,143,151,.12);
+    --border:#cfc8ba; --border-strong:#b3ab9c;
+    --code:#f4f0e7; --code-fg:#3f3a46; --code-comment:#8d8593; --code-var:#a8632f;
+    --sans:"Vazirmatn",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Tahoma,sans-serif;
     --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
   }
   *{box-sizing:border-box}
-  body{
-    margin:0;background:var(--bg);color:var(--fg);
-    font:16px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",Vazirmatn,Tahoma,sans-serif;
+  html{-webkit-text-size-adjust:100%}
+  body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.75 var(--sans)}
+  a{color:var(--accent-dark);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .wrap{max-width:720px;margin:0 auto;padding:0 20px}
+
+  /* top bar */
+  .top{border-bottom:1px solid var(--border)}
+  .top .wrap{display:flex;align-items:center;gap:16px;min-height:64px;flex-wrap:wrap;padding-block:10px}
+  .brand{display:flex;align-items:center;gap:10px;font:600 15px/1 var(--mono);color:var(--fg)}
+  .brand:hover{text-decoration:none;color:var(--accent-dark)}
+  .brand svg{display:block;color:var(--accent)}
+  .top nav{margin-inline-start:auto;display:flex;align-items:center;gap:8px}
+  .tabs{display:flex;border:1px solid var(--border-strong);border-radius:8px;overflow:hidden;background:var(--panel)}
+  .tab{font:600 12px/1 var(--mono);padding:8px 12px;border:0;background:transparent;color:var(--dim);cursor:pointer}
+  .tab[aria-selected="true"]{background:var(--accent);color:#fff}
+  .gh{font:600 12px/1 var(--mono);padding:9px 11px;border:1px solid var(--border-strong);border-radius:8px;color:var(--fg);background:var(--panel)}
+  .gh:hover{text-decoration:none;border-color:var(--accent);color:var(--accent-dark)}
+
+  /* page head */
+  .head{position:relative;overflow:hidden;padding:56px 0 8px}
+  .head::before{
+    content:"";position:absolute;inset:0;pointer-events:none;opacity:.28;
+    background-image:radial-gradient(rgba(77,143,151,.5) 1.1px,transparent 1.1px);
+    background-size:13px 13px;
+    -webkit-mask-image:radial-gradient(130% 100% at 50% 0%,#000 8%,transparent 70%);
+            mask-image:radial-gradient(130% 100% at 50% 0%,#000 8%,transparent 70%);
   }
-  .wrap{max-width:760px;margin:0 auto;padding:56px 20px 24px}
-  h1{font-family:var(--mono);font-size:1.6rem;margin:0 0 6px;color:var(--accent);letter-spacing:-.02em}
-  p{margin:0 0 26px;color:var(--dim);font-size:15px}
-  p b{color:var(--fg);font-weight:600}
+  .head .wrap{position:relative}
+  h1{font:600 1.6rem/1.3 var(--mono);color:var(--accent-dark);margin:0 0 10px;letter-spacing:-.01em}
+  [dir="rtl"] h1{font-family:var(--sans)}
+  .head p{color:var(--dim);margin:0;font-size:15px;max-width:56ch}
+  .head p b{color:var(--fg);font-weight:600}
+
+  /* sections */
+  main{padding:8px 0 24px}
   h2{
-    font-size:.95rem;font-weight:600;margin:42px 0 12px;padding-top:24px;
-    border-top:1px solid var(--border);color:var(--fg);
+    font:600 12px/1.35 var(--mono);letter-spacing:.1em;text-transform:uppercase;
+    color:var(--fg);margin:42px 0 14px;padding-top:26px;border-top:1px solid var(--border);
   }
+  [dir="rtl"] h2{letter-spacing:0;text-transform:none;font:600 15px/1.5 var(--sans)}
   h2 + p{margin-bottom:18px}
-  .cmd{position:relative;margin:0 0 14px}
-  .cmd .lbl{
-    font:600 11px/1 var(--mono);color:var(--dim);letter-spacing:.06em;
-    text-transform:uppercase;margin:0 0 6px;
-  }
-  pre{
-    direction:ltr;text-align:left;margin:0;background:var(--bg2);border:1px solid var(--border);
-    border-radius:10px;padding:14px 16px;overflow-x:auto;font-family:var(--mono);
-    font-size:13.5px;line-height:1.65;color:#c9d1d9;
-  }
-  pre .c{color:#6e7681}
-  pre .s{color:#a5d6ff}
-  pre .v{color:#ffa657}
+  p{color:var(--dim);font-size:15px}
+  p b{color:var(--fg);font-weight:600}
+
+  /* commands */
+  .cmd{margin:0 0 14px}
+  .cmdhead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 6px}
+  .lbl{font:600 11px/1 var(--mono);color:var(--dim);letter-spacing:.06em;text-transform:uppercase}
+  [dir="rtl"] .lbl{letter-spacing:0;text-transform:none;font:600 12px/1 var(--sans)}
   .copy{
-    position:absolute;top:26px;left:8px;font:600 11px/1 var(--mono);
-    background:var(--bg3);color:var(--dim);border:1px solid var(--border);
-    border-radius:6px;padding:6px 9px;cursor:pointer;opacity:0;transition:.15s;
+    font:600 11px/1 var(--mono);background:var(--panel);border:1px solid var(--border-strong);
+    color:var(--dim);border-radius:6px;padding:6px 9px;cursor:pointer;
   }
-  .cmd:hover .copy{opacity:1}
-  .copy:hover{color:var(--fg);border-color:#484f58}
-  .copy.done{color:var(--green);border-color:rgba(63,185,80,.5)}
+  .copy:hover{color:var(--accent-dark);border-color:var(--accent)}
+  .copy.done{color:var(--accent-dark);border-color:var(--accent);background:var(--accent-soft)}
+  pre{
+    direction:ltr;text-align:left;margin:0;background:var(--code);border:1px solid var(--border);
+    border-radius:10px;padding:14px 16px;overflow-x:auto;
+    font:13.5px/1.7 var(--mono);color:var(--code-fg);
+  }
+  pre .c{color:var(--code-comment)}
+  pre .s{color:var(--accent-dark)}
+  pre .v{color:var(--code-var)}
+  code{font:0.9em var(--mono);background:var(--accent-soft);color:var(--accent-dark);padding:.1em .35em;border-radius:5px}
+
   .note{
-    margin:22px 0 0;padding:12px 15px;background:var(--bg2);border:1px solid var(--border);
-    border-right:3px solid var(--accent);border-radius:8px;color:var(--dim);font-size:14px;
+    margin:18px 0 0;padding:12px 15px;background:var(--panel);border:1px solid var(--border);
+    border-inline-start:3px solid var(--accent);border-radius:8px;color:var(--dim);font-size:14px;
   }
-  .note code{
-    font-family:var(--mono);font-size:.88em;background:var(--bg3);
-    padding:.12em .38em;border-radius:5px;color:#ffa657;
+  .note code{background:rgba(0,0,0,.035)}
+
+  footer{border-top:1px solid var(--border);margin-top:36px;padding:26px 0 56px;color:var(--dim);font-size:13.5px}
+  footer a{color:var(--accent-dark)}
+
+  html[data-lang="en"] [lang="fa"],
+  html[data-lang="fa"] [lang="en"]{display:none}
+
+  @media (max-width:600px){
+    .head{padding:40px 0 8px}
+    .top nav{margin-inline-start:0;width:100%}
+    .top nav .gh{margin-inline-start:auto}
   }
-  footer{margin-top:36px;padding-top:18px;border-top:1px solid var(--border);color:var(--dim);font-size:13.5px}
-  footer a{color:var(--accent);text-decoration:none}
-  footer a:hover{text-decoration:underline}
 </style>
 </head>
 <body>
-<div class="wrap">
 
-  <h1>win-access.ps1</h1>
-  <p>شل PowerShell موقت روی ویندوز، از داخل شبکه محلی. <b>سه دستور</b> برای شروع، و اگر فایل سنگین داشتی یک قدم بیشتر تا SSH واقعی.</p>
+<div class="top">
+  <div class="wrap">
+    <a class="brand" href="https://mehdichamani.github.io/">
+      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+        <rect x="1.5" y="1.5" width="17" height="17" rx="3" stroke="currentColor" stroke-width="1.6"/>
+        <rect x="6" y="6" width="5" height="5" fill="currentColor"/>
+        <rect x="12.5" y="12.5" width="2.5" height="2.5" fill="currentColor"/>
+      </svg>
+      dotfiles
+    </a>
+    <nav>
+      <div class="tabs" role="tablist" aria-label="Language">
+        <button class="tab" role="tab" data-lang="en" aria-selected="true">EN</button>
+        <button class="tab" role="tab" data-lang="fa" aria-selected="false">فارسی</button>
+      </div>
+      <a class="gh" href="https://github.com/mehdichamani/dotfiles">GitHub</a>
+    </nav>
+  </div>
+</div>
 
-  <div class="cmd">
-    <div class="lbl">۱ — دانلود</div>
-    <button class="copy">copy</button>
-    <pre>Invoke-WebRequest -Uri <span class="s">"https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-access.ps1"</span> -OutFile <span class="s">"$HOME\Downloads\win-access.ps1"</span></pre>
+<div lang="en" dir="ltr">
+  <div class="head">
+    <div class="wrap">
+      <h1>win-access.ps1</h1>
+      <p>A temporary PowerShell shell on a Windows box, from inside the LAN. <b>Three commands</b> to get in — and one more step if you need real SSH.</p>
+    </div>
   </div>
 
-  <div class="cmd">
-    <div class="lbl">۲ — آنبلاک</div>
-    <button class="copy">copy</button>
-    <pre>Unblock-File <span class="s">"$HOME\Downloads\win-access.ps1"</span></pre>
+  <main class="wrap">
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">1 — download</span><button class="copy">copy</button></div>
+      <pre>Invoke-WebRequest -Uri <span class="s">"https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-access.ps1"</span> -OutFile <span class="s">"$HOME\Downloads\win-access.ps1"</span></pre>
+    </div>
+
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">2 — unblock</span><button class="copy">copy</button></div>
+      <pre>Unblock-File <span class="s">"$HOME\Downloads\win-access.ps1"</span></pre>
+    </div>
+
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">3 — run</span><button class="copy">copy</button></div>
+      <pre>powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$HOME\Downloads\win-access.ps1"</span> <span class="v">-Life 30</span></pre>
+    </div>
+
+    <div class="note">
+      The banner prints <code>elevation</code>, <code>address</code>, <code>port</code> and <code>token</code>.
+      The token is 8 random digits per run (you can pin it with <code>-Token</code>, but better not to).
+      <code>-Life 30</code> means it stops by itself after 30 minutes; <code>Ctrl+C</code> also removes
+      the listener and the firewall rule.
+    </div>
+
+    <h2 id="ssh">Big files or a real shell? Move to SSH</h2>
+    <p>
+      The <code>win-access</code> channel is fine for a few kilobytes, but slow and limited for <code>scp</code>,
+      tunnels and an interactive shell. <code>win-ssh.ps1</code> turns the same Windows box into an SSH server
+      for a while: in a real test, <b>91 MB/s up and 102 MB/s down</b> on a gigabit LAN.
+    </p>
+
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">1 — on Linux: a one-shot key</span><button class="copy">copy</button></div>
+      <pre>ssh-keygen -q -t ed25519 -f /tmp/wa-session -N <span class="s">''</span> -C wa-session
+cat /tmp/wa-session.pub   <span class="c"># this single line goes to Windows</span></pre>
+    </div>
+
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">2 — on Windows: script + binary</span><button class="copy">copy</button></div>
+      <pre><span class="v">$d</span> = <span class="s">"$env:USERPROFILE\Desktop\wa"</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force
+iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-ssh.ps1 -OutFile <span class="s">"$d\win-ssh.ps1"</span>
+iwr https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-Win64.zip -OutFile <span class="s">"$d\OpenSSH-Win64.zip"</span>
+<span class="c"># save the public key as $d\session.pub (that single line)</span></pre>
+    </div>
+
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">3 — Windows: PowerShell as admin</span><button class="copy">copy</button></div>
+      <pre>powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$env:USERPROFILE\Desktop\wa\win-ssh.ps1"</span> <span class="v">-Port 2222 -LifeMinutes 30</span></pre>
+    </div>
+
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">4 — connect from Linux</span><button class="copy">copy</button></div>
+      <pre>ssh -i /tmp/wa-session -p 2222 &lt;user&gt;@&lt;ip&gt;
+scp -i /tmp/wa-session -P 2222 ./file &lt;user&gt;@&lt;ip&gt;:C:/Users/&lt;user&gt;/</pre>
+    </div>
+
+    <div class="note">
+      When it ends it stops <code>sshd</code>, deletes the firewall rule, removes the key line and restores
+      the default Windows shell. The private key never leaves Linux, and the Windows user must be an
+      Administrator. If the client sits on another subnet: <code>-RemoteAddress 10.0.0.0/8</code>.
+    </div>
+
+    <h2 id="dns">Download failed? Filtered DNS</h2>
+    <p>
+      The error <code>The remote name could not be resolved</code> means the name never turned into an IP —
+      it is not the proxy and not the firewall. Test first:
+    </p>
+
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">detect</span><button class="copy">copy</button></div>
+      <pre>Resolve-DnsName raw.githubusercontent.com -Type A -QuickTimeout
+Resolve-DnsName raw.githubusercontent.com -Type A -Server 1.1.1.1</pre>
+    </div>
+
+    <p>
+      If the first one comes back <b>empty</b> and the second returns an IP, the local resolver is
+      filtering. Change it with admin rights (the active interface is found automatically):
+    </p>
+
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">fix</span><button class="copy">copy</button></div>
+      <pre><span class="v">$i</span> = (Get-NetRoute -DestinationPrefix <span class="s">'0.0.0.0/0'</span> | Sort-Object RouteMetric | Select-Object -First 1).InterfaceAlias
+Set-DnsClientServerAddress -InterfaceAlias <span class="v">$i</span> -ServerAddresses 1.1.1.1,8.8.8.8
+Clear-DnsClientCache</pre>
+    </div>
+
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">back to DHCP</span><button class="copy">copy</button></div>
+      <pre>Set-DnsClientServerAddress -InterfaceAlias <span class="v">$i</span> -ResetServerAddresses; Clear-DnsClientCache</pre>
+    </div>
+
+    <div class="note">
+      More durable: Windows 11 DoH —
+      <code>netsh dns add encryption server=1.1.1.1 dohtemplate=https://cloudflare-dns.com/dns-query autoupgrade=yes</code>
+    </div>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <a href="https://mehdichamani.github.io/">← all tools</a>
+      &nbsp;·&nbsp;
+      <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-access.ps1">win-access source</a>
+      &nbsp;·&nbsp;
+      <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-ssh.ps1">win-ssh source</a>
+    </div>
+  </footer>
+</div>
+
+<div lang="fa" dir="rtl">
+  <div class="head">
+    <div class="wrap">
+      <h1>win-access.ps1</h1>
+      <p>شل PowerShell موقت روی ویندوز، از داخل شبکه محلی. <b>سه دستور</b> برای شروع، و اگر فایل سنگین داشتی یک قدم بیشتر تا SSH واقعی.</p>
+    </div>
   </div>
 
-  <div class="cmd">
-    <div class="lbl">۳ — اجرا</div>
-    <button class="copy">copy</button>
-    <pre>powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$HOME\Downloads\win-access.ps1"</span> <span class="v">-Life 30</span></pre>
-  </div>
+  <main class="wrap">
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">۱ — دانلود</span><button class="copy">copy</button></div>
+      <pre>Invoke-WebRequest -Uri <span class="s">"https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-access.ps1"</span> -OutFile <span class="s">"$HOME\Downloads\win-access.ps1"</span></pre>
+    </div>
 
-  <div class="note">
-    بنر بالا <code>elevation</code>، <code>address</code>، <code>port</code> و <code>token</code> را چاپ می‌کند؛
-    توکن هر اجرا ۸ رقم تصادفی است (با <code>-Token</code> می‌توانی ثابتش کنی، ولی بهتر است نکنی).
-    <code>-Life 30</code> یعنی بعد از ۳۰ دقیقه خودش خاموش می‌شود؛ <code>Ctrl+C</code> هم لیسنر و رول فایروال را پاک می‌کند.
-  </div>
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">۲ — آنبلاک</span><button class="copy">copy</button></div>
+      <pre>Unblock-File <span class="s">"$HOME\Downloads\win-access.ps1"</span></pre>
+    </div>
 
-  <h2 id="ssh">فایل سنگین یا شل واقعی؟ برو روی SSH</h2>
-  <p>
-    کانال <code>win-access</code> برای چند کیلوبایت خوب است، ولی برای <code>scp</code>، تونل و شل تعاملی
-    کند و محدود است. <code>win-ssh.ps1</code> همان ویندوز را موقتاً سرور SSH می‌کند: در تست واقعی
-    <b>۹۱MB/s آپلود و ۱۰۲MB/s دانلود</b> روی شبکهٔ گیگابیتی.
-  </p>
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">۳ — اجرا</span><button class="copy">copy</button></div>
+      <pre>powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$HOME\Downloads\win-access.ps1"</span> <span class="v">-Life 30</span></pre>
+    </div>
 
-  <div class="cmd">
-    <div class="lbl">۱ — روی لینوکس: کلید یک‌بارمصرف</div>
-    <button class="copy">copy</button>
-    <pre>ssh-keygen -q -t ed25519 -f /tmp/wa-session -N <span class="s">''</span> -C wa-session
+    <div class="note">
+      بنر بالا <code>elevation</code>، <code>address</code>، <code>port</code> و <code>token</code> را چاپ می‌کند؛
+      توکن هر اجرا ۸ رقم تصادفی است (با <code>-Token</code> می‌توانی ثابتش کنی، ولی بهتر است نکنی).
+      <code>-Life 30</code> یعنی بعد از ۳۰ دقیقه خودش خاموش می‌شود؛ <code>Ctrl+C</code> هم لیسنر و رول فایروال را پاک می‌کند.
+    </div>
+
+    <h2 id="ssh-fa">فایل سنگین یا شل واقعی؟ برو روی SSH</h2>
+    <p>
+      کانال <code>win-access</code> برای چند کیلوبایت خوب است، ولی برای <code>scp</code>، تونل و شل تعاملی
+      کند و محدود است. <code>win-ssh.ps1</code> همان ویندوز را موقتاً سرور SSH می‌کند: در تست واقعی
+      <b>۹۱MB/s آپلود و ۱۰۲MB/s دانلود</b> روی شبکهٔ گیگابیتی.
+    </p>
+
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">۱ — روی لینوکس: کلید یک‌بارمصرف</span><button class="copy">copy</button></div>
+      <pre>ssh-keygen -q -t ed25519 -f /tmp/wa-session -N <span class="s">''</span> -C wa-session
 cat /tmp/wa-session.pub   <span class="c"># این یک خط را روی ویندوز لازم داری</span></pre>
-  </div>
+    </div>
 
-  <div class="cmd">
-    <div class="lbl">۲ — روی ویندوز: اسکریپت + باینری</div>
-    <button class="copy">copy</button>
-    <pre><span class="v">$d</span> = <span class="s">"$env:USERPROFILE\Desktop\wa"</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">۲ — روی ویندوز: اسکریپت + باینری</span><button class="copy">copy</button></div>
+      <pre><span class="v">$d</span> = <span class="s">"$env:USERPROFILE\Desktop\wa"</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force
 iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-ssh.ps1 -OutFile <span class="s">"$d\win-ssh.ps1"</span>
 iwr https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-Win64.zip -OutFile <span class="s">"$d\OpenSSH-Win64.zip"</span>
 <span class="c"># کلید عمومی را در $d\session.pub ذخیره کن (همان یک خط)</span></pre>
-  </div>
+    </div>
 
-  <div class="cmd">
-    <div class="lbl">۳ — ویندوز، PowerShell با دسترسی ادمین</div>
-    <button class="copy">copy</button>
-    <pre>powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$env:USERPROFILE\Desktop\wa\win-ssh.ps1"</span> <span class="v">-Port 2222 -LifeMinutes 30</span></pre>
-  </div>
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">۳ — ویندوز، PowerShell با دسترسی ادمین</span><button class="copy">copy</button></div>
+      <pre>powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$env:USERPROFILE\Desktop\wa\win-ssh.ps1"</span> <span class="v">-Port 2222 -LifeMinutes 30</span></pre>
+    </div>
 
-  <div class="cmd">
-    <div class="lbl">۴ — از لینوکس وصل شو</div>
-    <button class="copy">copy</button>
-    <pre>ssh -i /tmp/wa-session -p 2222 &lt;user&gt;@&lt;ip&gt;
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">۴ — از لینوکس وصل شو</span><button class="copy">copy</button></div>
+      <pre>ssh -i /tmp/wa-session -p 2222 &lt;user&gt;@&lt;ip&gt;
 scp -i /tmp/wa-session -P 2222 ./file &lt;user&gt;@&lt;ip&gt;:C:/Users/&lt;user&gt;/</pre>
-  </div>
+    </div>
 
-  <div class="note">
-    در پایان، خودش <code>sshd</code> را می‌خواباند، رول فایروال را حذف می‌کند، خط کلید را پاک می‌کند و
-    پوستهٔ پیش‌فرض ویندوز را برمی‌گرداند. کلید خصوصی هیچ‌وقت از لینوکس خارج نمی‌شود و کاربر ویندوز باید
-    Administrator باشد. اگر کلاینت در ساب‌نت دیگری است: <code>-RemoteAddress 10.0.0.0/8</code>.
-  </div>
+    <div class="note">
+      در پایان، خودش <code>sshd</code> را می‌خواباند، رول فایروال را حذف می‌کند، خط کلید را پاک می‌کند و
+      پوستهٔ پیش‌فرض ویندوز را برمی‌گرداند. کلید خصوصی هیچ‌وقت از لینوکس خارج نمی‌شود و کاربر ویندوز باید
+      Administrator باشد. اگر کلاینت در ساب‌نت دیگری است: <code>-RemoteAddress 10.0.0.0/8</code>.
+    </div>
 
-  <h2 id="dns">اگه دانلود نشد — DNS فیلتر شده</h2>
-  <p>
-    خطای <code>The remote name could not be resolved</code> یعنی اسم به IP تبدیل نشده؛
-    نه پروکسی، نه فایروال. اول تست کن:
-  </p>
+    <h2 id="dns-fa">اگه دانلود نشد — DNS فیلتر شده</h2>
+    <p>
+      خطای <code>The remote name could not be resolved</code> یعنی اسم به IP تبدیل نشده؛
+      نه پروکسی، نه فایروال. اول تست کن:
+    </p>
 
-  <div class="cmd">
-    <div class="lbl">تشخیص</div>
-    <button class="copy">copy</button>
-    <pre>Resolve-DnsName raw.githubusercontent.com -Type A -QuickTimeout
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">تشخیص</span><button class="copy">copy</button></div>
+      <pre>Resolve-DnsName raw.githubusercontent.com -Type A -QuickTimeout
 Resolve-DnsName raw.githubusercontent.com -Type A -Server 1.1.1.1</pre>
-  </div>
+    </div>
 
-  <p>
-    اگه اولی <b>خالی</b> بود و دومی IP داد → resolver محلی فیلتر می‌کند. با دسترسی ادمین عوضش کن
-    (اینترفیس فعال خودکار پیدا می‌شود):
-  </p>
+    <p>
+      اگه اولی <b>خالی</b> بود و دومی IP داد → resolver محلی فیلتر می‌کند. با دسترسی ادمین عوضش کن
+      (اینترفیس فعال خودکار پیدا می‌شود):
+    </p>
 
-  <div class="cmd">
-    <div class="lbl">اصلاح</div>
-    <button class="copy">copy</button>
-    <pre><span class="v">$i</span> = (Get-NetRoute -DestinationPrefix <span class="s">'0.0.0.0/0'</span> | Sort-Object RouteMetric | Select-Object -First 1).InterfaceAlias
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">اصلاح</span><button class="copy">copy</button></div>
+      <pre><span class="v">$i</span> = (Get-NetRoute -DestinationPrefix <span class="s">'0.0.0.0/0'</span> | Sort-Object RouteMetric | Select-Object -First 1).InterfaceAlias
 Set-DnsClientServerAddress -InterfaceAlias <span class="v">$i</span> -ServerAddresses 1.1.1.1,8.8.8.8
 Clear-DnsClientCache</pre>
-  </div>
+    </div>
 
-  <div class="cmd">
-    <div class="lbl">برگشت به DHCP</div>
-    <button class="copy">copy</button>
-    <pre>Set-DnsClientServerAddress -InterfaceAlias <span class="v">$i</span> -ResetServerAddresses; Clear-DnsClientCache</pre>
-  </div>
+    <div class="cmd">
+      <div class="cmdhead"><span class="lbl">برگشت به DHCP</span><button class="copy">copy</button></div>
+      <pre>Set-DnsClientServerAddress -InterfaceAlias <span class="v">$i</span> -ResetServerAddresses; Clear-DnsClientCache</pre>
+    </div>
 
-  <div class="note">
-    پایدارتر: DoH ویندوز ۱۱ —
-    <code>netsh dns add encryption server=1.1.1.1 dohtemplate=https://cloudflare-dns.com/dns-query autoupgrade=yes</code>
-  </div>
+    <div class="note">
+      پایدارتر: DoH ویندوز ۱۱ —
+      <code>netsh dns add encryption server=1.1.1.1 dohtemplate=https://cloudflare-dns.com/dns-query autoupgrade=yes</code>
+    </div>
+  </main>
 
   <footer>
-    <a href="https://mehdichamani.github.io/">← همهٔ ابزارها</a>
-    &nbsp;·&nbsp;
-    <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-access.ps1">سورس win-access</a>
-    &nbsp;·&nbsp;
-    <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-ssh.ps1">سورس win-ssh</a>
+    <div class="wrap">
+      <a href="https://mehdichamani.github.io/">← همهٔ ابزارها</a>
+      &nbsp;·&nbsp;
+      <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-access.ps1">سورس win-access</a>
+      &nbsp;·&nbsp;
+      <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-ssh.ps1">سورس win-ssh</a>
+    </div>
   </footer>
-
 </div>
 
 <script>
-document.querySelectorAll('.copy').forEach(function (btn) {
-  btn.addEventListener('click', function () {
-    var text = btn.parentElement.querySelector('pre').innerText;
-    var done = function () {
-      btn.textContent = 'copied'; btn.classList.add('done');
-      setTimeout(function () { btn.textContent = 'copy'; btn.classList.remove('done'); }, 1400);
-    };
-    if (navigator.clipboard && window.isSecureContext) {
-      navigator.clipboard.writeText(text).then(done);
-    } else {
-      var ta = document.createElement('textarea');
-      ta.value = text; document.body.appendChild(ta); ta.select();
-      document.execCommand('copy'); document.body.removeChild(ta); done();
+(function () {
+  var root = document.documentElement;
+  var tabs = document.querySelectorAll('.tab');
+
+  function setLang(lang) {
+    root.setAttribute('data-lang', lang);
+    root.setAttribute('lang', lang);
+    root.setAttribute('dir', lang === 'fa' ? 'rtl' : 'ltr');
+    for (var i = 0; i < tabs.length; i++) {
+      tabs[i].setAttribute('aria-selected', String(tabs[i].dataset.lang === lang));
     }
+    try { localStorage.setItem('lang', lang); } catch (e) {}
+  }
+
+  for (var i = 0; i < tabs.length; i++) {
+    tabs[i].addEventListener('click', function () { setLang(this.dataset.lang); });
+  }
+
+  var saved = 'en';
+  try { saved = localStorage.getItem('lang') || 'en'; } catch (e) {}
+  setLang(saved === 'fa' ? 'fa' : 'en');
+
+  document.querySelectorAll('.copy').forEach(function (btn) {
+    var label = btn.textContent;
+    btn.addEventListener('click', function () {
+      var text = btn.closest('.cmd').querySelector('pre').innerText;
+      var done = function () {
+        btn.textContent = 'copied';
+        btn.classList.add('done');
+        setTimeout(function () {
+          btn.textContent = label;
+          btn.classList.remove('done');
+        }, 1200);
+      };
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(text).then(done);
+      } else {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+        done();
+      }
+    });
   });
-});
-document.querySelectorAll('pre').forEach(function (pre) {
-  pre.addEventListener('click', function () {
-    var b = pre.parentElement.querySelector('.copy');
-    if (b) b.click();
-  });
-});
+})();
 </script>
 </body>
 </html>
