@@ -436,8 +436,8 @@ def resolve_ssh_host(paths: Paths, target: str) -> str:
 def extract_remote_target(paths: Paths, host: str, target_dir: Path) -> bool:
     """Extract ~/.ssh from a live remote host over SSH into target_dir."""
     resolved = resolve_ssh_host(paths, host)
-    shown = f"'{host}' (via {resolved})" if resolved != host else f"'{host}'"
-    print(f"{CYAN}📡 Fetching ~/.ssh from live host {shown} via SSH...{RESET}")
+    shown = f"{host} via {resolved}" if resolved != host else host
+    print(f"Fetching ~/.ssh from {shown}...")
 
     remote_cmd = 'tar -cz -C "$HOME/.ssh" --exclude "known_hosts*" .'
     ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=7", resolved, remote_cmd]
@@ -809,41 +809,40 @@ def compare_directories(
         "only_right": only_right,
     }
 
-    print(f"\n{BOLD}{'=' * 65}{RESET}")
-    print(f"{BOLD}📊 Comparison Summary: {CYAN}{left_name}{RESET} {BOLD}vs{RESET} {CYAN}{right_name}{RESET}")
-    print(f"{BOLD}{'=' * 65}{RESET}\n")
-
     if not modified and not only_left and not only_right:
-        print(f"  {GREEN}✔ 100% IDENTICAL - Both sides match completely ({len(synced)} files).{RESET}\n")
+        print(f"{GREEN}✔ No differences ({len(synced)} files identical){RESET}\n")
         return True, summary
 
-    print(f"  {GREEN}● Synced (Identical):{RESET}   {len(synced)}")
-    print(f"  {YELLOW}● Modified (Changed):{RESET}   {len(modified)}")
-    print(f"  {MAGENTA}● Only in {left_name}:{RESET}    {len(only_left)}")
-    print(f"  {CYAN}● Only in {right_name}:{RESET}   {len(only_right)}")
-    print("-" * 65)
-
+    parts = [f"{len(synced)} unchanged"]
     if modified:
-        print(f"\n{YELLOW}{BOLD}⚠️ Modified Files (Different Hashes):{RESET}")
-        for name in modified:
-            print(f"  {YELLOW}[MODIFIED]{RESET} {name}")
-
+        parts.append(f"{len(modified)} changed")
     if only_left:
-        print(f"\n{MAGENTA}{BOLD}➕ Exists only in {left_name}:{RESET}")
-        for name in only_left:
-            print(f"  {MAGENTA}[ONLY {left_name}]{RESET} {name}")
-
+        parts.append(f"{len(only_left)} only on {left_name}")
     if only_right:
-        print(f"\n{CYAN}{BOLD}➕ Exists only in {right_name}:{RESET}")
-        for name in only_right:
-            print(f"  {CYAN}[ONLY {right_name}]{RESET} {name}")
+        parts.append(f"{len(only_right)} only on {right_name}")
+    print(f"\n{' · '.join(parts)}")
 
-    print(f"\n{BOLD}{'=' * 65}{RESET}")
+    for name in modified:
+        print(f"  {YELLOW}M{RESET} {name}")
+    for name in only_left:
+        print(f"  {MAGENTA}+{RESET} {name}  {DIM}(only on {left_name}){RESET}")
+    for name in only_right:
+        print(f"  {CYAN}-{RESET} {name}  {DIM}(only on {right_name}){RESET}")
+    print("")
 
     if interactive_diff:
         show_diff_details(left_name, left_dir, right_name, right_dir, summary)
 
     return False, summary
+
+
+def page_output(text: str) -> None:
+    """Show text through less when interactive, otherwise print it plain."""
+    pager = shutil.which("less")
+    if sys.stdout.isatty() and pager:
+        subprocess.run([pager, "-R", "-F", "-X"], input=text, text=True)
+    else:
+        sys.stdout.write(text)
 
 
 def show_diff_details(
@@ -858,34 +857,29 @@ def show_diff_details(
     only_right = diff_summary.get("only_right", [])
 
     if not modified and not only_left and not only_right:
-        print(f"\n{GREEN}✔ No differences to display.{RESET}")
+        print(f"{GREEN}✔ No differences to display.{RESET}")
         return
 
-    print(f"\n{BOLD}{'=' * 65}{RESET}")
-    print(f"{BOLD}🔍 Detailed Inspection: {CYAN}{left_name}{RESET} {BOLD}vs{RESET} {CYAN}{right_name}{RESET}")
-    print(f"{BOLD}{'=' * 65}{RESET}")
-
-    if modified:
-        print(f"\n{YELLOW}{BOLD}📝 Line-by-line Diff for Modified Files:{RESET}")
-        for name in modified:
-            print(f"\n{CYAN}--- {left_name}/{name}{RESET}")
-            print(f"{CYAN}+++ {right_name}/{name}{RESET}")
-            subprocess.run(["git", "diff", "--no-index", "--color=always",
-                            str(left_dir / name), str(right_dir / name)])
-
+    lines: List[str] = []
+    for name in modified:
+        lines.append(f"\n{BOLD}{name}{RESET}")
+        result = subprocess.run(
+            ["git", "diff", "--no-index", "--color=always",
+             str(left_dir / name), str(right_dir / name)],
+            capture_output=True, text=True,
+        )
+        lines.append(result.stdout)
     if only_left:
-        print(f"\n{MAGENTA}{BOLD}➕ Exists only in {left_name}:{RESET}")
+        lines.append(f"\n{MAGENTA}Only on {left_name}:{RESET}")
         for name in only_left:
             path = left_dir / name
-            print(f"  {MAGENTA}● {name}{RESET} ({path.stat().st_size if path.exists() else 0:,} bytes)")
-
+            lines.append(f"  + {name}  {DIM}({path.stat().st_size if path.exists() else 0:,} bytes){RESET}")
     if only_right:
-        print(f"\n{CYAN}{BOLD}➕ Exists only in {right_name}:{RESET}")
+        lines.append(f"\n{CYAN}Only on {right_name}:{RESET}")
         for name in only_right:
             path = right_dir / name
-            print(f"  {CYAN}● {name}{RESET} ({path.stat().st_size if path.exists() else 0:,} bytes)")
-
-    print(f"\n{BOLD}{'=' * 65}{RESET}\n")
+            lines.append(f"  - {name}  {DIM}({path.stat().st_size if path.exists() else 0:,} bytes){RESET}")
+    page_output("".join(lines) + "\n")
 
 
 # ==============================================================================
@@ -1050,71 +1044,71 @@ def sync_peer_p2p(
         if mirror_mode:
             return execute_peer_push(peer, paths, only_remote, mirror=True)
 
-        has_details = bool(summary.get("modified") or summary.get("only_left") or only_remote)
+        modified = summary.get("modified", [])
+        only_local = summary.get("only_left", [])
+        can_pull = bool(modified or only_remote)
+        can_push = bool(modified or only_local)
 
-        while True:
-            print(f"\n{BOLD}⚡ P2P Sync Options for {peer}:{RESET}")
-            print(f"  {CYAN}[1]{RESET} Pull: Update local {paths.ssh_dir} from {peer}")
-            print(f"  {CYAN}[2]{RESET} Push: Update remote {peer} from local (additive)")
-            if only_remote:
-                print(f"  {MAGENTA}[3]{RESET} Push & Mirror: Overwrite and delete {len(only_remote)} extra file(s) on {peer}")
-            if has_details:
-                print(f"  {YELLOW}[d]{RESET} Details: Show full line-by-line diff and file breakdown")
-            print(f"  {DIM}[q]{RESET} Skip / No action")
+        def _push_desc() -> str:
+            bits = []
+            if only_local:
+                bits.append(f"adds {len(only_local)} file(s)")
+            if modified:
+                bits.append(f"overwrites {len(modified)} remote file(s)")
+            return ", ".join(bits) if bits else "nothing to push"
 
-            choices = ["1", "2"] + (["3"] if only_remote else []) + (["d"] if has_details else []) + ["q"]
-            try:
-                choice = input(
-                    f"\n{BOLD}Select sync action with {peer} [{'/'.join(choices)}] (default: q): {RESET}"
-                ).strip().lower()
-            except (KeyboardInterrupt, EOFError):
-                print("")
-                return True
+        print(f"{BOLD}Choose action for {peer}:{RESET}")
+        if can_pull:
+            if modified:
+                desc = f"overwrites {len(modified)} local file(s)"
+                if only_remote:
+                    desc += f", adds {len(only_remote)}"
+            else:
+                desc = f"adds {len(only_remote)} file(s)"
+            print(f"  {CYAN}[l]{RESET} Pull from {peer}  {DIM}({desc}){RESET}")
+        if can_push:
+            print(f"  {CYAN}[p]{RESET} Push to {peer}    {DIM}({_push_desc()}){RESET}")
+        if only_remote:
+            print(f"  {RED}[m]{RESET} Push & mirror {peer}  "
+                  f"{RED}(deletes {len(only_remote)} extra file(s) on {peer}){RESET}")
+        print(f"  {YELLOW}[d]{RESET} Show diff")
+        print(f"  {DIM}[q]{RESET} Cancel")
 
-            if choice in ("d", "diff", "details") and has_details:
-                show_diff_details(f"local ({host})", paths.ssh_dir, f"peer:{peer}", remote_stage, summary)
-                continue
-
-            if choice == "1":
-                answer = input(f"{YELLOW}⚠️  Overwrite local files with copies from '{peer}'? [y/N]: {RESET}").strip().lower()
-                if answer in ("y", "yes"):
-                    create_backup(paths, f"pre-sync-{peer}")
-                    write_journal(paths, {"op": "sync-pull", "peer": peer})
-                    try:
-                        restore_cloud_to_local(remote_stage, paths.ssh_dir)
-                    finally:
-                        clear_journal(paths)
-                else:
-                    print("Cancelled.")
-                return True
-
-            if choice in ("2", "3"):
-                if paths.sandbox and not allow_remote:
-                    print(f"{RED}❌ حالت sandbox: نوشتن روی '{peer}' مسدود است "
-                          f"(با --allow-remote اجازه بده).{RESET}")
-                    return False
-                if choice == "2":
-                    answer = input(f"{YELLOW}⚠️  Push local files to overwrite files on '{peer}'? [y/N]: {RESET}").strip().lower()
-                    if answer in ("y", "yes"):
-                        execute_peer_push(peer, paths, only_remote, mirror=False)
-                    else:
-                        print("Cancelled.")
-                    return True
-
-                print(f"\n{MAGENTA}{BOLD}Files to be deleted on '{peer}':{RESET}")
-                for name in only_remote:
-                    print(f"  {RED}✖  {name}{RESET}")
-                answer = input(
-                    f"{RED}{BOLD}⚠️  Are you sure you want to PUSH & MIRROR "
-                    f"(deletes {len(only_remote)} file(s) on '{peer}')? [y/N]: {RESET}"
-                ).strip().lower()
-                if answer in ("y", "yes"):
-                    execute_peer_push(peer, paths, only_remote, mirror=True)
-                else:
-                    print("Cancelled.")
-                return True
-
+        choices = (["l"] if can_pull else []) + (["p"] if can_push else []) \
+            + (["m"] if only_remote else []) + ["d", "q"]
+        try:
+            choice = input(f"{BOLD}Action [{'/'.join(choices)}]: {RESET}").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print("")
             return True
+
+        if choice in ("d", "diff", "details"):
+            show_diff_details(f"local ({host})", paths.ssh_dir, f"peer:{peer}", remote_stage, summary)
+            return True
+
+        if choice == "l" and can_pull:
+            create_backup(paths, f"pre-sync-{peer}")
+            write_journal(paths, {"op": "sync-pull", "peer": peer})
+            try:
+                restore_cloud_to_local(remote_stage, paths.ssh_dir)
+            finally:
+                clear_journal(paths)
+            return True
+
+        if choice in ("p", "m"):
+            mirror = choice == "m"
+            if mirror and not only_remote:
+                return True
+            if not mirror and not can_push:
+                return True
+            if paths.sandbox and not allow_remote:
+                print(f"{RED}❌ حالت sandbox: نوشتن روی '{peer}' مسدود است "
+                      f"(با --allow-remote اجازه بده).{RESET}")
+                return False
+            return execute_peer_push(peer, paths, only_remote, mirror=mirror)
+
+        print("Cancelled.")
+        return True
 
 
 def execute_peer_push(peer: str, paths: Paths, prune_files: List[str], mirror: bool = False) -> bool:
@@ -1183,8 +1177,7 @@ def cmd_sync(args: argparse.Namespace, paths: Paths) -> int:
         print(f"{YELLOW}No syncable peer devices found in devices.toml.{RESET}")
         return 0
 
-    print(f"{BOLD}{MAGENTA}== P2P SSH & Secrets Mesh Sync (Host: {host}) =={RESET}")
-    print(f"Target peers: {', '.join(targets)}\n")
+    print(f"{BOLD}sm sync · {host} → {', '.join(targets)}{RESET}\n")
 
     ok = True
     for peer in targets:
