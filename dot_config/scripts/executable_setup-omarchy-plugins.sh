@@ -22,7 +22,6 @@ mkdir -p "$PLUGINS_DIR"
 PLUGINS=(
     "tornikegomareli.spaces|https://github.com/tornikegomareli/omarchy-spaces"
     "crmne.hyprmoncfg|https://github.com/crmne/omarchy-hyprmoncfg.git"
-    "omarchy-menu-omni|https://github.com/filip-spaldon/omarchy-menu.git"
     "io.github.codesmith28.omalt-tab|https://github.com/Codesmith28/omalt-tab"
 )
 
