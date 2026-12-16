@@ -30,6 +30,12 @@ Item {
   property double prevNetRx: 0
   property double prevNetTx: 0
   property double prevSampleMs: 0
+  // The typed password shown in clear rather than dots, toggled by the eye in
+  // the field (or Tab / held Alt+F8, matching the boot splash).
+  property bool revealPassword: false
+  // True while it was Alt+F8 that revealed it: that reveal lasts until Alt is
+  // let go, unlike the eye's toggle, so Alt's release is what hides it.
+  property bool revealHeldByAlt: false
 
   readonly property string placeholderText: Commons.I18n.t("lock.enterPassword")
   readonly property int fieldWidth: 381
@@ -46,6 +52,9 @@ Item {
   readonly property real passwordDotScale: dotMetrics.advanceWidth > 0
     ? Math.min(1, (passwordInput.width - 4) / dotMetrics.advanceWidth)
     : 1
+  // Reserved on both sides of the field, like fingerprintReserve, so the dots
+  // stay centered while the eye occupies the right edge.
+  readonly property real revealReserve: revealEye.implicitWidth + 12
   readonly property bool showPasswordCursor: inputEnabled && !authenticatingPassword && failureMessage.length === 0
   readonly property bool errorState: failureMessage.length > 0
   readonly property var inputBorderSpec: errorState
@@ -65,6 +74,7 @@ Item {
   }
 
   function clearPassword() {
+    hideReveal()
     passwordTextEdited("")
   }
 
@@ -125,6 +135,32 @@ Item {
   onPasswordTextChanged: syncPasswordText()
   onInputEnabledChanged: {
     if (inputEnabled) Qt.callLater(forcePasswordFocus)
+  }
+  // A wrong password hides what was typed: the reveal is for catching a typo
+  // before submitting, not for leaving a password on screen after a failure.
+  onFailureMessageChanged: {
+    if (failureMessage.length > 0) hideReveal()
+  }
+
+  function toggleReveal() {
+    revealHeldByAlt = false
+    revealPassword = !revealPassword
+    forcePasswordFocus()
+  }
+
+  function hideReveal() {
+    revealHeldByAlt = false
+    revealPassword = false
+  }
+
+  // A fail-safe for the held reveal: if Alt's release never reaches the field
+  // (a lost key event, a VT switch mid-hold), the password must not stay in
+  // clear indefinitely. Long enough to read and retype what was typed.
+  Timer {
+    id: revealHoldTimeout
+    interval: 20000
+    running: root.revealHeldByAlt && root.revealPassword
+    onTriggered: root.hideReveal()
   }
 
   // A VT switch, which the NVIDIA driver forces around every suspend, takes the
@@ -306,24 +342,28 @@ Item {
         anchors.topMargin: inputField.borderTop
         // Reserve the fingerprint icon's width on both sides so the centered
         // dots stay symmetric and never slide under the icon as they grow.
-        anchors.rightMargin: inputField.borderRight + 18 + root.fingerprintReserve
+        // The eye on the right is reserved the same way, on both sides, so the
+        // dots stay centered between the two icons.
+        anchors.rightMargin: inputField.borderRight + 18 + root.fingerprintReserve + root.revealReserve
         anchors.bottomMargin: inputField.borderBottom
-        anchors.leftMargin: inputField.borderLeft + 18 + root.fingerprintReserve
+        anchors.leftMargin: inputField.borderLeft + 18 + root.fingerprintReserve + root.revealReserve
         verticalAlignment: TextInput.AlignVCenter
         horizontalAlignment: TextInput.AlignHCenter
         activeFocusOnPress: true
         clip: true
         enabled: root.inputEnabled && !root.authenticatingPassword
         readOnly: root.authenticatingPassword
-        echoMode: TextInput.Password
+        echoMode: root.revealPassword ? TextInput.Normal : TextInput.Password
         passwordCharacter: "\u25CF"
         passwordMaskDelay: 0
         color: Commons.Color.lock.text
         selectionColor: Commons.Color.lock.selection
         selectedTextColor: Commons.Color.lock.text
         font.family: Style.font.family
-        font.pixelSize: text.length > 0 ? Math.max(1, Math.floor(root.passwordDotFontSize * root.passwordDotScale)) : root.fieldFontSize
-        font.letterSpacing: text.length > 0 ? root.passwordDotLetterSpacing * root.passwordDotScale : 0
+        // The dot sizing (larger font, spaced dots, shrinking to fit) only
+        // applies while masked: a revealed password is plain field text.
+        font.pixelSize: !root.revealPassword && text.length > 0 ? Math.max(1, Math.floor(root.passwordDotFontSize * root.passwordDotScale)) : root.fieldFontSize
+        font.letterSpacing: !root.revealPassword && text.length > 0 ? root.passwordDotLetterSpacing * root.passwordDotScale : 0
         cursorVisible: activeFocus && root.showPasswordCursor && text.length > 0
         cursorDelegate: Rectangle {
           width: 2
@@ -337,10 +377,14 @@ Item {
             root.wakeRequested()
           }
           if (text.length > 0 && root.failureMessage.length > 0) root.clearFailureRequested()
+          // Typing during a held reveal keeps the fail-safe from cutting it
+          // off mid-correction.
+          if (root.revealHeldByAlt) revealHoldTimeout.restart()
         }
 
         onAccepted: {
           var submitted = root.passwordText
+          root.hideReveal()
           root.passwordTextEdited("")
           if (submitted.length > 0) root.submitPassword(submitted)
         }
@@ -351,9 +395,34 @@ Item {
             event.accepted = true
             return
           }
+          // Tab toggles the reveal. Alt+F8 starts a held reveal that lasts
+          // until Alt is let go, so the password can be read without keeping a
+          // second key down. Shift+Tab stays free for the splash's layouts.
+          if (event.key === Qt.Key_Tab && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier))) {
+            if (!event.isAutoRepeat) root.toggleReveal()
+            event.accepted = true
+            return
+          }
+          if (event.key === Qt.Key_F8 && (event.modifiers & Qt.AltModifier)) {
+            if (!event.isAutoRepeat) {
+              root.revealPassword = true
+              root.revealHeldByAlt = true
+            }
+            event.accepted = true
+            return
+          }
           if (event.key === Qt.Key_Escape || (event.modifiers & Qt.ControlModifier && event.key === Qt.Key_U)) {
             root.passwordTextEdited("")
             event.accepted = true
+          }
+        }
+
+        Keys.onReleased: function(event) {
+          // Only the held reveal ends here; a reveal from the eye stays until
+          // it is clicked again. Modifier releases are left unconsumed.
+          if (event.key === Qt.Key_Alt || event.key === Qt.Key_AltGr || event.key === Qt.Key_Meta) {
+            if (root.revealHeldByAlt) root.hideReveal()
+            return
           }
         }
       }
@@ -391,6 +460,38 @@ Item {
         font.pixelSize: Math.round(root.fieldFontSize * 1.1)
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
+      }
+
+      // Show-password toggle, pinned inside the field's right edge (left of the
+      // fingerprint when one is enrolled, which owns the outer corner). The eye
+      // is crossed out while the password is masked, its own state rather than
+      // a second meaning for the fingerprint's icon. Only offered once there
+      // is something to look at.
+      Text {
+        id: revealEye
+        objectName: "revealPasswordToggle"
+        textFormat: Text.PlainText
+        anchors.right: parent.right
+        anchors.rightMargin: inputField.borderRight + 18 + root.fingerprintReserve
+        anchors.verticalCenter: parent.verticalCenter
+        visible: passwordInput.text.length > 0 || root.revealPassword
+        // Crossed while the password is masked, open while it is shown — the
+        // same state the boot splash's eye shows, so the two agree.
+        text: root.revealPassword ? "󰈈" : "󰈉"
+        color: revealEyeArea.containsMouse ? Commons.Color.lock.text : Commons.Color.lock.placeholder
+        font.family: Style.font.family
+        font.pixelSize: Math.round(root.fieldFontSize * 1.1)
+        horizontalAlignment: Text.AlignHCenter
+        verticalAlignment: Text.AlignVCenter
+
+        MouseArea {
+          id: revealEyeArea
+          anchors.fill: parent
+          anchors.margins: -10
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: root.toggleReveal()
+        }
       }
     }
 
@@ -449,6 +550,50 @@ Item {
         font.pixelSize: Math.round(Style.font.heading * 0.95)
         font.weight: Font.Medium
       }
+    }
+  }
+
+  // The keyboard path to the same reveal the eye offers: holding Alt+F8 shows
+  // the password while it is typed and hides it again on release. It lives at
+  // the bottom edge, small and quiet, because the eye alone leaves no trace of
+  // it and a lock screen gives no other chance to learn it.
+  Row {
+    id: revealHint
+    objectName: "revealPasswordHint"
+    anchors.horizontalCenter: parent.horizontalCenter
+    anchors.bottom: parent.bottom
+    anchors.bottomMargin: Style.space(26)
+    spacing: Style.space(8)
+
+    readonly property int hintHeight: Style.font.caption + Style.space(8)
+
+    Rectangle {
+      width: revealKeyText.implicitWidth + Style.space(12)
+      height: revealHint.hintHeight
+      radius: Style.space(4)
+      color: "transparent"
+      border.width: 1
+      border.color: Commons.Color.lock.placeholder
+
+      Text {
+        id: revealKeyText
+        anchors.centerIn: parent
+        textFormat: Text.PlainText
+        text: "Alt + F8"
+        color: Commons.Color.lock.placeholder
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+      }
+    }
+
+    Text {
+      textFormat: Text.PlainText
+      height: revealHint.hintHeight
+      verticalAlignment: Text.AlignVCenter
+      text: "hold Alt to reveal"
+      color: Commons.Color.lock.placeholder
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption
     }
   }
 }
