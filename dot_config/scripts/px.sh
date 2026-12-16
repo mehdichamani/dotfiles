@@ -31,12 +31,79 @@ _proxy_gui_ignore_hosts=(
     "10.0.0.0/8"
     "172.16.0.0/12"
 )
+# --- Platform Detection ---
+_proxy_is_termux() {
+    if [ -n "${TERMUX_VERSION:-}" ]; then
+        return 0
+    fi
+    case "${PREFIX:-}" in
+        *com.termux*) return 0 ;;
+    esac
+    return 1
+}
+
+# GSettings-based GUI proxy only exists on GNOME desktops. Termux ships the
+# gsettings binary from GLib but without the proxy schema, so the call only
+# fails silently there. Probe once per process; desktop behavior is unchanged.
+_proxy_gui_available() {
+    if [ "${_proxy_gui_avail:-}" = "1" ]; then
+        return 0
+    fi
+    if [ "${_proxy_gui_avail:-}" = "0" ]; then
+        return 1
+    fi
+    _proxy_gui_avail=0
+    if ! command -v gsettings >/dev/null 2>&1; then
+        return 1
+    fi
+    if _proxy_is_termux; then
+        if ! gsettings get org.gnome.system.proxy mode >/dev/null 2>&1; then
+            return 1
+        fi
+    fi
+    _proxy_gui_avail=1
+    return 0
+}
+
+_proxy_have_root() {
+    [ "$(id -u)" = "0" ] && return 0
+    command -v sudo >/dev/null 2>&1 && return 0
+    command -v tsu >/dev/null 2>&1 && return 0
+    return 1
+}
+
+# Run a privileged command: direct as root, sudo/tsu when available, otherwise
+# skip with a short notice instead of spamming "sudo: command not found".
+_proxy_root_cmd() {
+    if [ "$(id -u)" = "0" ]; then
+        "$@"
+        return $?
+    fi
+    if command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+        return $?
+    fi
+    if command -v tsu >/dev/null 2>&1; then
+        tsu -c "$(printf '%q ' "$@")"
+        return $?
+    fi
+    printf "  ${_proxy_c_yellow}! Root access (sudo/tsu) not available, skipping: %s${_proxy_c_reset}\n" "$1"
+    return 1
+}
+
 _proxy_state_file="$HOME/.config/proxy_state"
 _proxy_last_used_file="$HOME/.config/proxy_last_used"
-_proxy_apt_file="/etc/apt/apt.conf.d/99proxy"
+_proxy_apt_dir="/etc/apt/apt.conf.d"
+if _proxy_is_termux; then
+    # Termux's /etc points to /system/etc, but its apt (pkg) reads the config
+    # from $PREFIX/etc/apt, which the Termux user owns and can write directly.
+    _proxy_apt_dir="$PREFIX/etc/apt/apt.conf.d"
+fi
+_proxy_apt_file="$_proxy_apt_dir/99proxy"
 _proxy_docker_systemd_dir="/etc/systemd/system/docker.service.d"
 _proxy_docker_systemd_file="$_proxy_docker_systemd_dir/http-proxy.conf"
 _proxy_docker_config_file="$HOME/.docker/config.json"
+_proxy_npmrc="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
 
 # ANSI Colors
 _proxy_c_cyan="\033[36m"
@@ -270,7 +337,8 @@ _proxy_help() {
     printf "  px off\n"
     printf "  px off --all\n"
     printf "  withproxy curl ifconfig.me\n"
-    printf "  noproxy curl ifconfig.me\n"
+    printf "  noproxy curl ifconfig.me\n\n"
+    printf "${_proxy_c_dim}Termux: GUI/systemd/Docker are skipped; --deep also configures pkg/apt without sudo.${_proxy_c_reset}\n"
 }
 
 _proxy_normalize() {
@@ -350,21 +418,75 @@ PY
 }
 
 # --- CLI Layer ---
+# npm config files are plain ini; editing the proxy keys directly avoids
+# spawning node/npm (which costs ~0.6s per call on Termux) and keeps the exact
+# same end state npm writes. Other keys and comments are preserved.
+_proxy_npmrc_get() {
+    local key="$1"
+    [ -f "$_proxy_npmrc" ] || return 1
+    sed -n "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*//p" "$_proxy_npmrc" | tail -n 1
+}
+
+_proxy_npmrc_apply() {
+    local value="$1" tmp mode=""
+    mkdir -p "$(dirname "$_proxy_npmrc")" 2>/dev/null
+    if [ -f "$_proxy_npmrc" ]; then
+        mode="$(stat -c '%a' "$_proxy_npmrc" 2>/dev/null)"
+    fi
+    tmp="$(mktemp "${_proxy_npmrc}.XXXXXX" 2>/dev/null)" || return 1
+    if [ -f "$_proxy_npmrc" ]; then
+        awk -v val="$value" '
+            /^[[:space:]]*(proxy|https-proxy|http-proxy)[[:space:]]*=/ { next }
+            { print }
+            END {
+                if (val != "") {
+                    print "proxy=" val
+                    print "https-proxy=" val
+                }
+            }
+        ' "$_proxy_npmrc" > "$tmp"
+    else
+        if [ -z "$value" ]; then
+            rm -f "$tmp"
+            return 0
+        fi
+        printf 'proxy=%s\nhttps-proxy=%s\n' "$value" "$value" > "$tmp"
+    fi
+    mv -f "$tmp" "$_proxy_npmrc" || return 1
+    if [ -n "$mode" ]; then
+        chmod "$mode" "$_proxy_npmrc" 2>/dev/null
+    fi
+    if [ ! -s "$_proxy_npmrc" ]; then
+        rm -f "$_proxy_npmrc"
+    fi
+    return 0
+}
+
 _proxy_npm_set() {
     local target="$1"
-    if command -v npm >/dev/null 2>&1; then
-        npm config set proxy "$target" >/dev/null 2>&1
-        npm config set https-proxy "$target" >/dev/null 2>&1
+    if ! command -v npm >/dev/null 2>&1 && [ ! -f "$_proxy_npmrc" ]; then
+        return 0
+    fi
+    if [ "$(_proxy_npmrc_get proxy)" = "$target" ] && \
+       [ "$(_proxy_npmrc_get https-proxy)" = "$target" ]; then
         printf "  ${_proxy_c_green}✓ NPM Proxy set -> %s${_proxy_c_reset}\n" "$target"
+        return 0
+    fi
+    if _proxy_npmrc_apply "$target"; then
+        printf "  ${_proxy_c_green}✓ NPM Proxy set -> %s${_proxy_c_reset}\n" "$target"
+    else
+        printf "  ${_proxy_c_red}✗ Failed to configure NPM proxy${_proxy_c_reset}\n"
     fi
 }
 
 _proxy_npm_off() {
-    if command -v npm >/dev/null 2>&1; then
-        npm config delete proxy >/dev/null 2>&1
-        npm config delete https-proxy >/dev/null 2>&1
-        npm config delete http-proxy >/dev/null 2>&1
+    if ! command -v npm >/dev/null 2>&1 && [ ! -f "$_proxy_npmrc" ]; then
+        return 0
+    fi
+    if _proxy_npmrc_apply ""; then
         printf "  ${_proxy_c_yellow}✓ NPM Proxy cleared${_proxy_c_reset}\n"
+    else
+        printf "  ${_proxy_c_red}✗ Failed to clear NPM proxy${_proxy_c_reset}\n"
     fi
 }
 
@@ -386,6 +508,24 @@ _proxy_git_ssh_off() {
     fi
 }
 
+_proxy_state_save() {
+    local target="$1" current=""
+    if [ -s "$_proxy_state_file" ]; then
+        current="$(cat "$_proxy_state_file" 2>/dev/null)"
+    fi
+    if [ "$current" != "$target" ]; then
+        printf '%s\n' "$target" > "$_proxy_state_file"
+    fi
+    if [ -s "$_proxy_last_used_file" ]; then
+        current="$(cat "$_proxy_last_used_file" 2>/dev/null)"
+    else
+        current=""
+    fi
+    if [ "$current" != "$target" ]; then
+        printf '%s\n' "$target" > "$_proxy_last_used_file"
+    fi
+}
+
 _proxy_cli_set() {
     local target="$1"
     export http_proxy="$target"
@@ -396,8 +536,7 @@ _proxy_cli_set() {
     export ALL_PROXY="$target"
     export no_proxy="$_proxy_default_no_proxy"
     export NO_PROXY="$_proxy_default_no_proxy"
-    echo "$target" > "$_proxy_state_file"
-    echo "$target" > "$_proxy_last_used_file"
+    _proxy_state_save "$target"
     printf "  ${_proxy_c_green}✓ CLI (Shell & Git) set -> %s${_proxy_c_reset}\n" "$target"
     _proxy_npm_set "$target"
     _proxy_git_ssh_set "$target"
@@ -441,8 +580,8 @@ _proxy_gui_clear_socks() {
 
 _proxy_gui_set() {
     local target="$1"
-    if ! command -v gsettings >/dev/null 2>&1; then
-        printf "  - gsettings not available, skipping GUI proxy.\n"
+    if ! _proxy_gui_available; then
+        printf "  ${_proxy_c_dim}- GUI (GSettings) skipped: proxy schema unavailable${_proxy_c_reset}\n"
         return 0
     fi
 
@@ -490,43 +629,79 @@ _proxy_gui_set() {
             printf "  ${_proxy_c_green}✓ GUI Proxy (GSettings HTTP/HTTPS) set -> %s:%s${_proxy_c_reset}\n" "$host" "$port"
         fi
     fi
+
+    # Confirm the write really landed; some sessions expose the binary but
+    # reject writes (e.g. no dconf backend), and a false ✓ is misleading.
+    if [ "$(gsettings get org.gnome.system.proxy mode 2>/dev/null | tr -d "\"'\n")" != "manual" ]; then
+        printf "  ${_proxy_c_red}✗ GUI Proxy (GSettings) could not be applied${_proxy_c_reset}\n"
+        return 1
+    fi
 }
 
 _proxy_gui_off() {
-    if command -v gsettings >/dev/null 2>&1; then
-        gsettings set org.gnome.system.proxy mode 'none' 2>/dev/null
-        _proxy_gui_clear_http
-        _proxy_gui_clear_socks
-        gsettings set org.gnome.system.proxy use-same-proxy true 2>/dev/null
-        printf "  ${_proxy_c_yellow}✓ GUI Proxy (GSettings) cleared (mode: none)${_proxy_c_reset}\n"
+    if ! _proxy_gui_available; then
+        printf "  ${_proxy_c_dim}- GUI (GSettings) skipped: proxy schema unavailable${_proxy_c_reset}\n"
+        return 0
     fi
+    gsettings set org.gnome.system.proxy mode 'none' 2>/dev/null
+    _proxy_gui_clear_http
+    _proxy_gui_clear_socks
+    gsettings set org.gnome.system.proxy use-same-proxy true 2>/dev/null
+    printf "  ${_proxy_c_yellow}✓ GUI Proxy (GSettings) cleared (mode: none)${_proxy_c_reset}\n"
 }
 
 # --- APT Layer ---
+# Gate on the config directory itself: present on Debian/Ubuntu and on Termux
+# ($PREFIX/etc/apt), absent on Arch and other non-apt systems.
+_proxy_apt_available() {
+    [ -d "$_proxy_apt_dir" ]
+}
+
 _proxy_apt_set() {
-    if ! command -v apt-get >/dev/null 2>&1 && ! command -v apt >/dev/null 2>&1; then
+    if ! _proxy_apt_available; then
         return 0
     fi
     local target="$1"
-    printf "Configuring APT proxy (requires sudo)...\n"
     local apt_content="# Managed by proxy script\nAcquire::http::Proxy \"$target\";\nAcquire::https::Proxy \"$target\";\n"
-    if printf "%b" "$apt_content" | sudo tee "$_proxy_apt_file" > /dev/null; then
+    if [ -w "$_proxy_apt_dir" ]; then
+        # Termux: the config dir belongs to the Termux user, so no root needed.
+        if printf "%b" "$apt_content" > "$_proxy_apt_file"; then
+            printf "  ${_proxy_c_green}✓ APT Proxy configured (%s)${_proxy_c_reset}\n" "$_proxy_apt_file"
+        else
+            printf "  ${_proxy_c_red}✗ Failed to configure APT proxy${_proxy_c_reset}\n"
+            return 1
+        fi
+        return 0
+    fi
+    printf "Configuring APT proxy (requires sudo)...\n"
+    if printf "%b" "$apt_content" | _proxy_root_cmd tee "$_proxy_apt_file" > /dev/null; then
         printf "  ${_proxy_c_green}✓ APT Proxy configured (%s)${_proxy_c_reset}\n" "$_proxy_apt_file"
     else
         printf "  ${_proxy_c_red}✗ Failed to configure APT proxy${_proxy_c_reset}\n"
+        return 1
     fi
 }
 
 _proxy_apt_off() {
-    if ! command -v apt-get >/dev/null 2>&1 && ! command -v apt >/dev/null 2>&1; then
+    if ! _proxy_apt_available; then
         return 0
     fi
     if [ -f "$_proxy_apt_file" ]; then
-        printf "Removing APT proxy (requires sudo)...\n"
-        if sudo rm -f "$_proxy_apt_file"; then
-            printf "  ${_proxy_c_yellow}✓ APT Proxy removed (%s)${_proxy_c_reset}\n" "$_proxy_apt_file"
+        if [ -w "$_proxy_apt_file" ] || [ -w "$_proxy_apt_dir" ]; then
+            if rm -f "$_proxy_apt_file"; then
+                printf "  ${_proxy_c_yellow}✓ APT Proxy removed (%s)${_proxy_c_reset}\n" "$_proxy_apt_file"
+            else
+                printf "  ${_proxy_c_red}✗ Failed to remove APT proxy${_proxy_c_reset}\n"
+                return 1
+            fi
         else
-            printf "  ${_proxy_c_red}✗ Failed to remove APT proxy${_proxy_c_reset}\n"
+            printf "Removing APT proxy (requires sudo)...\n"
+            if _proxy_root_cmd rm -f "$_proxy_apt_file"; then
+                printf "  ${_proxy_c_yellow}✓ APT Proxy removed (%s)${_proxy_c_reset}\n" "$_proxy_apt_file"
+            else
+                printf "  ${_proxy_c_red}✗ Failed to remove APT proxy${_proxy_c_reset}\n"
+                return 1
+            fi
         fi
     else
         printf "  - APT Proxy already clear\n"
@@ -598,8 +773,12 @@ _proxy_docker_restart_prompt() {
             jellyfin_was_running=1
         fi
         printf "Restarting Docker daemon (requires sudo)...\n"
-        sudo systemctl restart docker
-        printf "  ${_proxy_c_green}✓ Docker Daemon restarted${_proxy_c_reset}\n"
+        if _proxy_root_cmd systemctl restart docker; then
+            printf "  ${_proxy_c_green}✓ Docker Daemon restarted${_proxy_c_reset}\n"
+        else
+            printf "  ${_proxy_c_yellow}! Docker Daemon restart skipped${_proxy_c_reset}\n"
+            return 0
+        fi
         if [ "$jellyfin_was_running" -eq 1 ]; then
             local i
             for i in $(seq 1 20); do
@@ -617,36 +796,53 @@ _proxy_docker_restart_prompt() {
 
 _proxy_systemd_services_set() {
     local target="$1"
+    if ! command -v systemctl >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
+        printf "  ${_proxy_c_dim}- systemd/docker skipped: not available${_proxy_c_reset}\n"
+        return 0
+    fi
+
     # 1. systemd user manager import
     if command -v systemctl >/dev/null 2>&1; then
         systemctl --user import-environment http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY 2>/dev/null
     fi
 
     # 2. Docker daemon systemd drop-in
-    if command -v docker >/dev/null 2>&1 || [ -d "/lib/systemd/system/docker.service" ] || [ -d "/etc/systemd/system" ]; then
-        printf "Configuring Docker daemon proxy (requires sudo)...\n"
-        sudo mkdir -p "$_proxy_docker_systemd_dir"
-        local daemon_conf="[Service]\nEnvironment=\"HTTP_PROXY=$target\"\nEnvironment=\"HTTPS_PROXY=$target\"\nEnvironment=\"NO_PROXY=$_proxy_default_no_proxy\"\n"
-        if printf "%b" "$daemon_conf" | sudo tee "$_proxy_docker_systemd_file" > /dev/null; then
-            sudo systemctl daemon-reload
-            printf "  ${_proxy_c_green}✓ Docker Daemon proxy configured & daemon-reload completed${_proxy_c_reset}\n"
-            _proxy_docker_restart_prompt
+    if command -v systemctl >/dev/null 2>&1 && [ -d "/etc/systemd/system" ]; then
+        if ! _proxy_have_root; then
+            printf "  ${_proxy_c_yellow}! Docker daemon proxy skipped: root access (sudo/tsu) not available${_proxy_c_reset}\n"
         else
-            printf "  ${_proxy_c_red}✗ Failed to configure Docker Daemon proxy${_proxy_c_reset}\n"
+            printf "Configuring Docker daemon proxy (requires sudo)...\n"
+            _proxy_root_cmd mkdir -p "$_proxy_docker_systemd_dir"
+            local daemon_conf="[Service]\nEnvironment=\"HTTP_PROXY=$target\"\nEnvironment=\"HTTPS_PROXY=$target\"\nEnvironment=\"NO_PROXY=$_proxy_default_no_proxy\"\n"
+            if printf "%b" "$daemon_conf" | _proxy_root_cmd tee "$_proxy_docker_systemd_file" > /dev/null; then
+                _proxy_root_cmd systemctl daemon-reload
+                printf "  ${_proxy_c_green}✓ Docker Daemon proxy configured & daemon-reload completed${_proxy_c_reset}\n"
+                _proxy_docker_restart_prompt
+            else
+                printf "  ${_proxy_c_red}✗ Failed to configure Docker Daemon proxy${_proxy_c_reset}\n"
+            fi
         fi
     else
         printf "  - Docker daemon service not found, skipping daemon configuration.\n"
     fi
 
-    _proxy_docker_client_set "$target"
+    # 3. Docker client config (only when docker is actually installed)
+    if command -v docker >/dev/null 2>&1; then
+        _proxy_docker_client_set "$target"
+    fi
 }
 
 _proxy_systemd_services_off() {
+    if ! command -v systemctl >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
+        printf "  ${_proxy_c_dim}- systemd/docker skipped: not available${_proxy_c_reset}\n"
+        return 0
+    fi
+
     # 1. Docker Daemon drop-in remove
     if [ -f "$_proxy_docker_systemd_file" ]; then
         printf "Removing Docker daemon proxy (requires sudo)...\n"
-        if sudo rm -f "$_proxy_docker_systemd_file"; then
-            sudo systemctl daemon-reload
+        if _proxy_root_cmd rm -f "$_proxy_docker_systemd_file"; then
+            _proxy_root_cmd systemctl daemon-reload
             printf "  ${_proxy_c_yellow}✓ Docker Daemon proxy removed & daemon-reload completed${_proxy_c_reset}\n"
             _proxy_docker_restart_prompt
         else
@@ -657,7 +853,9 @@ _proxy_systemd_services_off() {
     fi
 
     # 2. Docker Client config remove
-    _proxy_docker_client_off
+    if command -v docker >/dev/null 2>&1; then
+        _proxy_docker_client_off
+    fi
 
     # 3. systemd user manager unset
     if command -v systemctl >/dev/null 2>&1; then
@@ -694,19 +892,16 @@ _proxy_status() {
     fi
 
     # 2. NPM
-    if command -v npm >/dev/null 2>&1; then
+    if command -v npm >/dev/null 2>&1 || [ -f "$_proxy_npmrc" ]; then
         local npm_p
-        npm_p="$(npm config get proxy 2>/dev/null)"
-        if [ "$npm_p" = "null" ] || [ "$npm_p" = "undefined" ]; then
-            npm_p=""
-        fi
+        npm_p="$(_proxy_npmrc_get proxy 2>/dev/null)"
         if [ -n "$npm_p" ]; then
             printf "    NPM Proxy   : %s\n" "$npm_p"
         fi
     fi
 
     # 3. GUI (GSettings)
-    if command -v gsettings >/dev/null 2>&1; then
+    if _proxy_gui_available; then
         printf "\n${_proxy_c_blue}[GUI Desktop (GSettings)]${_proxy_c_reset}\n"
         local g_mode
         g_mode="$(gsettings get org.gnome.system.proxy mode 2>/dev/null | tr -d \"\'\")"
@@ -726,19 +921,25 @@ _proxy_status() {
         else
             printf "  ${_proxy_c_yellow}○ Status      : OFF (mode: %s)${_proxy_c_reset}\n" "${g_mode:-none}"
         fi
+    else
+        printf "\n${_proxy_c_blue}[GUI Desktop (GSettings)]${_proxy_c_reset}\n"
+        printf "  ${_proxy_c_dim}⚠ Skipped     : proxy schema unavailable${_proxy_c_reset}\n"
     fi
 
     # 4. systemd & Docker Daemon
     printf "\n${_proxy_c_blue}[systemd (Docker Daemon & Services)]${_proxy_c_reset}\n"
-    if [ -f "$_proxy_docker_systemd_file" ]; then
-        printf "  ${_proxy_c_green}● Status      : Configured (%s)${_proxy_c_reset}\n" "$_proxy_docker_systemd_file"
-        sed 's/^/    /' "$_proxy_docker_systemd_file"
+    if ! command -v systemctl >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; then
+        printf "  ${_proxy_c_dim}⚠ Skipped     : systemd/docker not present${_proxy_c_reset}\n"
     else
-        printf "  ${_proxy_c_yellow}○ Status      : Not Configured${_proxy_c_reset}\n"
-    fi
-    if [ -f "$_proxy_docker_config_file" ]; then
-        local docker_p
-        docker_p=$(python3 -c "
+        if [ -f "$_proxy_docker_systemd_file" ]; then
+            printf "  ${_proxy_c_green}● Status      : Configured (%s)${_proxy_c_reset}\n" "$_proxy_docker_systemd_file"
+            sed 's/^/    /' "$_proxy_docker_systemd_file"
+        else
+            printf "  ${_proxy_c_yellow}○ Status      : Not Configured${_proxy_c_reset}\n"
+        fi
+        if command -v docker >/dev/null 2>&1 && [ -f "$_proxy_docker_config_file" ]; then
+            local docker_p
+            docker_p=$(python3 -c "
 import json, os
 try:
     with open(os.path.expanduser('$_proxy_docker_config_file')) as f:
@@ -749,14 +950,19 @@ try:
 except Exception:
     pass
 " 2>/dev/null)
-        if [ -n "$docker_p" ]; then
-            printf "    Docker Client: ON (%s)\n" "$docker_p"
+            if [ -n "$docker_p" ]; then
+                printf "    Docker Client: ON (%s)\n" "$docker_p"
+            fi
         fi
     fi
 
-    # 5. APT (if available)
-    if command -v apt >/dev/null 2>&1 || command -v apt-get >/dev/null 2>&1; then
-        printf "\n${_proxy_c_blue}[APT Package Manager]${_proxy_c_reset}\n"
+    # 5. APT / Termux pkg
+    if _proxy_apt_available; then
+        if _proxy_is_termux; then
+            printf "\n${_proxy_c_blue}[APT Package Manager (Termux pkg)]${_proxy_c_reset}\n"
+        else
+            printf "\n${_proxy_c_blue}[APT Package Manager]${_proxy_c_reset}\n"
+        fi
         if [ -f "$_proxy_apt_file" ]; then
             printf "  ${_proxy_c_green}● Status      : Configured (%s)${_proxy_c_reset}\n" "$_proxy_apt_file"
             sed 's/^/    /' "$_proxy_apt_file"
@@ -1114,8 +1320,10 @@ noproxy() {
         -u GIT_SSH_COMMAND "$@"
 }
 
-# Auto-load saved persistent proxy if state file exists
-if [ -s "$_proxy_state_file" ]; then
+# Auto-load saved persistent proxy if state file exists.
+# Skipped in throwaway child shells (e.g. the fish wrapper), where exports
+# cannot propagate back and would only cost extra git/process spawns.
+if [ "${PX_CHILD:-0}" != "1" ] && [ -s "$_proxy_state_file" ]; then
     _proxy_saved_val="$(cat "$_proxy_state_file" 2>/dev/null)"
     if [ -n "$_proxy_saved_val" ]; then
         export http_proxy="$_proxy_saved_val"

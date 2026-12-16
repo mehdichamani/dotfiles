@@ -51,11 +51,12 @@ A contextual SSH wrapper and remote execution tool available in **Fish** and **P
 - **Interactive Autocompletion:** Autocompletes group and peer names directly in the shell.
 
 ### 3. 🌐 `proxy` / `withproxy` / `noproxy` — Unified Proxy Management Suite
-A comprehensive proxy controller (`dot_config/scripts/proxy.sh`) supporting CLI, desktop GUI environments, and system services.
+A comprehensive proxy controller (`dot_config/scripts/px.sh`) supporting CLI, desktop GUI environments, and system services.
 
 - **Two Scopes (Quick / Deep):**
-  - **Quick (default, no sudo):** `px 3067` — CLI (Shell/NPM/Git) + GUI (GSettings)
+  - **Quick (default, no sudo):** `px 3067` — CLI (Shell/NPM/Git) + GUI (GSettings when available)
   - **Deep (all):** `px --all 3067` (also `--deep` / `-d` / `-a`) — adds systemd/Docker daemon + Docker client + APT (needs sudo)
+- **Termux / Android aware:** GUI (GSettings) and systemd/Docker layers are reported as *skipped* instead of failing; root-only APT writes degrade gracefully when `sudo`/`tsu` are missing. `px --deep` configures Termux `pkg`/APT through `$PREFIX/etc/apt/apt.conf.d/99proxy` without root.
 - **One-Shot Execution Wrappers:**
   - `withproxy <cmd>`: Runs a single command with proxy environment variables injected (falls back to configured presets without altering your active shell).
   - `noproxy <cmd>`: Executes a command with all proxy environment variables stripped.
@@ -187,11 +188,12 @@ chezmoi apply
 - **پشتیبانی کامل از Autocomplete:** تکمیل خودکار نام گروه‌ها و میزبان‌ها در خط فرمان.
 
 ### ۳. 🌐 مدیریت جامع پروکسی (`proxy` / `withproxy` / `noproxy`)
-مدیریت یکپارچه وضعیت پروکسی در شل، رابط گرافیکی دسکتاپ و سرویس‌های سیستمی (`dot_config/scripts/proxy.sh`).
+مدیریت یکپارچه وضعیت پروکسی در شل، رابط گرافیکی دسکتاپ و سرویس‌های سیستمی (`dot_config/scripts/px.sh`).
 
 - **دو حالت Quick / Deep:**
-  - **Quick (پیش‌فرض، بدون sudo):** `px 3067` — CLI (Shell/NPM/Git) + GUI (GSettings)
+  - **Quick (پیش‌فرض، بدون sudo):** `px 3067` — CLI (Shell/NPM/Git) + GUI (GSettings در صورت وجود)
   - **Deep (همه‌چیز):** `px --all 3067` (یا `--deep` / `-d` / `-a`) — به‌همراه systemd/Docker daemon و Docker client و APT (نیازمند sudo)
+- **سازگار با Termux / اندروید:** لایه‌های GUI (GSettings) و systemd/Docker به‌جای خطا با برچسب *skipped* گزارش می‌شوند و نوشتن‌های روت‌محور APT در نبود `sudo`/`tsu` بی‌خطا رد می‌شوند. `px --deep` روی Termux پروکسی `pkg`/APT را بدون روت از طریق `$PREFIX/etc/apt/apt.conf.d/99proxy` تنظیم می‌کند.
 - **اجرای موقت و تفکیک‌شده فرامین:**
   - `withproxy <command>`: اجرای یک دستور خاص با اعمال متغیرهای پروکسی (بدون تغییر در محیط فعال ترمینال).
   - `noproxy <command>`: اجرای یک دستور خاص با حذف تمامی متغیرهای پروکسی.

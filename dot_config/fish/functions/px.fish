@@ -2,16 +2,19 @@ function px --description "Manage shell and system proxy configurations"
     set -l proxy_file "$HOME/.config/proxy_state"
     set -l old_proxy ""
     if test -s "$proxy_file"
-        set old_proxy (cat "$proxy_file" 2>/dev/null)
+        # Builtin read: avoids forking `cat` on every invocation (Termux-friendly).
+        read -l old_proxy < "$proxy_file"
     end
 
-    # Run the core bash proxy script
-    bash -c ". ~/.config/scripts/px.sh && px \"\$@\"" -- $argv
+    # Run the core bash proxy script in a throwaway shell. PX_CHILD skips its
+    # auto-load block, since environment changes cannot propagate back here.
+    env PX_CHILD=1 bash -c '. ~/.config/scripts/px.sh && px "$@"' -- $argv
+    set -l rc $status
 
     # Sync environment variables to the active Fish session
     set -l new_proxy ""
     if test -s "$proxy_file"
-        set new_proxy (cat "$proxy_file" 2>/dev/null)
+        read -l new_proxy < "$proxy_file"
         set -gx http_proxy "$new_proxy"; set -gx HTTP_PROXY "$new_proxy"
         set -gx https_proxy "$new_proxy"; set -gx HTTPS_PROXY "$new_proxy"
         set -gx all_proxy "$new_proxy"; set -gx ALL_PROXY "$new_proxy"
@@ -27,4 +30,7 @@ function px --description "Manage shell and system proxy configurations"
             oc restart
         end
     end
+
+    # Preserve px's exit status (e.g. `px check` / `px next` failures)
+    return $rc
 end
