@@ -33,9 +33,10 @@ Item {
   // The typed password shown in clear rather than dots, toggled by the eye in
   // the field (or Tab / held Alt+F8, matching the boot splash).
   property bool revealPassword: false
-  // True while it was Alt+F8 that revealed it: that reveal lasts until Alt is
-  // let go, unlike the eye's toggle, so Alt's release is what hides it.
-  property bool revealHeldByAlt: false
+  // True while it was holding Alt+F8 that revealed it: that reveal lasts only
+  // while both keys stay down, so letting go of either one hides it again,
+  // unlike the eye's toggle.
+  property bool revealHeldByHotkey: false
 
   readonly property string placeholderText: Commons.I18n.t("lock.enterPassword")
   readonly property int fieldWidth: 381
@@ -143,23 +144,23 @@ Item {
   }
 
   function toggleReveal() {
-    revealHeldByAlt = false
+    revealHeldByHotkey = false
     revealPassword = !revealPassword
     forcePasswordFocus()
   }
 
   function hideReveal() {
-    revealHeldByAlt = false
+    revealHeldByHotkey = false
     revealPassword = false
   }
 
-  // A fail-safe for the held reveal: if Alt's release never reaches the field
+  // A fail-safe for the held reveal: if a release never reaches the field
   // (a lost key event, a VT switch mid-hold), the password must not stay in
   // clear indefinitely. Long enough to read and retype what was typed.
   Timer {
     id: revealHoldTimeout
     interval: 20000
-    running: root.revealHeldByAlt && root.revealPassword
+    running: root.revealHeldByHotkey && root.revealPassword
     onTriggered: root.hideReveal()
   }
 
@@ -379,7 +380,7 @@ Item {
           if (text.length > 0 && root.failureMessage.length > 0) root.clearFailureRequested()
           // Typing during a held reveal keeps the fail-safe from cutting it
           // off mid-correction.
-          if (root.revealHeldByAlt) revealHoldTimeout.restart()
+          if (root.revealHeldByHotkey) revealHoldTimeout.restart()
         }
 
         onAccepted: {
@@ -395,9 +396,9 @@ Item {
             event.accepted = true
             return
           }
-          // Tab toggles the reveal. Alt+F8 starts a held reveal that lasts
-          // until Alt is let go, so the password can be read without keeping a
-          // second key down. Shift+Tab stays free for the splash's layouts.
+          // Tab toggles the reveal. Holding Alt+F8 shows the password only
+          // while both keys stay down, like the boot splash. Shift+Tab stays
+          // free for the splash's layouts.
           if (event.key === Qt.Key_Tab && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier))) {
             if (!event.isAutoRepeat) root.toggleReveal()
             event.accepted = true
@@ -406,7 +407,7 @@ Item {
           if (event.key === Qt.Key_F8 && (event.modifiers & Qt.AltModifier)) {
             if (!event.isAutoRepeat) {
               root.revealPassword = true
-              root.revealHeldByAlt = true
+              root.revealHeldByHotkey = true
             }
             event.accepted = true
             return
@@ -418,10 +419,23 @@ Item {
         }
 
         Keys.onReleased: function(event) {
+          // Auto-repeat can arrive as a release/press pair: that synthetic
+          // release is not the user letting go, so it must not end the reveal
+          // while the keys are still held.
+          if (event.isAutoRepeat) {
+            event.accepted = true
+            return
+          }
           // Only the held reveal ends here; a reveal from the eye stays until
-          // it is clicked again. Modifier releases are left unconsumed.
+          // it is clicked again. Letting go of either key hides the password:
+          // F8 because that is the key being held, Alt because the combination
+          // is no longer held. Releases are left unconsumed.
+          if (event.key === Qt.Key_F8 && root.revealHeldByHotkey) {
+            root.hideReveal()
+            return
+          }
           if (event.key === Qt.Key_Alt || event.key === Qt.Key_AltGr || event.key === Qt.Key_Meta) {
-            if (root.revealHeldByAlt) root.hideReveal()
+            if (root.revealHeldByHotkey) root.hideReveal()
             return
           }
         }
@@ -554,9 +568,10 @@ Item {
   }
 
   // The keyboard path to the same reveal the eye offers: holding Alt+F8 shows
-  // the password while it is typed and hides it again on release. It lives at
-  // the bottom edge, small and quiet, because the eye alone leaves no trace of
-  // it and a lock screen gives no other chance to learn it.
+  // the password while both keys stay down and hides it again when either is
+  // released. It lives at the bottom edge, small and quiet, because the eye
+  // alone leaves no trace of it and a lock screen gives no other chance to
+  // learn it.
   Row {
     id: revealHint
     objectName: "revealPasswordHint"
@@ -590,7 +605,7 @@ Item {
       textFormat: Text.PlainText
       height: revealHint.hintHeight
       verticalAlignment: Text.AlignVCenter
-      text: "hold Alt to reveal"
+      text: "hold both to reveal"
       color: Commons.Color.lock.placeholder
       font.family: Style.font.family
       font.pixelSize: Style.font.caption
