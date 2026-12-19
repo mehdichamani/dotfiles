@@ -13,6 +13,8 @@ Commands
   restore [x]     Restore a local backup (name, index or 'latest')
   undo            Undo the last write (restore the newest backup)
   doctor          Check dependencies, paths, permissions and connectivity
+  link            Create project symlinks from a vault-side manifest
+  add-link        Move a project file/dir into the vault and link it back
 
 The core is this single Python file; the fish/PowerShell wrappers only call it.
 """
@@ -21,6 +23,8 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import errno
+import fnmatch
 import getpass
 import hashlib
 import json
@@ -36,7 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 DEFAULT_VAULT_URL = "https://ssh.ajbv.ir"
 
 # Terminal colors
@@ -187,26 +191,26 @@ def install_hint(name: str) -> str:
     if shutil.which("dnf"):
         return f"sudo dnf install {name}"
     if os.name == "nt":
-        return "winget install FiloSottile.age" if name == "age" else f"نصب {name} در ویندوز"
-    return f"{name} را با پکیج‌منیجر سیستم نصب کن"
+        return "winget install FiloSottile.age" if name == "age" else f"install {name} on Windows"
+    return f"install {name} with your system package manager"
 
 
 def require_deps(*names: str) -> None:
     missing = [name for name in names if shutil.which(name) is None]
     if not missing:
         return
-    print(f"\n{RED}{BOLD}❌ پیش‌نیاز نصب نیست:{RESET}", file=sys.stderr)
+    print(f"\n{RED}{BOLD}❌ Missing prerequisite:{RESET}", file=sys.stderr)
     for name in missing:
         print(f"   {RED}•{RESET} {name}  →  {BOLD}{install_hint(name)}{RESET}", file=sys.stderr)
-    print(f"\n{DIM}بعد از نصب دوباره همین دستور را اجرا کن.{RESET}\n", file=sys.stderr)
+    print(f"\n{DIM}Run the same command again after installing.{RESET}\n", file=sys.stderr)
     sys.exit(127)
 
 
 def require_tty(reason: str) -> None:
     if not sys.stdin.isatty():
         print(
-            f"{RED}❌ {reason} به ترمینال تعاملی نیاز دارد.{RESET}\n"
-            f"{DIM}این دستور رمز عبور می‌پرسد؛ از یک شل تعاملی اجرا کن.{RESET}",
+            f"{RED}❌ {reason} needs an interactive terminal.{RESET}\n"
+            f"{DIM}This command asks for a passphrase; run it from an interactive shell.{RESET}",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -891,8 +895,8 @@ def cmd_push(args: argparse.Namespace, paths: Paths) -> int:
     vault_url, sync_token, explicit_url = load_vault_config(paths)
     if paths.sandbox and not explicit_url:
         print(
-            f"{RED}❌ حالت sandbox: ارسال به والت ابری مسدود است.{RESET}\n"
-            f"{DIM}برای آزمایش، SM_VAULT_URL را صریح به یک worker محلی (wrangler dev) بده.{RESET}",
+            f"{RED}❌ sandbox mode: uploading to the cloud vault is blocked.{RESET}\n"
+            f"{DIM}For testing, set SM_VAULT_URL explicitly to a local worker (wrangler dev).{RESET}",
             file=sys.stderr,
         )
         return 2
@@ -907,8 +911,8 @@ def cmd_rekey(args: argparse.Namespace, paths: Paths) -> int:
     vault_url, sync_token, explicit_url = load_vault_config(paths)
     if paths.sandbox and not explicit_url:
         print(
-            f"{RED}❌ حالت sandbox: ارسال به والت ابری مسدود است.{RESET}\n"
-            f"{DIM}برای آزمایش، SM_VAULT_URL را صریح به یک worker محلی (wrangler dev) بده.{RESET}",
+            f"{RED}❌ sandbox mode: uploading to the cloud vault is blocked.{RESET}\n"
+            f"{DIM}For testing, set SM_VAULT_URL explicitly to a local worker (wrangler dev).{RESET}",
             file=sys.stderr,
         )
         return 2
@@ -1019,8 +1023,8 @@ def sync_peer_p2p(
     host = get_current_host_name(paths.name_file)
 
     if paths.sandbox and mirror_mode and not allow_remote:
-        print(f"{RED}❌ حالت sandbox: تغییر روی دستگاه دیگر مسدود است "
-              f"(با --allow-remote اجازه بده).{RESET}")
+        print(f"{RED}❌ sandbox mode: changing another device is blocked "
+              f"(pass --allow-remote to allow).{RESET}")
         return False
 
     with tempfile.TemporaryDirectory(prefix=f"ssh_sync_{peer}_") as stage:
@@ -1102,8 +1106,8 @@ def sync_peer_p2p(
             if not mirror and not can_push:
                 return True
             if paths.sandbox and not allow_remote:
-                print(f"{RED}❌ حالت sandbox: نوشتن روی '{peer}' مسدود است "
-                      f"(با --allow-remote اجازه بده).{RESET}")
+                print(f"{RED}❌ sandbox mode: writing to '{peer}' is blocked "
+                      f"(pass --allow-remote to allow).{RESET}")
                 return False
             return execute_peer_push(peer, paths, only_remote, mirror=mirror)
 
@@ -1247,7 +1251,7 @@ def cmd_purge(args: argparse.Namespace, paths: Paths) -> int:
     """Delete all historical snapshots (they stay openable with old passphrases)."""
     vault_url, sync_token, explicit_url = load_vault_config(paths)
     if paths.sandbox and not explicit_url:
-        print(f"{RED}❌ حالت sandbox: عملیات روی والت ابری مسدود است.{RESET}", file=sys.stderr)
+        print(f"{RED}❌ sandbox mode: cloud vault operations are blocked.{RESET}", file=sys.stderr)
         return 2
 
     history = fetch_history(vault_url)
@@ -1412,6 +1416,607 @@ def cmd_doctor(args: argparse.Namespace, paths: Paths) -> int:
 
 
 # ==============================================================================
+# PROJECT SECRET LINKS (vault-side manifests)
+# ==============================================================================
+#
+# Layout: ~/.ssh/secrets/<slug>/.secrets.toml describes symlinks to create
+# inside a clone of that project, wherever it lives:
+#
+#   [[links]]
+#   src = "<slug>/.env"        # relative to ~/.ssh/secrets/
+#   dst = ".env"               # relative to the project root
+#
+#   [[links]]
+#   src = "<slug>/secrets"
+#   dst = "secrets"
+#   type = "dir"
+#
+# Neither src nor dst paths may nest inside each other. Files linked at
+# their own project path live at the slug-folder root; everything reached
+# through a project `secrets/` entry point lives under <slug>/secrets/.
+# Ignore coverage is the project's own business (.gitignore first,
+# .stignore additionally for Syncthing projects): sm never edits those
+# files, it only warns and asks for a second confirmation.
+
+
+def vault_secrets_root(paths: Paths) -> Path:
+    return paths.ssh_dir / "secrets"
+
+
+def _valid_slug(slug: str) -> bool:
+    return bool(slug) and slug not in (".", "..") and "/" not in slug and "\\" not in slug
+
+
+def list_manifest_slugs(paths: Paths) -> List[str]:
+    root = vault_secrets_root(paths)
+    if not root.is_dir():
+        return []
+    return sorted(
+        item.name for item in root.iterdir()
+        if item.is_dir() and (item / ".secrets.toml").is_file()
+    )
+
+
+def _clean_rel(value: Any, field: str) -> PurePosixPath:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"manifest field '{field}' must be a non-empty string")
+    rel = PurePosixPath(value.strip())
+    if rel.is_absolute() or ".." in rel.parts or str(rel) == ".":
+        raise ValueError(f"manifest field '{field}' must be a relative path inside its root: {value!r}")
+    return rel
+
+
+def _rel_overlap(a: PurePosixPath, b: PurePosixPath) -> bool:
+    return a == b or a in b.parents or b in a.parents
+
+
+def load_manifest_entries(vault_root: Path, slug: str) -> List[Dict[str, str]]:
+    manifest = vault_root / slug / ".secrets.toml"
+    if not manifest.is_file():
+        raise FileNotFoundError(manifest)
+    import tomllib
+
+    data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    raw = data.get("links")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{manifest} has no [[links]] entries")
+    entries: List[Dict[str, str]] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"manifest entry {index} is not a table")
+        src = _clean_rel(item.get("src"), "src")
+        dst = _clean_rel(item.get("dst"), "dst")
+        kind = item.get("type", "file")
+        if kind not in ("file", "dir"):
+            raise ValueError(f"manifest entry {index} ({dst}): type must be 'file' or 'dir'")
+        entries.append({"src": str(src), "dst": str(dst), "type": kind})
+    for field in ("src", "dst"):
+        for i, left in enumerate(entries):
+            for right in entries[i + 1:]:
+                if _rel_overlap(PurePosixPath(left[field]), PurePosixPath(right[field])):
+                    raise ValueError(
+                        f"manifest {field} paths nest inside each other: "
+                        f"'{left[field]}' and '{right[field]}' — keep src/dst siblings, "
+                        f"move nested data under the dir entry instead"
+                    )
+    return entries
+
+
+# --- ignore coverage (.gitignore primary, .stignore for Syncthing) ----------
+
+
+def _ignore_pattern_matches(pattern: str, dst: str) -> bool:
+    pat = pattern.strip()
+    if not pat or pat.startswith("#"):
+        return False
+    anchored = pat.startswith("/") or "/" in pat.rstrip("/")
+    pat = pat.strip("/")
+    if not pat:
+        return False
+    parts = PurePosixPath(dst).parts
+    if not anchored and "/" not in pat:
+        return any(fnmatch.fnmatchcase(part, pat) for part in parts)
+    prefixes = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+    return any(fnmatch.fnmatchcase(prefix, pat) for prefix in prefixes)
+
+
+def _ignore_file_covers(path: Path, dst: str) -> bool:
+    if not path.is_file():
+        return False
+    covered = False
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        if negated:
+            line = line[1:]
+        if _ignore_pattern_matches(line, dst):
+            covered = not negated
+    return covered
+
+
+def ignore_problems(project_root: Path, dsts: List[str]) -> Tuple[List[str], List[str]]:
+    """Return (problems, suggested lines). sm never edits ignore files."""
+    problems: List[str] = []
+    suggested: List[str] = []
+
+    gitignore = project_root / ".gitignore"
+    git_exclude = project_root / ".git" / "info" / "exclude"
+    if not gitignore.is_file() and not git_exclude.is_file():
+        problems.append("project has no .gitignore - git coverage for links is unknown")
+        suggested.extend("/" + dst for dst in dsts)
+    else:
+        for dst in dsts:
+            if not (_ignore_file_covers(gitignore, dst) or _ignore_file_covers(git_exclude, dst)):
+                problems.append(f".gitignore does not cover link \"{dst}\"")
+                suggested.append("/" + dst)
+
+    stignore = project_root / ".stignore"
+    if stignore.is_file():
+        for dst in dsts:
+            if not _ignore_file_covers(stignore, dst):
+                problems.append(f".stignore (Syncthing sync) does not cover link \"{dst}\"")
+                suggested.append("/" + dst)
+
+    seen = set()
+    unique_suggested = [line for line in suggested if not (line in seen or seen.add(line))]
+    return problems, unique_suggested
+
+
+def print_ignore_problems(problems: List[str], suggested: List[str]) -> None:
+    if not problems:
+        return
+    print(f"\n{YELLOW}⚠ ignore coverage warning:{RESET}")
+    for problem in problems:
+        print(f"  {YELLOW}•{RESET} {problem}")
+    if suggested:
+        print(f"  {DIM}Add these lines yourself to .gitignore (and .stignore for Syncthing projects):{RESET}")
+        for line in suggested:
+            print(f"    {line}")
+
+
+def confirm_gate(problems: List[str], yes: bool, dry_run: bool) -> Optional[int]:
+    """Ask the second confirmation when problems exist. None = proceed."""
+    if not problems:
+        return None
+    if dry_run:
+        print(f"\n{DIM}dry-run: would have asked for second confirmation{RESET}")
+        return None
+    if yes:
+        print(f"{DIM}Second confirmation skipped via -y{RESET}")
+        return None
+    if not sys.stdin.isatty():
+        print(f"\n{RED}❌ Second confirmation needs an interactive terminal (or pass -y).{RESET}")
+        return 130
+    try:
+        answer = input(f"{BOLD}Continue? [y/N]: {RESET}").strip().lower()
+    except (KeyboardInterrupt, EOFError):
+        print("\nAborted.")
+        return 130
+    if answer not in ("y", "yes"):
+        print("Aborted.")
+        return 130
+    return None
+
+
+# --- filesystem helpers -------------------------------------------------------
+
+
+def apply_vault_permissions(path: Path) -> None:
+    try:
+        if path.is_symlink():
+            return
+        if path.is_dir():
+            for root, dirs, files in os.walk(path):
+                Path(root).chmod(0o700)
+                for name in dirs:
+                    child = Path(root) / name
+                    if not child.is_symlink():
+                        child.chmod(0o700)
+                for name in files:
+                    child = Path(root) / name
+                    if not child.is_symlink():
+                        child.chmod(0o600)
+        elif path.exists():
+            path.chmod(0o600)
+    except OSError as exc:
+        print(f"{YELLOW}⚠️  chmod on {path}: {exc}{RESET}")
+
+
+def create_relative_link(src_abs: Path, dst_abs: Path, is_dir: bool) -> None:
+    """(Re)create dst_abs as a relative symlink to src_abs. Caller checked conflicts."""
+    dst_abs.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(dst_abs):
+        dst_abs.unlink()
+    target = os.path.relpath(src_abs, dst_abs.parent)
+    try:
+        os.symlink(target, dst_abs, target_is_directory=is_dir)
+    except (NotImplementedError, TypeError):
+        os.symlink(target, dst_abs)
+
+
+def move_path(src: Path, dst: Path) -> None:
+    try:
+        os.rename(src, dst)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    if src.is_dir() and not src.is_symlink():
+        shutil.copytree(src, dst, symlinks=True)
+        shutil.rmtree(src)
+    else:
+        shutil.copy2(src, dst)
+        src.unlink()
+
+
+def _render_manifest_entry(src: str, dst: str, is_dir: bool) -> str:
+    lines = ["[[links]]", f"src = {json.dumps(src)}", f"dst = {json.dumps(dst)}"]
+    if is_dir:
+        lines.append('type = "dir"')
+    return "\n".join(lines) + "\n"
+
+
+def upsert_manifest_entry(vault_root: Path, slug: str, src: str, dst: str, is_dir: bool) -> bool:
+    """Append an entry to <slug>/.secrets.toml (created on demand). True if changed."""
+    slug_dir = vault_root / slug
+    slug_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        slug_dir.chmod(0o700)
+    except OSError:
+        pass
+    manifest = slug_dir / ".secrets.toml"
+    entry = _render_manifest_entry(src, dst, is_dir)
+    if manifest.is_file():
+        for existing in load_manifest_entries(vault_root, slug):
+            if existing["dst"] == dst:
+                if existing["src"] == src:
+                    return False
+                raise ValueError(
+                    f"manifest already has src=\"{existing['src']}\" for \"{dst}\"; fix it manually first"
+                )
+        text = manifest.read_text(encoding="utf-8")
+        if text and not text.endswith("\n"):
+            text += "\n"
+        if text and not text.endswith("\n\n"):
+            text += "\n"
+        manifest.write_text(text + entry, encoding="utf-8")
+    else:
+        header = (
+            "# sm project-secrets manifest (vault side; synced by sm, never in the project repo)\n"
+            "# src = relative to ~/.ssh/secrets/ · dst = relative to the project root\n"
+            "# Neither src nor dst may nest inside another entry.\n\n"
+        )
+        manifest.write_text(header + entry, encoding="utf-8")
+    try:
+        manifest.chmod(0o600)
+    except OSError:
+        pass
+    return True
+
+
+def _check_new_entry(entries: List[Dict[str, str]], src: str, dst: str) -> None:
+    for existing in entries:
+        if existing["dst"] == dst and existing["src"] == src:
+            return
+        if _rel_overlap(PurePosixPath(dst), PurePosixPath(existing["dst"])):
+            raise ValueError(
+                f"\"{dst}\" nests inside manifest entry \"{existing['dst']}\""
+            )
+        if _rel_overlap(PurePosixPath(src), PurePosixPath(existing["src"])):
+            raise ValueError(
+                f"\"{src}\" nests inside manifest entry \"{existing['src']}\""
+            )
+
+
+def _existing_entries(vault_root: Path, slug: str) -> List[Dict[str, str]]:
+    if not (vault_root / slug / ".secrets.toml").is_file():
+        return []
+    return load_manifest_entries(vault_root, slug)
+
+
+# --- sm link ------------------------------------------------------------------
+
+
+def build_link_plan(
+    entries: List[Dict[str, str]], vault_root: Path, project_root: Path
+) -> List[Tuple[Dict[str, str], Path, Path, str]]:
+    plan = []
+    for entry in entries:
+        src_abs = vault_root / entry["src"]
+        dst_abs = project_root / entry["dst"]
+        if not src_abs.exists():
+            status = "missing"
+        elif dst_abs.is_symlink():
+            if dst_abs.resolve() == src_abs.resolve():
+                expected = os.path.relpath(src_abs, dst_abs.parent)
+                status = "ok" if os.readlink(dst_abs) == expected else "normalize"
+            else:
+                status = "relink"
+        elif os.path.lexists(dst_abs):
+            status = "conflict"
+        else:
+            status = "create"
+        plan.append((entry, src_abs, dst_abs, status))
+    return plan
+
+
+def _vault_perm_issues(src_abs: Path, is_dir: bool) -> List[str]:
+    issues = []
+    mode = src_abs.stat().st_mode & 0o777
+    if is_dir and mode != 0o700:
+        issues.append(f"{src_abs} mode {oct(mode)} (expected 0o700)")
+    if not is_dir and mode & 0o077:
+        issues.append(f"{src_abs} mode {oct(mode)} (expected 0o600)")
+    if is_dir:
+        for root, _dirs, files in os.walk(src_abs):
+            for name in files:
+                child = Path(root) / name
+                if not child.is_symlink() and child.stat().st_mode & 0o077:
+                    issues.append(f"{child} readable by group/others (expected 0o600)")
+    return issues
+
+
+def cmd_link(args: argparse.Namespace, paths: Paths) -> int:
+    vault_root = vault_secrets_root(paths)
+    if getattr(args, "list_slugs", False):
+        for slug in list_manifest_slugs(paths):
+            print(slug)
+        return 0
+
+    slug = args.slug or ""
+    if not _valid_slug(slug):
+        print(f"{RED}❌ Invalid slug: {slug!r}{RESET}")
+        available = list_manifest_slugs(paths)
+        if available:
+            print(f"{DIM}Available manifests: {', '.join(available)}{RESET}")
+        return 2
+
+    try:
+        entries = load_manifest_entries(vault_root, slug)
+    except FileNotFoundError:
+        available = list_manifest_slugs(paths)
+        print(f"{RED}❌ Manifest not found: {vault_root / slug / '.secrets.toml'}{RESET}")
+        if available:
+            print(f"{DIM}Available manifests: {', '.join(available)}{RESET}")
+        print(f"{DIM}Run 'sm pull' first to fetch the vault, or create a manifest with 'sm add-link'.{RESET}")
+        return 1
+    except (ValueError, Exception) as exc:  # toml errors included
+        print(f"{RED}❌ {exc}{RESET}")
+        return 1
+
+    project_root = Path(args.project).expanduser().resolve() if args.project else Path.cwd().resolve()
+    if not project_root.is_dir():
+        print(f"{RED}❌ Not a project directory: {project_root}{RESET}")
+        return 1
+
+    dsts = [entry["dst"] for entry in entries]
+    problems, suggested = ignore_problems(project_root, dsts)
+    mismatch = project_root.name != slug
+    plan = build_link_plan(entries, vault_root, project_root)
+    dry_run = bool(args.dry_run)
+    check_only = bool(args.check)
+
+    print(f"{BOLD}{CYAN}== sm link {slug} → {project_root} =={RESET}")
+
+    if check_only:
+        issues = 0
+        if mismatch:
+            issues += 1
+            print(f"  {YELLOW}!{RESET} current folder name \"{project_root.name}\" differs from manifest \"{slug}\"")
+        print_ignore_problems(problems, suggested)
+        issues += len(problems)
+        for entry, src_abs, dst_abs, status in plan:
+            label = f"{entry['dst']} → {src_abs}"
+            if status == "ok":
+                print(f"  {GREEN}✔{RESET} {label}")
+            elif status == "missing":
+                issues += 1
+                print(f"  {RED}✖{RESET} {label}  {DIM}(not in vault - run sm pull){RESET}")
+            elif status == "conflict":
+                issues += 1
+                print(f"  {RED}✖{RESET} {label}  {DIM}(destination is a real file; move it manually: sm add-link){RESET}")
+            elif status == "normalize":
+                issues += 1
+                print(f"  {YELLOW}!{RESET} {label}  {DIM}(not a direct relative link; sm link will fix it){RESET}")
+            else:
+                issues += 1
+                print(f"  {YELLOW}!{RESET} {label}  {DIM}(link missing or wrong){RESET}")
+            issues += len(_vault_perm_issues(src_abs, entry["type"] == "dir")) if src_abs.exists() else 0
+        print(f"\n{'✔ everything is healthy' if not issues else f'⚠ {issues} problem(s) found'}\n")
+        return 1 if issues else 0
+
+    confirm_problems: List[str] = []
+    if mismatch:
+        confirm_problems.append(
+            f"project folder name \"{project_root.name}\" differs from manifest \"{slug}\"; "
+            f"links will be created inside {project_root}"
+        )
+        print(f"\n{YELLOW}⚠ Current folder name \"{project_root.name}\" differs from manifest \"{slug}\".{RESET}")
+    if problems:
+        print_ignore_problems(problems, suggested)
+        confirm_problems.extend(problems)
+    gate = confirm_gate(confirm_problems, yes=bool(args.yes), dry_run=dry_run)
+    if gate is not None:
+        return gate
+
+    failures = 0
+    for entry, src_abs, dst_abs, status in plan:
+        is_dir = entry["type"] == "dir"
+        label = f"{entry['dst']} → {entry['src']}"
+        if status == "missing":
+            failures += 1
+            print(f"  {RED}✖{RESET} {label}  {DIM}(not in vault - run sm pull){RESET}")
+        elif status == "conflict":
+            failures += 1
+            print(f"  {RED}✖{RESET} {label}  {DIM}(destination is a real file; refusing to touch: sm add-link {entry['dst']}){RESET}")
+        elif status == "ok":
+            print(f"  {GREEN}✔{RESET} {label}  {DIM}(already correct){RESET}")
+        elif dry_run:
+            verb = "make relative" if status == "normalize" else ("fix link" if status == "relink" else "create link")
+            print(f"  {CYAN}•{RESET} {label}  {DIM}({verb} at {dst_abs}){RESET}")
+        else:
+            create_relative_link(src_abs, dst_abs, is_dir)
+            verb = "made relative" if status == "normalize" else ("fixed" if status == "relink" else "created")
+            print(f"  {GREEN}✔{RESET} {label}  {DIM}({verb}){RESET}")
+    print("")
+    return 1 if failures else 0
+
+
+# --- sm add-link --------------------------------------------------------------
+
+
+def cmd_add_link(args: argparse.Namespace, paths: Paths) -> int:
+    vault_root = vault_secrets_root(paths)
+    project_root = Path(args.project).expanduser().resolve() if args.project else Path.cwd().resolve()
+    slug = args.slug or project_root.name
+    if not _valid_slug(slug):
+        print(f"{RED}❌ Invalid slug: {slug!r}{RESET}")
+        return 2
+    if not project_root.is_dir():
+        print(f"{RED}❌ Not a project directory: {project_root}{RESET}")
+        return 1
+
+    given = Path(args.path).expanduser()
+    source = given if given.is_absolute() else project_root / given
+    source = Path(os.path.abspath(source))
+    try:
+        rel_path = source.relative_to(project_root)
+    except ValueError:
+        print(f"{RED}❌ Path is outside the project folder: {source}{RESET}")
+        print(f"{DIM}sm add-link only moves files/folders inside the current project into the vault.{RESET}")
+        return 1
+    dst = rel_path.as_posix()
+    if dst == ".":
+        print(f"{RED}❌ Cannot link the whole project folder.{RESET}")
+        return 1
+
+    dry_run = bool(args.dry_run)
+    try:
+        entries = _existing_entries(vault_root, slug)
+    except Exception as exc:
+        print(f"{RED}❌ Existing manifest is unreadable: {exc}{RESET}")
+        return 1
+
+    action = ""
+    src_rel = ""
+    vault_dest = vault_root / slug / dst
+    covering = next(
+        (e for e in entries if dst == e["dst"] or dst.startswith(e["dst"] + "/")),
+        None,
+    )
+
+    if os.path.lexists(source) and source.is_symlink():
+        resolved = source.resolve()
+        try:
+            resolved_rel = resolved.relative_to(vault_root.resolve())
+        except ValueError:
+            print(f"{RED}❌ Link points outside the vault and cannot be adopted: {source} → {resolved}{RESET}")
+            print(f"{DIM}Move its target into ~/.ssh/secrets first, or remove the link.{RESET}")
+            return 1
+        src_rel = resolved_rel.as_posix()
+        is_dir = resolved.is_dir()
+        if covering is not None and covering["dst"] != dst:
+            if src_rel == covering["src"] or src_rel.startswith(covering["src"] + "/"):
+                if os.readlink(source) != os.path.relpath(resolved, source.parent):
+                    if dry_run:
+                        print(f"{DIM}dry-run: link \"{dst}\" would become relative (covered by \"{covering['dst']}\"){RESET}")
+                        return 0
+                    problems, suggested = ignore_problems(project_root, [dst])
+                    print_ignore_problems(problems, suggested)
+                    gate = confirm_gate(problems, yes=bool(args.yes), dry_run=False)
+                    if gate is not None:
+                        return gate
+                    create_relative_link(resolved, source, is_dir)
+                    print(f"{GREEN}✔{RESET} \"{dst}\" made relative (covered by entry \"{covering['dst']}\"){RESET}")
+                else:
+                    print(f"{GREEN}✔{RESET} \"{dst}\" is already covered by entry \"{covering['dst']}\"; nothing to do")
+                return 0
+            print(f"{RED}❌ Link is under entry \"{covering['dst']}\" but points to \"{src_rel}\".{RESET}")
+            return 1
+        action = "adopt"
+    elif os.path.lexists(source):
+        if vault_dest.exists() or os.path.lexists(vault_dest):
+            print(f"{RED}❌ Exists both in the project and in the vault: {vault_dest}{RESET}")
+            print(f"{DIM}Refusing to touch either; resolve the conflict manually first.{RESET}")
+            return 1
+        src_rel = f"{slug}/{dst}"
+        is_dir = source.is_dir()
+        action = "move"
+    elif vault_dest.exists():
+        src_rel = f"{slug}/{dst}"
+        is_dir = vault_dest.is_dir()
+        action = "link-only"
+    else:
+        print(f"{RED}❌ Not found: {source}{RESET}")
+        print(f"{DIM}It exists neither in the project nor in the vault ({vault_dest}).{RESET}")
+        return 1
+
+    try:
+        _check_new_entry(entries, src_rel, dst)
+    except ValueError as exc:
+        print(f"{RED}❌ {exc}{RESET}")
+        return 1
+
+    problems, suggested = ignore_problems(project_root, [dst])
+    mismatch = slug != project_root.name
+    print(f"{BOLD}{CYAN}== sm add-link {dst} → ~/.ssh/secrets/{src_rel} =={RESET}")
+    if problems:
+        print_ignore_problems(problems, suggested)
+    confirm_problems = list(problems)
+    if mismatch:
+        confirm_problems.append(
+            f"slug \"{slug}\" differs from the current folder name \"{project_root.name}\""
+        )
+        print(f"\n{YELLOW}⚠ Slug \"{slug}\" differs from the current folder name \"{project_root.name}\".{RESET}")
+    gate = confirm_gate(confirm_problems, yes=bool(args.yes), dry_run=dry_run)
+    if gate is not None:
+        return gate
+    if dry_run:
+        verb = {"move": "move to vault + link back", "adopt": "adopt into manifest", "link-only": "create link"}[action]
+        print(f"  {CYAN}•{RESET} {dst} → {src_rel}  {DIM}({verb}){RESET}")
+        return 0
+
+    if action == "move":
+        create_backup(paths, "pre-add-link")
+        vault_dest.parent.mkdir(parents=True, exist_ok=True)
+        apply_vault_permissions(vault_dest.parent)
+        try:
+            move_path(source, vault_dest)
+        except OSError as exc:
+            print(f"{RED}❌ Move to vault failed: {exc}{RESET}")
+            return 1
+        apply_vault_permissions(vault_dest)
+        try:
+            create_relative_link(vault_dest, source, is_dir)
+        except OSError as exc:
+            print(f"{RED}❌ Link creation failed ({exc}); moving the file back...{RESET}")
+            try:
+                move_path(vault_dest, source)
+                apply_vault_permissions(source)
+            except OSError:
+                print(f"{RED}❌ Rollback also failed; the file is in the vault: {vault_dest}{RESET}")
+            return 1
+    else:
+        src_abs = vault_root / src_rel
+        if action == "link-only" or os.readlink(source) != os.path.relpath(src_abs, source.parent):
+            create_relative_link(src_abs, source, is_dir)
+
+    try:
+        changed = upsert_manifest_entry(vault_root, slug, src_rel, dst, is_dir)
+    except (ValueError, OSError) as exc:
+        print(f"{RED}❌ Link created but manifest registration failed: {exc}{RESET}")
+        print(f"{DIM}Run 'sm add-link {args.path}' again to adopt it.{RESET}")
+        return 1
+
+    print(f"{GREEN}✔{RESET} {dst} → ~/.ssh/secrets/{src_rel}"
+          f"{' (registered in manifest)' if changed else ' (already in manifest)'}")
+    print(f"{DIM}To distribute to other devices: sm push{RESET}\n")
+    return 0
+
+
+# ==============================================================================
 # CLI
 # ==============================================================================
 
@@ -1474,6 +2079,34 @@ def build_parser() -> argparse.ArgumentParser:
     undo.add_argument("-y", "--yes", action="store_true", help="Restore without confirmation")
 
     subparsers.add_parser("doctor", help="Check dependencies, paths, permissions and connectivity")
+
+    link = subparsers.add_parser(
+        "link",
+        help="Create project symlinks from the vault-side manifest of a slug",
+    )
+    link.add_argument("slug", nargs="?", default=None,
+                      help="Project slug = folder name under ~/.ssh/secrets (Tab completes them)")
+    link.add_argument("project", nargs="?", default=None,
+                      help="Project directory (default: current directory)")
+    link.add_argument("-n", "--dry-run", action="store_true", help="Preview without writing")
+    link.add_argument("--check", action="store_true", help="Report only; exit nonzero on any problem")
+    link.add_argument("-y", "--yes", action="store_true",
+                      help="Skip second confirmation (slug mismatch / ignore coverage)")
+    link.add_argument("--list", action="store_true", dest="list_slugs",
+                      help="List manifest slugs and exit (shell completion helper)")
+
+    add_link = subparsers.add_parser(
+        "add-link",
+        help="Move a project file/dir into the vault, link it back, register it in the manifest",
+    )
+    add_link.add_argument("path", help="File or directory inside the project (e.g. .env)")
+    add_link.add_argument("--slug", default=None,
+                          help="Vault slug (default: current folder name)")
+    add_link.add_argument("--project", default=None,
+                          help="Project directory (default: current directory)")
+    add_link.add_argument("-n", "--dry-run", action="store_true", help="Preview without writing")
+    add_link.add_argument("-y", "--yes", action="store_true",
+                          help="Skip second confirmation (slug mismatch / ignore coverage)")
     return parser
 
 
@@ -1508,6 +2141,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_undo(args, paths)
     if command == "doctor":
         return cmd_doctor(args, paths)
+    if command == "link":
+        return cmd_link(args, paths)
+    if command == "add-link":
+        return cmd_add_link(args, paths)
 
     build_parser().print_help()
     return 1
