@@ -47,7 +47,7 @@ Panel {
 
   function openGitClient(repoPath) {
     var p = repoPath || "$HOME";
-    runCmd("github-desktop '" + p + "'")
+    runCmd("code '" + p + "'")
   }
 
   function openTerminal(repoPath) {
@@ -265,8 +265,8 @@ Panel {
                 }
 
                 PanelActionButton {
-                  iconText: "󰊤"
-                  tooltipText: "Open GitHub Desktop"
+                  iconText: "󰨞"
+                  tooltipText: "Open in VS Code"
                   foreground: root.foreground
                   fontFamily: root.fontFamily
                   onClicked: {
@@ -393,8 +393,8 @@ Panel {
                     Layout.fillWidth: false
 
                     PanelActionButton {
-                      iconText: "󰊤"
-                      tooltipText: "Open in GitHub Desktop"
+                      iconText: "󰨞"
+                      tooltipText: "Open in VS Code"
                       foreground: root.foreground
                       fontFamily: root.fontFamily
                       onClicked: root.openGitClient(repoRow.r.path)
