@@ -10,7 +10,7 @@ services:
     env_file:
       - ${HOME}/.ssh/secrets/winapps.env
     environment:
-      VERSION: "core11"
+      VERSION: "tiny11"
       RAM_SIZE: "6G"
       CPU_CORES: "4"
       DISK_SIZE: "64G"

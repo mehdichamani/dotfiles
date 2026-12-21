@@ -16,8 +16,12 @@ set STATE_FILE "$STATE_DIR/state.json"
 set LOG_DIR "$HOME/.local/state/winapps"
 set ICON_FILE "$SCRIPT_DIR/winapps.png"
 set SYSTEMD_UNIT "$HOME/.config/systemd/user/winapps-idle.service"
+set TEMP_SECRETS_FILE "$HOME/.ssh/secrets/winapps-temp.env"
+set TEMP_COMPOSE_FILE "$SCRIPT_DIR/compose.temp.yml"
+set TEMP_CONTAINER "WinAppsTemp"
+set TEMP_SHARED_DIR "$HOME/WinAppsTemp-Shared"
 
-# تابع بارگذاری و اعتبارسنجی فایل .env محلی
+# Load and validate the local .env file
 function load_local_env
     if test -f "$ENV_FILE"
         for line in (cat "$ENV_FILE")
@@ -31,10 +35,139 @@ function load_local_env
         end
     end
     set -g ISO_PATH "$WINAPPS_ISO_PATH"
+    set -g TEMP_ISO_PATH "$WINAPPS_TEMP_ISO_PATH"
     set -g PROGRAMS_DIR "$WINAPPS_PROGRAMS_DIR"
 end
 
 load_local_env
+
+# --- First-run local configuration -------------------------------------------
+# Machine-local paths and passwords are NEVER stored in chezmoi/git: paths go
+# to the local (ignored) .env next to this script, passwords are generated
+# randomly per machine into ~/.ssh/secrets/*.env (mode 600). On a new machine
+# the wizard simply asks again; nothing needs to be synced.
+
+function _ask_validated_path
+    # $argv[1]=label $argv[2]=current value (Enter accepts) $argv[3]=file|dir
+    # Result is returned in $ASKED_PATH; returns 1 on EOF/aborted/invalid input.
+    set -l label $argv[1]
+    set -l current $argv[2]
+    set -l kind $argv[3]
+    set -g ASKED_PATH ""
+    # NOTE: compute the prompt first and keep `read` directly in the loop.
+    # Fish's `read` inside an else-block silently returns an empty value when
+    # stdin is not a TTY, which would break both piped and interactive input.
+    set -l prompt "$label: "
+    if test -n "$current"
+        set prompt "$label [$current]: "
+    end
+    for attempt in (seq 1 3)
+        set -l reply ""
+        if not read -l -P "$prompt" reply
+            _log_error "No input received for $label. Run './setup.fish init' in a terminal to configure paths."
+            return 1
+        end
+        test -z "$reply"; and set reply "$current"
+        if test -z "$reply"
+            _log_warn "A value is required for $label."
+            continue
+        end
+        if test "$kind" = "file"
+            if test -f "$reply"
+                set -g ASKED_PATH "$reply"
+                return 0
+            end
+            _log_warn "File not found: $reply"
+        else
+            if test -d "$reply"
+                set -g ASKED_PATH "$reply"
+                return 0
+            end
+            _log_warn "Directory not found: $reply"
+        end
+    end
+    _log_error "Could not get a valid value for $label after 3 attempts."
+    return 1
+end
+
+function _ask_username
+    # $argv[1]=suggested username (Enter accepts). Result in $ASKED_USERNAME.
+    set -l current $argv[1]
+    test -z "$current"; and set current "$USER"
+    set -g ASKED_USERNAME ""
+    for attempt in (seq 1 3)
+        set -l reply ""
+        if not read -l -P "Windows username [$current]: " reply
+            _log_error "No input received for the Windows username. Run './setup.fish init' in a terminal."
+            return 1
+        end
+        test -z "$reply"; and set reply "$current"
+        if test -n "$reply"
+            set -g ASKED_USERNAME "$reply"
+            return 0
+        end
+        _log_warn "A username is required."
+    end
+    return 1
+end
+
+function _write_local_env
+    # $argv[1]=main ISO $argv[2]=temp ISO $argv[3]=programs dir $argv[4]=username
+    printf "WINAPPS_ISO_PATH=%s\nWINAPPS_TEMP_ISO_PATH=%s\nWINAPPS_PROGRAMS_DIR=%s\nWINAPPS_USERNAME=%s\n" $argv[1] $argv[2] $argv[3] $argv[4] >"$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+    load_local_env
+end
+
+function init_env
+    # `init_env --force` re-asks every path (Enter accepts the current value);
+    # plain `init_env` only fills in values that are missing.
+    set -l force 0
+    contains -- --force $argv; and set force 1
+    load_local_env
+
+    set -l iso_path "$ISO_PATH"
+    set -l temp_iso_path "$TEMP_ISO_PATH"
+    set -l programs_dir "$PROGRAMS_DIR"
+
+    if test $force -eq 1 -o -z "$iso_path"
+        _ask_validated_path "Main Windows ISO path" "$iso_path" file; or return 1
+        set iso_path "$ASKED_PATH"
+    end
+    if test $force -eq 1 -o -z "$temp_iso_path"
+        _ask_validated_path "Disposable (temp) Windows ISO path" "$temp_iso_path" file; or return 1
+        set temp_iso_path "$ASKED_PATH"
+    end
+    if test $force -eq 1 -o -z "$programs_dir"
+        _ask_validated_path "Programs directory path" "$programs_dir" dir; or return 1
+        set programs_dir "$ASKED_PATH"
+    end
+
+    set -l win_user "$WINAPPS_USERNAME"
+    test -z "$win_user"; and set win_user "$USER"
+    if not test -f "$SECRETS_FILE"; or not test -f "$TEMP_SECRETS_FILE"
+        _ask_username "$win_user"; or return 1
+        set win_user "$ASKED_USERNAME"
+    end
+
+    _write_local_env "$iso_path" "$temp_iso_path" "$programs_dir" "$win_user"
+    check_secrets
+    check_secrets_temp
+    _log_success "Local configuration written to $ENV_FILE (kept outside chezmoi/git)."
+    _log_success "Secrets are stored per-machine under ~/.ssh/secrets/ (mode 600); passwords were generated randomly where missing and are never printed."
+end
+
+function ensure_local_env
+    load_local_env
+    if test -n "$ISO_PATH" -a -f "$ISO_PATH" -a -n "$TEMP_ISO_PATH" -a -f "$TEMP_ISO_PATH" -a -n "$PROGRAMS_DIR" -a -d "$PROGRAMS_DIR"
+        return 0
+    end
+    if test -z "$ISO_PATH" -o -z "$TEMP_ISO_PATH" -o -z "$PROGRAMS_DIR"
+        init_env
+        return $status
+    end
+    _log_error "A path configured in $ENV_FILE no longer exists. Run './setup.fish init' to update it."
+    return 1
+end
 
 function _log_info
     echo (set_color cyan)"[INFO] "(set_color normal)$argv
@@ -52,196 +185,268 @@ function _log_error
     echo (set_color red)"[ERROR] "(set_color normal)$argv
 end
 
-# 1. نصب پیش‌نیازها و تنظیم گروه‌ها
+# 1. Install prerequisites and configure groups
 function install_deps
-    _log_info "در حال بررسی و نصب بسته‌های پیش‌نیاز روی Omarchy/Arch..."
+    _log_info "Checking and installing prerequisites on Omarchy/Arch..."
     sudo pacman -S --needed --noconfirm docker freerdp libnotify jq python
 
-    _log_info "تنظیم دسترسی کاربر به گروه‌های docker و kvm..."
+    _log_info "Adding the user to the docker and kvm groups..."
     sudo usermod -aG docker,kvm $USER
     sudo systemctl enable --now docker
 
-    _log_success "پیش‌نیازها با موفقیت نصب و فعال شدند."
-    _log_warn "اگر به تازگی به گروه‌ها اضافه شده‌اید، یک‌بار لاگ‌اوت و لاگین کنید."
+    _log_success "Prerequisites installed and enabled successfully."
+    _log_warn "If you were just added to the groups, log out and back in once."
 end
 
-# 2. بررسی و ایجاد سکرت‌ها
-function check_secrets
-    if not test -f "$SECRETS_FILE"
-        _log_warn "فایل سکرت $SECRETS_FILE یافت نشد. در حال ساخت خودکار..."
-        mkdir -p "$HOME/.ssh/secrets"
+# 2. Check/create secrets (per-machine, random, never in repo, never printed)
+function ensure_secret_file
+    # $argv[1]=secret file $argv[2]=username (empty falls back to $USER)
+    set -l file $argv[1]
+    set -l uname $argv[2]
+    test -z "$uname"; and set uname "$USER"
+    if not test -f "$file"
+        _log_warn "Secret file not found; generating a random password: $file"
+        mkdir -p (dirname "$file")
         set -l generated_pwd (python3 -c "import secrets, string; print(''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8)))")
-        printf "USERNAME=unreal\nPASSWORD=%s\n" $generated_pwd > "$SECRETS_FILE"
-        chmod 600 "$SECRETS_FILE"
-        _log_success "فایل سکرت با رمز ۸ رقمی تصادفی ساخته شد."
+        printf "USERNAME=%s\nPASSWORD=%s\n" "$uname" "$generated_pwd" >"$file"
+        chmod 600 "$file"
+        _log_success "Secret file created with a random password: $file"
     end
+end
+
+function check_secrets
+    set -l uname "$WINAPPS_USERNAME"
+    test -z "$uname"; and set uname "$USER"
+    ensure_secret_file "$SECRETS_FILE" "$uname"
+end
+
+function check_secrets_temp
+    set -l uname "$WINAPPS_USERNAME"
+    test -z "$uname"; and set uname "$USER"
+    ensure_secret_file "$TEMP_SECRETS_FILE" "$uname"
 end
 
 function get_secret
     set -l key $argv[1]
-    grep "^$key=" "$SECRETS_FILE" | cut -d'=' -f2-
+    set -l file "$SECRETS_FILE"
+    if test (count $argv) -ge 2
+        set file $argv[2]
+    end
+    grep "^$key=" "$file" | cut -d'=' -f2-
 end
 
-# بررسی جامع سلامت سیستم و پیش‌نیازها (Health Check)
+function _container_status
+    docker inspect -f '{{.State.Status}}' $argv[1] 2>/dev/null
+end
+
+# Full system and prerequisite health check
 function check_environment
     echo (set_color cyan)"===================================================="(set_color normal)
-    echo (set_color cyan)"       بررسی وضعیت و سلامت محیط WinApps             "(set_color normal)
+    echo (set_color cyan)"       WinApps environment health check          "(set_color normal)
     echo (set_color cyan)"===================================================="(set_color normal)
     set -l has_error 0
 
-    # 1. بررسی پکیج‌های سیستمی
+    # Local paths (.env) are per-machine and never stored in chezmoi: on first
+    # run the init wizard asks for them in this terminal.
+    if not ensure_local_env
+        _log_warn "Local configuration (.env) is incomplete; run this in a terminal to set paths: ./setup.fish init"
+        set has_error 1
+    end
+
+    # 1. Check system packages
     echo ""
-    echo (set_color yellow)"[۱/۷] بررسی پکیج‌ها و دستورات مورد نیاز:"(set_color normal)
+    echo (set_color yellow)"[1/7] Checking required packages and commands:"(set_color normal)
     set -l required_cmds docker jq python3 notify-send
     for cmd in $required_cmds
         if type -q $cmd
-            echo "  ✔ $cmd: "(set_color green)"یافت شد"(set_color normal)
+            echo "  ✔ $cmd: "(set_color green)"found"(set_color normal)
         else
-            echo "  ✘ $cmd: "(set_color red)"یافت نشد! لطفا ./setup.fish deps را اجرا کنید."(set_color normal)
+            echo "  ✘ $cmd: "(set_color red)"not found! Please run ./setup.fish deps."(set_color normal)
             set has_error 1
         end
     end
 
     if type -q xfreerdp3
-        echo "  ✔ FreeRDP (xfreerdp3): "(set_color green)"یافت شد"(set_color normal)
+        echo "  ✔ FreeRDP (xfreerdp3): "(set_color green)"found"(set_color normal)
     else if type -q xfreerdp
-        echo "  ✔ FreeRDP (xfreerdp): "(set_color green)"یافت شد"(set_color normal)
+        echo "  ✔ FreeRDP (xfreerdp): "(set_color green)"found"(set_color normal)
     else
-        echo "  ✘ FreeRDP (xfreerdp/xfreerdp3): "(set_color red)"یافت نشد! لطفا ./setup.fish deps را اجرا کنید."(set_color normal)
+        echo "  ✘ FreeRDP (xfreerdp/xfreerdp3): "(set_color red)"not found! Please run ./setup.fish deps."(set_color normal)
         set has_error 1
     end
 
-    # 2. بررسی دسترسی KVM
+    # 2. Check KVM access
     echo ""
-    echo (set_color yellow)"[۲/۷] بررسی شتاب‌دهنده سخت‌افزاری KVM:"(set_color normal)
+    echo (set_color yellow)"[2/7] Checking KVM hardware acceleration:"(set_color normal)
     if test -c /dev/kvm
         if test -r /dev/kvm -a -w /dev/kvm
-            echo "  ✔ /dev/kvm: "(set_color green)"موجود و قابل خواندن/نوشتن است"(set_color normal)
+            echo "  ✔ /dev/kvm: "(set_color green)"present and readable/writable"(set_color normal)
         else
-            echo "  ⚠ /dev/kvm: "(set_color yellow)"موجود است اما دسترسی مستقیم کاربر وجود ندارد (عضویت در گروه kvm را چک کنید)"(set_color normal)
+            echo "  ⚠ /dev/kvm: "(set_color yellow)"present, but the user has no direct access (check kvm group membership)"(set_color normal)
         end
     else
-        echo "  ✘ /dev/kvm: "(set_color red)"یافت نشد! مجازی‌سازی در بایوس یا ماژول kvm فعال نیست."(set_color normal)
+        echo "  ✘ /dev/kvm: "(set_color red)"not found! Virtualization is disabled in BIOS or the kvm module is not loaded."(set_color normal)
         set has_error 1
     end
 
-    # 3. بررسی سرویس و دسترسی داکر
+    # 3. Check Docker service and access
     echo ""
-    echo (set_color yellow)"[۳/۷] بررسی سرویس داکر:"(set_color normal)
+    echo (set_color yellow)"[3/7] Checking Docker service:"(set_color normal)
     if docker info &>/dev/null
-        echo "  ✔ داکر: "(set_color green)"سرویس در حال اجراست و دسترسی مجاز است"(set_color normal)
+        echo "  ✔ Docker: "(set_color green)"service is running and access is allowed"(set_color normal)
     else
-        echo "  ✘ داکر: "(set_color red)"امکان اتصال به daemon داکر نیست! (آیا سرویس فعال است و کاربر عضو گروه docker است؟)"(set_color normal)
+        echo "  ✘ Docker: "(set_color red)"cannot connect to the Docker daemon! (Is the service running and is the user in the docker group?)"(set_color normal)
         set has_error 1
     end
 
-    # 4. بررسی ایمیج داکر
+    # 4. Check Docker image
     echo ""
-    echo (set_color yellow)"[۴/۷] بررسی ایمیج داکر (dockur/windows):"(set_color normal)
+    echo (set_color yellow)"[4/7] Checking Docker image (dockur/windows):"(set_color normal)
     if docker image inspect ghcr.io/dockur/windows:latest &>/dev/null
-        echo "  ✔ ایمیج ghcr.io/dockur/windows:latest: "(set_color green)"موجود و آماده در Docker cache"(set_color normal)
+        echo "  ✔ Docker image ghcr.io/dockur/windows:latest: "(set_color green)"present and ready in the Docker cache"(set_color normal)
     else
-        echo "  ⚠ ایمیج داکر در کش یافت نشد. بررسی فایل پشتیبان آفلاین..."
+        echo "  ⚠ Docker image not in cache. Checking for the offline backup file..."
         set -l tar_path "$PROGRAMS_DIR/docker-images/dockurr_windows_latest.tar"
         if test -f "$tar_path"
-            echo "  ✔ فایل ایمیج آفلاین در هارد اکسترنال یافت شد: "(set_color green)"$tar_path"(set_color normal)
+            echo "  ✔ Offline image file found on external disk: "(set_color green)"$tar_path"(set_color normal)
         else
-            echo "  ✘ فایل ایمیج آفلاین در هارد اکسترنال نیز یافت نشد!"(set_color red)" ($tar_path)"(set_color normal)
+            echo "  ✘ Offline image file not found on external disk either!"(set_color red)" ($tar_path)"(set_color normal)
             set has_error 1
         end
     end
 
-    # 5. بررسی فایل .env محلی و متغیرهای مسیر
+    # 5. Check the local .env file and path variables
     echo ""
-    echo (set_color yellow)"[۵/۷] بررسی فایل کانفیگ محیطی (.env):"(set_color normal)
+    echo (set_color yellow)"[5/7] Checking local env config file (.env):"(set_color normal)
     if test -f "$ENV_FILE"
-        echo "  ✔ فایل .env: "(set_color green)"یافت شد ($ENV_FILE)"(set_color normal)
+        echo "  ✔ .env file: "(set_color green)"found ($ENV_FILE)"(set_color normal)
         load_local_env
 
-        # بررسی وجود دو ردیف الزامی در .env
+        # Check the required keys in .env
         if test -z "$WINAPPS_ISO_PATH"
-            echo "  ✘ ردیف WINAPPS_ISO_PATH: "(set_color red)"در فایل .env تعریف نشده است!"(set_color normal)
+            echo "  ✘ WINAPPS_ISO_PATH entry: "(set_color red)"is not defined in the .env file!"(set_color normal)
             set has_error 1
         else
             echo "  ✔ WINAPPS_ISO_PATH: "(set_color green)"$WINAPPS_ISO_PATH"(set_color normal)
         end
 
         if test -z "$WINAPPS_PROGRAMS_DIR"
-            echo "  ✘ ردیف WINAPPS_PROGRAMS_DIR: "(set_color red)"در فایل .env تعریف نشده است!"(set_color normal)
+            echo "  ✘ WINAPPS_PROGRAMS_DIR entry: "(set_color red)"is not defined in the .env file!"(set_color normal)
             set has_error 1
         else
             echo "  ✔ WINAPPS_PROGRAMS_DIR: "(set_color green)"$WINAPPS_PROGRAMS_DIR"(set_color normal)
         end
     else
-        echo "  ✘ فایل .env: "(set_color red)"یافت نشد! ($ENV_FILE)"(set_color normal)
-        echo "     لطفاً یک فایل .env در این مسیر بسازید و دو متغیر زیر را در آن مقداردهی کنید:"
-        echo "     WINAPPS_ISO_PATH=/path/to/windows.iso"
-        echo "     WINAPPS_PROGRAMS_DIR=/path/to/programs"
+        echo "  ✘ .env file: "(set_color red)"not found! ($ENV_FILE)"(set_color normal)
+        echo "     Paths are machine-local and never stored in the repo; run this in a terminal:"
+        echo "     ./setup.fish init"
         set has_error 1
     end
 
-    # 6. بررسی درستی مسیر فایل ISO و پوشه برنامه‌ها
+    # 6. Check ISO file and programs directory paths
     echo ""
-    echo (set_color yellow)"[۶/۷] بررسی صحت مسیرهای فایل ISO و پوشه برنامه‌ها:"(set_color normal)
+    echo (set_color yellow)"[6/7] Checking ISO file and programs directory paths:"(set_color normal)
     if test -n "$ISO_PATH" -a -f "$ISO_PATH"
         set -l iso_size (numfmt --to=iec (stat -c %s "$ISO_PATH" 2>/dev/null) 2>/dev/null)
-        test -z "$iso_size"; and set iso_size "موجود"
-        echo "  ✔ فایل ISO: "(set_color green)"یافت شد ($iso_size) -> $ISO_PATH"(set_color normal)
+        test -z "$iso_size"; and set iso_size "present"
+        echo "  ✔ ISO file: "(set_color green)"found ($iso_size) -> $ISO_PATH"(set_color normal)
     else
-        echo "  ✘ فایل ISO: "(set_color red)"در مسیر $ISO_PATH یافت نشد!"(set_color normal)
+        echo "  ✘ ISO file: "(set_color red)"not found at path $ISO_PATH!"(set_color normal)
         set has_error 1
+    end
+
+    if test -n "$TEMP_ISO_PATH" -a -f "$TEMP_ISO_PATH"
+        set -l temp_iso_size (numfmt --to=iec (stat -c %s "$TEMP_ISO_PATH" 2>/dev/null) 2>/dev/null)
+        test -z "$temp_iso_size"; and set temp_iso_size "present"
+        echo "  ✔ Temp ISO file: "(set_color green)"found ($temp_iso_size) -> $TEMP_ISO_PATH"(set_color normal)
+    else
+        echo "  ⚠ Temp ISO is not configured/found (only needed for temp-* commands; run ./setup.fish init)"
     end
 
     if test -n "$PROGRAMS_DIR" -a -d "$PROGRAMS_DIR"
-        echo "  ✔ پوشه برنامه‌ها: "(set_color green)"یافت شد -> $PROGRAMS_DIR"(set_color normal)
+        echo "  ✔ Programs directory: "(set_color green)"found -> $PROGRAMS_DIR"(set_color normal)
     else
-        echo "  ✘ پوشه برنامه‌ها: "(set_color red)"در مسیر $PROGRAMS_DIR یافت نشد!"(set_color normal)
+        echo "  ✘ Programs directory: "(set_color red)"not found at path $PROGRAMS_DIR!"(set_color normal)
         set has_error 1
     end
 
-    # 7. بررسی سکرت‌ها
+    # 7. Check secrets
     echo ""
-    echo (set_color yellow)"[۷/۷] بررسی فایل سکرت و متغیرهای محلی:"(set_color normal)
+    echo (set_color yellow)"[7/7] Checking secret files and local variables:"(set_color normal)
     if test -f "$SECRETS_FILE"
-        echo "  ✔ فایل سکرت: "(set_color green)"یافت شد ($SECRETS_FILE)"(set_color normal)
+        echo "  ✔ Secret file: "(set_color green)"found ($SECRETS_FILE)"(set_color normal)
         set -l u (get_secret USERNAME)
         if test -n "$u"
-            echo "     کاربر تعریف‌شده: "(set_color cyan)"$u"(set_color normal)
+            echo "     Configured username: "(set_color cyan)"$u"(set_color normal)
         end
     else
-        echo "  ⚠ فایل سکرت وجود ندارد؛ هنگام اولین اجرای ./setup.fish up یا check خودکار ساخته می‌شود."
+        echo "  ⚠ Secret file does not exist yet; it will be created automatically on first ./setup.fish up or check."
         check_secrets
+    end
+    if not test -f "$TEMP_SECRETS_FILE"
+        check_secrets_temp
     end
 
     echo ""
     echo (set_color cyan)"===================================================="(set_color normal)
     if test $has_error -eq 0
-        _log_success "همه پیش‌نیازها و فایل‌ها با موفقیت تأیید شدند. سیستم آماده راه‌اندازی است!"
+        _log_success "All prerequisites and files verified. The system is ready to start!"
         return 0
     else
-        _log_warn "برخی موارد نیاز به بررسی یا برطرف‌سازی دارند."
+        _log_warn "Some items need attention."
         return 1
     end
 end
 
-# بررسی و لود خودکار ایمیج آفلاین از هارد اکسترنال
+# Btrfs NOCOW for a freshly created (still empty) Docker volume: the QEMU
+# disk image must not be Copy-on-Write on Btrfs or Windows Setup/install I/O
+# suffers badly. This only works before any data is written, so it runs when
+# the volume is first created; an existing volume keeps its current flags.
+function ensure_btrfs_nocow
+    # $argv[1]=docker volume name $argv[2]=compose project name (for labels)
+    set -l vol $argv[1]
+    set -l project $argv[2]
+    if docker volume inspect "$vol" &>/dev/null
+        _log_info "Docker volume $vol already exists; leaving its filesystem flags unchanged (NOCOW applies only to a freshly created empty volume)."
+        return 0
+    end
+    # Create with Compose's own labels so a later `compose down -v` still
+    # treats this as a Compose-managed volume and removes it with the project.
+    if not docker volume create --label com.docker.compose.project="$project" --label com.docker.compose.volume=data "$vol" &>/dev/null
+        _log_warn "Could not pre-create Docker volume $vol; Compose will report any real error."
+        return 0
+    end
+    set -l mountpoint (docker volume inspect -f '{{.Mountpoint}}' "$vol")
+    if test -t 0
+        _log_info "New volume $vol created empty. Setting Btrfs NOCOW on $mountpoint (sudo may ask for your password)..."
+        if sudo chattr +C "$mountpoint"
+            _log_success "Btrfs NOCOW set on $mountpoint"
+        else
+            _log_warn "Could not set NOCOW (not Btrfs, or sudo was cancelled); continuing. Manual command: sudo chattr +C $mountpoint"
+        end
+    else
+        _log_warn "New volume $vol was created but NOCOW was not set (no terminal for sudo). Before data is written, run manually: sudo chattr +C $mountpoint"
+    end
+end
+
+# Load the offline Docker image from external disk if needed
 function ensure_offline_image
     if not docker image inspect ghcr.io/dockur/windows:latest &>/dev/null
         set -l tar_path "$PROGRAMS_DIR/docker-images/dockurr_windows_latest.tar"
         if test -f "$tar_path"
-            _log_info "ایمیج محلی در داکر یافت نشد. در حال بارگذاری سریع از هارد اکسترنال..."
+            _log_info "Docker image not present locally. Loading it from the external disk..."
             set -l loaded_out (docker load -i "$tar_path")
             set -l img_id (echo $loaded_out | grep -o 'sha256:[a-f0-9]*' | head -n 1)
             if test -n "$img_id"
                 docker tag "$img_id" ghcr.io/dockur/windows:latest
                 docker tag "$img_id" dockur/windows:latest
-                _log_success "ایمیج آفلاین با موفقیت لود و برچسب‌گذاری شد."
+                _log_success "Offline image loaded and tagged successfully."
             end
         end
     end
 end
 
-# مدیریت دیمن پایتونی مانیتورینگ
+# Manage the Python monitoring daemon
 function ensure_daemon
     # Prefer the systemd user unit (restart on failure + journald logs).
     if test -f "$SYSTEMD_UNIT"
@@ -249,11 +454,11 @@ function ensure_daemon
         if systemctl --user enable --now winapps-idle.service &>/dev/null
             return 0
         end
-        _log_warn "سرویس systemd دیمن فعال نشد؛ اجرای مستقیم به عنوان جایگزین."
+        _log_warn "systemd daemon service did not start; falling back to direct execution."
     end
 
     if not pgrep -f "$DAEMON_SCRIPT" &>/dev/null
-        _log_info "در حال اجرای دیمن مانیتورینگ رویدادمحور Hyprland..."
+        _log_info "Starting the event-driven Hyprland monitoring daemon..."
         mkdir -p "$LOG_DIR"
         nohup python3 "$DAEMON_SCRIPT" </dev/null >>"$LOG_DIR/daemon.log" 2>&1 &
         disown
@@ -270,11 +475,89 @@ function stop_daemon
     end
 end
 
-# 3. دستورات کانتینر
+# --- Disposable VM (WinAppsTemp) ---------------------------------------------
+# Separate Compose project/volume/ports/secrets. Every temp-up wipes the
+# previous disk volume first, so a bare `docker restart` mid-session keeps the
+# current install (needed for the guest reboot during first install), while
+# the supported lifecycle below always starts fresh. The idle daemon only
+# ever manages the permanent WinApps container.
+
+function temp_up
+    check_secrets_temp
+    set -l main_status (_container_status WinApps)
+    if test "$main_status" = "running"; or test "$main_status" = "paused"
+        _log_error "The permanent WinApps is running and exclusive mode is active. Stop it first: ./setup.fish down"
+        return 1
+    end
+    if not ensure_local_env
+        return 1
+    end
+    if not test -f "$TEMP_ISO_PATH"
+        _log_error "Temp ISO file not found: $TEMP_ISO_PATH (run: ./setup.fish init)"
+        return 1
+    end
+    if not test -d "$PROGRAMS_DIR"
+        _log_error "Programs directory not found: $PROGRAMS_DIR (run: ./setup.fish init)"
+        return 1
+    end
+    ensure_offline_image
+    mkdir -p "$TEMP_SHARED_DIR"
+
+    if test (_container_status $TEMP_CONTAINER) = "paused"
+        docker unpause $TEMP_CONTAINER &>/dev/null
+    end
+    _log_info "Wiping the previous disposable VM disk and starting a fresh install..."
+    docker compose -p winapps-temp -f "$TEMP_COMPOSE_FILE" down -v -t 120 --remove-orphans &>/dev/null
+    docker volume rm -f winapps-temp_data &>/dev/null
+    ensure_btrfs_nocow winapps-temp_data winapps-temp
+    docker compose -p winapps-temp -f "$TEMP_COMPOSE_FILE" up -d; or return 1
+    echo ""
+    echo "Disposable VM web console: http://127.0.0.1:8007"
+    echo "   Note: the first boot performs a full Windows install from ISO; this takes a few minutes."
+end
+
+function temp_down
+    if test (_container_status $TEMP_CONTAINER) = "paused"
+        docker unpause $TEMP_CONTAINER &>/dev/null
+    end
+    _log_info "Stopping the disposable VM and wiping its disk completely..."
+    docker compose -p winapps-temp -f "$TEMP_COMPOSE_FILE" down -v -t 120 --remove-orphans; or return 1
+    docker volume rm -f winapps-temp_data &>/dev/null
+    _log_success "Disposable VM stopped and its disk wiped."
+end
+
+function temp_reset
+    temp_up
+end
+
+function temp_status
+    docker ps -a --filter "name=$TEMP_CONTAINER"
+    echo ""
+    echo (set_color cyan)"Disposable VM disk volume (exists only while a session is installed):"(set_color normal)
+    docker volume ls --filter "name=winapps-temp_data"
+end
+
+function temp_logs
+    docker compose -p winapps-temp -f "$TEMP_COMPOSE_FILE" logs -f
+end
+
+function temp_web
+    _log_info "Opening the disposable VM web console..."
+    xdg-open "http://127.0.0.1:8007" &>/dev/null &
+end
+
+# 3. Container commands
 function vm_up
+    # Exclusive architecture: the disposable VM must be down before the
+    # permanent one starts (and vice versa in temp_up).
+    set -l temp_status (_container_status $TEMP_CONTAINER)
+    if test "$temp_status" = "running"; or test "$temp_status" = "paused"
+        _log_error "The disposable WinAppsTemp container is running (exclusive mode). Stop it first: ./setup.fish temp-down"
+        return 1
+    end
     check_secrets
     if not check_environment
-        _log_error "بررسی پیش‌نیازها با خطا مواجه شد؛ راه‌اندازی متوقف شد."
+        _log_error "Prerequisite check failed; startup aborted."
         return 1
     end
     ensure_offline_image
@@ -282,44 +565,45 @@ function vm_up
     # If the container was auto-paused by the idle timer, unpause instead of
     # trying to start it again.
     if test (docker inspect -f '{{.State.Status}}' WinApps 2>/dev/null) = "paused"
-        _log_info "کانتینر معلق است؛ در حال از سرگیری (unpause)..."
+        _log_info "Container is paused; resuming (unpause)..."
         docker unpause WinApps &>/dev/null
         ensure_daemon
-        _log_success "کانتینر فعال شد."
+        _log_success "Container is active."
         return 0
     end
 
-    _log_info "در حال راه‌اندازی کانتینر Windows VM..."
+    _log_info "Starting the Windows VM container..."
+    ensure_btrfs_nocow winapps_data winapps
     docker compose -f "$SCRIPT_DIR/compose.yml" up -d
     ensure_daemon
-    _log_success "کانتینر فعال شد."
+    _log_success "Container is active."
     echo ""
-    echo "🌐 کنسول وب VNC جهت مشاهده و تکمیل نصب:"
+    echo "Web VNC console to watch the installation:"
     echo "   http://127.0.0.1:8006"
     echo ""
-    echo "🔑 کاربر ویندوز: "(get_secret USERNAME)" (رمز در $SECRETS_FILE)"
+    echo "Windows username: "(get_secret USERNAME)" (password in $SECRETS_FILE)"
 end
 
 function vm_down
-    _log_info "در حال توقف کانتینر Windows VM..."
+    _log_info "Stopping the Windows VM container..."
     if test (docker inspect -f '{{.State.Status}}' WinApps 2>/dev/null) = "paused"
         docker unpause WinApps &>/dev/null
     end
     docker compose -f "$SCRIPT_DIR/compose.yml" down -t 120
     stop_daemon
-    _log_success "کانتینر و دیمن متوقف شدند."
+    _log_success "Container and daemon stopped."
 end
 
 function vm_pause
-    _log_info "در حال فریز کردن (pause) کانتینر Windows VM..."
+    _log_info "Freezing (pausing) the Windows VM container..."
     docker pause WinApps &>/dev/null
-    _log_success "کانتینر با موفقیت معلق شد."
+    _log_success "Container paused successfully."
 end
 
 function vm_unpause
-    _log_info "در حال از سرگیری (unpause) کانتینر Windows VM..."
+    _log_info "Resuming (unpausing) the Windows VM container..."
     docker unpause WinApps &>/dev/null
-    _log_success "کانتینر فعال شد."
+    _log_success "Container is active."
 end
 
 function vm_clean_exit
@@ -327,23 +611,23 @@ function vm_clean_exit
     set -l cont_status (docker inspect -f '{{.State.Status}}' WinApps 2>/dev/null)
 
     if test "$cont_status" = "paused"
-        _log_info "کانتینر معلق است، در حال خارج کردن از فریز..."
+        _log_info "Container is paused; unfreezing it..."
         docker unpause WinApps &>/dev/null
         set cont_status "running"
     end
 
     if test "$cont_status" = "running"
-        _log_info "در حال توقف منظم کانتینر و ذخیره ایمن دیسک Windows VM..."
+        _log_info "Gracefully stopping the container and flushing the Windows VM disk..."
         docker compose -f "$SCRIPT_DIR/compose.yml" stop -t 120
         stop_daemon
-        _log_success "کانتینر با موفقیت خاموش شد."
+        _log_success "Container shut down successfully."
     end
 
     if test "$target_action" = "shutdown"
-        _log_info "در حال اجرای خاموشی تمیز Omarchy..."
+        _log_info "Performing a clean Omarchy shutdown..."
         omarchy system shutdown
     else
-        _log_info "در حال اجرای راه‌اندازی مجدد تمیز Omarchy..."
+        _log_info "Performing a clean Omarchy reboot..."
         omarchy system reboot
     end
 end
@@ -352,7 +636,7 @@ function vm_status
     docker ps -a --filter "name=WinApps"
     if test -f "$STATE_FILE"
         echo ""
-        echo (set_color cyan)"وضعیت سیستم Idle:"(set_color normal)
+        echo (set_color cyan)"Idle-daemon state:"(set_color normal)
         cat "$STATE_FILE"
         echo ""
     end
@@ -363,7 +647,7 @@ function vm_logs
 end
 
 function vm_web
-    _log_info "در حال باز کردن کنسول وب VNC..."
+    _log_info "Opening the web VNC console..."
     xdg-open "http://127.0.0.1:8006" &>/dev/null &
 end
 
@@ -372,22 +656,22 @@ function vm_rdp
     set -l user (get_secret USERNAME)
     set -l pass (get_secret PASSWORD)
 
-    # اگر کانتینر در حالت pause است، ابتدا unpause می‌کنیم
+    # If the container is paused, unpause it first
     set -l cont_status (docker inspect -f '{{.State.Status}}' WinApps 2>/dev/null)
     if test "$cont_status" = "paused"
-        _log_info "کانتینر معلق (paused) است، در حال خارج کردن از فریز (unpause)..."
+        _log_info "Container is paused; unfreezing it (unpause)..."
         docker unpause WinApps &>/dev/null
     else if test "$cont_status" != "running"
-        _log_info "کانتینر خاموش است، ابتدا در حال روشن کردن..."
+        _log_info "Container is off; starting it first..."
         vm_up; or return 1
     end
 
-    _log_info "در حال انتظار برای آماده شدن سرویس RDP ویندوز..."
+    _log_info "Waiting for the Windows RDP service to become ready..."
     notify-send -a "WinApps" -i "$ICON_FILE" "Windows Starting" "Waiting for RDP service to become ready..."
 
     set -l rdp_ready 0
     for i in (seq 1 60)
-        # بررسی پاسخ واقعی پروتکل RDP (هندشیک TPKT + X.224)
+        # Check for a real RDP protocol response (TPKT + X.224 handshake)
         if python3 -c "
 import socket
 s = socket.socket()
@@ -411,43 +695,114 @@ finally:
     end
 
     if test $rdp_ready -eq 0
-        _log_error "مهلت انتظار برای آماده‌سازی RDP به پایان رسید."
+        _log_error "Timed out waiting for the RDP service to become ready."
         notify-send -a "WinApps" -u critical -i "$ICON_FILE" "Connection Failed" "Windows RDP service did not respond in time."
         return 1
     end
 
-    # وقفه کوتاه ۱ ثانیه‌ای جهت تثبیت نشست
+    # Short 1-second pause to stabilise the session
     sleep 1
 
-    _log_info "در حال اتصال RDP با FreeRDP..."
+    _log_info "Connecting via FreeRDP..."
     set -l rdp_bin
     if command -v xfreerdp3 &>/dev/null
         set rdp_bin xfreerdp3
     else if command -v xfreerdp &>/dev/null
         set rdp_bin xfreerdp
     else
-        _log_error "نرم‌افزار freerdp پیدا نشد!"
+        _log_error "freerdp not found!"
         return 1
     end
 
     set -l rdp_args /v:127.0.0.1:3389 /u:"$user" /sec:nla /cert:tofu /dynamic-resolution /sound /microphone +clipboard
     mkdir -p "$LOG_DIR"
     if $rdp_bin /help 2>/dev/null | string match -q '*from-stdin*'
-        # رمز از طریق stdin پاس می‌شود تا در خروجی ps دیده نشود.
+        # The password is passed via stdin so it never appears in ps output.
         printf '%s\n' "$pass" | nohup $rdp_bin $rdp_args /from-stdin:force >>"$LOG_DIR/xfreerdp.log" 2>&1 &
     else
-        _log_warn "این نسخه FreeRDP از /from-stdin پشتیبانی نمی‌کند؛ رمز روی خط فرمان قرار می‌گیرد."
+        _log_warn "This FreeRDP build does not support /from-stdin; the password will be placed on the command line."
         nohup $rdp_bin $rdp_args /p:"$pass" >>"$LOG_DIR/xfreerdp.log" 2>&1 &
     end
     disown
     ensure_daemon
 end
 
-# دستورات کنترلی Idle
+function temp_rdp
+    check_secrets_temp
+    set -l user (get_secret USERNAME $TEMP_SECRETS_FILE)
+    set -l pass (get_secret PASSWORD $TEMP_SECRETS_FILE)
+
+    set -l cont_status (_container_status $TEMP_CONTAINER)
+    if test "$cont_status" = "paused"
+        _log_info "Disposable container is paused; resuming (unpause)..."
+        docker unpause $TEMP_CONTAINER &>/dev/null
+    else if test "$cont_status" != "running"
+        _log_info "Disposable VM is off; starting it (fresh)..."
+        temp_up; or return 1
+    end
+
+    _log_info "Waiting for the disposable VM RDP service to become ready..."
+    notify-send -a "WinAppsTemp" -i "$ICON_FILE" "Windows Temp Starting" "Waiting for RDP service to become ready..."
+
+    set -l rdp_ready 0
+    for i in (seq 1 60)
+        if python3 -c "
+import socket
+s = socket.socket()
+s.settimeout(1.5)
+try:
+    s.connect(('127.0.0.1', 3390))
+    s.send(bytes.fromhex('030000130ee000000000000100080003000000'))
+    resp = s.recv(1024)
+    if len(resp) >= 4 and resp[0] == 3:
+        exit(0)
+    exit(1)
+except Exception:
+    exit(1)
+finally:
+    s.close()
+" &>/dev/null
+            set rdp_ready 1
+            break
+        end
+        sleep 2
+    end
+
+    if test $rdp_ready -eq 0
+        _log_error "Timed out waiting for the disposable VM RDP service to become ready."
+        notify-send -a "WinAppsTemp" -u critical -i "$ICON_FILE" "Connection Failed" "Disposable Windows RDP service did not respond in time."
+        return 1
+    end
+
+    sleep 1
+
+    _log_info "Connecting to the disposable VM via FreeRDP..."
+    set -l rdp_bin
+    if command -v xfreerdp3 &>/dev/null
+        set rdp_bin xfreerdp3
+    else if command -v xfreerdp &>/dev/null
+        set rdp_bin xfreerdp
+    else
+        _log_error "freerdp not found!"
+        return 1
+    end
+
+    set -l rdp_args /v:127.0.0.1:3390 /u:"$user" /sec:nla /cert:tofu /dynamic-resolution /sound /microphone +clipboard
+    mkdir -p "$LOG_DIR"
+    if $rdp_bin /help 2>/dev/null | string match -q '*from-stdin*'
+        printf '%s\n' "$pass" | nohup $rdp_bin $rdp_args /from-stdin:force >>"$LOG_DIR/xfreerdp-temp.log" 2>&1 &
+    else
+        _log_warn "This FreeRDP build does not support /from-stdin; the password will be placed on the command line."
+        nohup $rdp_bin $rdp_args /p:"$pass" >>"$LOG_DIR/xfreerdp-temp.log" 2>&1 &
+    end
+    disown
+end
+
+# Idle control commands
 function idle_cmd
     set -l cmd $argv[1]
     if not test -S "$CMD_SOCK"
-        _log_warn "دیمن فعال نیست. در حال اجرای مجدد..."
+        _log_warn "Daemon is not active. Restarting it..."
         ensure_daemon
         sleep 1
     end
@@ -466,12 +821,12 @@ except Exception:
     sys.exit(1)
 " &>/dev/null
         if test $status -eq 0
-            _log_success "دستور '$cmd' به دیمن ارسال شد."
+            _log_success "Command '$cmd' sent to the daemon."
         else
-            _log_error "خطا در ارسال دستور به دیمن."
+            _log_error "Failed to send the command to the daemon."
         end
     else
-        _log_error "امکان برقراری ارتباط با دیمن وجود ندارد."
+        _log_error "Cannot communicate with the daemon."
     end
 end
 
@@ -485,16 +840,16 @@ state = d.get('state', 'unknown')
 rem = d.get('remaining', 0)
 win = d.get('active_windows', 0)
 m, s = divmod(rem, 60)
-print(f'وضعیت فعلی: {state}')
-print(f'پنجره‌های باز: {win}')
-print(f'زمان باقیمانده تا خاموشی: {m} دقیقه و {s} ثانیه')
+print(f'Current state: {state}')
+print(f'Open windows: {win}')
+print(f'Time remaining before shutdown: {m} min and {s} sec')
 "
     else
-        _log_warn "فایل وضعیتی یافت نشد (کانتینر خاموش است)."
+        _log_warn "No state file found (the container is off)."
     end
 end
 
-# ساخت لانچرهای دسکتاپ (RDP و Web) و نصب آیکون‌ها
+# Create desktop launchers (RDP and Web) and install icons
 function install_launcher
     set -l dry_run 0
     if contains -- --dry-run $argv
@@ -504,11 +859,11 @@ function install_launcher
     set -l apps_dir "$HOME/.local/share/applications"
     set -l icons_dir "$HOME/.local/share/icons/hicolor"
 
-    # آیکون‌ها در تم سیستم نصب می‌شوند؛ خود فایل‌های .desktop توسط chezmoi
-    # مدیریت می‌شوند تا منبع حقیقت یکی باشد.
+    # Icons are installed into the system theme; the .desktop files are managed by chezmoi
+    # so there is a single source of truth.
     if test -f "$ICON_FILE"
         if test $dry_run -eq 1
-            _log_info "[dry-run] نصب آیکون در $icons_dir/48x48/apps/winapps.png"
+            _log_info "[dry-run] Install icon to $icons_dir/48x48/apps/winapps.png"
         else
             mkdir -p "$icons_dir/48x48/apps" "$icons_dir/scalable/apps"
             cp -f "$ICON_FILE" "$icons_dir/48x48/apps/winapps.png"
@@ -520,19 +875,21 @@ function install_launcher
     end
 
     if test $dry_run -eq 1
-        _log_info "[dry-run] فایل‌های .desktop با chezmoi مدیریت می‌شوند (winapps-rdp/web)."
-        _log_info "[dry-run] به‌روزرسانی دیتابیس دسکتاپ در $apps_dir"
+        _log_info "[dry-run] .desktop files are managed by chezmoi (winapps-rdp/web)."
+        _log_info "[dry-run] Refresh desktop database in $apps_dir"
         return 0
     end
 
     update-desktop-database "$apps_dir" 2>/dev/null
-    _log_success "آیکون‌ها نصب و دیتابیس دسکتاپ به‌روزرسانی شد."
+    _log_success "Icons installed and desktop database refreshed."
 end
 
-# منوی کاربری
+# CLI entry point
 set -l action $argv[1]
 
 switch "$action"
+    case "init" "configure" "setup-env"
+        init_env --force
     case "deps"
         install_deps
     case "check"
@@ -557,6 +914,20 @@ switch "$action"
         vm_web
     case "rdp"
         vm_rdp
+    case "temp-up" "temp-start"
+        temp_up
+    case "temp-down" "temp-stop"
+        temp_down
+    case "temp-reset" "temp-recreate"
+        temp_reset
+    case "temp-status"
+        temp_status
+    case "temp-logs"
+        temp_logs
+    case "temp-web"
+        temp_web
+    case "temp-rdp"
+        temp_rdp
     case "idle-status"
         idle_status
     case "idle-reset"
@@ -573,25 +944,33 @@ switch "$action"
         python3 -m unittest discover -s "$SCRIPT_DIR/tests" -v
     case "*"
         echo (set_color green)"===================================================="(set_color normal)
-        echo (set_color cyan)"       مدیریت اتصال Windows VM (FreeRDP) در Omarchy"(set_color normal)
+        echo (set_color cyan)"       Windows VM connection manager (FreeRDP) on Omarchy"(set_color normal)
         echo (set_color green)"===================================================="(set_color normal)
-        echo "فرامین اجرایی:"
-        echo "  ./setup.fish deps               نصب پیش‌نیازها و تنظیم دسترسی گروه‌ها"
-        echo "  ./setup.fish check              بررسی جامع سلامت محیط (ایمیج داکر، ISO، KVM، سکرت‌ها)"
-        echo "  ./setup.fish up                 روشن/از سرگیری کانتینر و فعال‌سازی مانیتورینگ"
-        echo "  ./setup.fish down               خاموش کردن کانتینر و متوقف کردن دیمن"
-        echo "  ./setup.fish pause              فریز کردن کانتینر (resume فوری)"
-        echo "  ./setup.fish unpause            از سرگیری کانتینر فریز شده"
-        echo "  ./setup.fish status             وضعیت کانتینر و تایمر Idle"
-        echo "  ./setup.fish logs               مشاهده لاگ کانتینر"
-        echo "  ./setup.fish web                باز کردن کنسول تحت وب در مرورگر (http://localhost:8006)"
-        echo "  ./setup.fish rdp                اتصال مستقیم به محیط کامل دسکتاپ با FreeRDP"
-        echo "  ./setup.fish idle-status        مشاهده وضعیت زنده زمان و تایمر خاموشی"
-        echo "  ./setup.fish idle-reset         ریست کردن تایمر خاموشی (تمدید ۳۰ دقیقه)"
-        echo "  ./setup.fish idle-cancel        لغو خاموشی خودکار (روشن ماندن دائم)"
-        echo "  ./setup.fish daemon             فعال‌سازی سرویس/دیمن مانیتورینگ"
-        echo "  ./setup.fish stop-daemon        توقف دیمن مانیتورینگ"
-        echo "  ./setup.fish install-launchers  نصب آیکون‌ها و به‌روزرسانی دیتابیس دسکتاپ"
-        echo "  ./setup.fish test               اجرای تست‌های واحد دیمن"
+        echo "Commands:"
+        echo "  ./setup.fish init               First-run setup: ask for ISO/Programs paths and create per-machine random secrets (.env and secrets stay outside the repo)"
+        echo "  ./setup.fish deps               Install prerequisites and configure group access"
+        echo "  ./setup.fish check              Full environment health check (Docker image, ISO, KVM, secrets)"
+        echo "  ./setup.fish up                 Start/resume the container and enable monitoring"
+        echo "  ./setup.fish down               Stop the container and the daemon"
+        echo "  ./setup.fish pause              Freeze the container (instant resume)"
+        echo "  ./setup.fish unpause            Resume a frozen container"
+        echo "  ./setup.fish status             Container status and idle timer"
+        echo "  ./setup.fish logs               View container logs"
+        echo "  ./setup.fish web                Open the web console in the browser (http://localhost:8006)"
+        echo "  ./setup.fish rdp                Connect directly to the full desktop via FreeRDP"
+        echo "  ./setup.fish temp-up            Disposable VM (WinAppsTemp): wipe the previous disk and install fresh from the temp ISO"
+        echo "  ./setup.fish temp-down          Stop the disposable VM and wipe its disk completely"
+        echo "  ./setup.fish temp-reset         Same as temp-up (every temp-up is always fresh)"
+        echo "  ./setup.fish temp-rdp           RDP connection to the disposable VM (port 3390)"
+        echo "  ./setup.fish temp-web           Disposable VM web console (http://localhost:8007)"
+        echo "  ./setup.fish temp-status        Disposable container and volume status"
+        echo "  ./setup.fish temp-logs          Disposable VM logs"
+        echo "  ./setup.fish idle-status        Show live idle-timer status"
+        echo "  ./setup.fish idle-reset         Reset the idle timer (extend by 30 minutes)"
+        echo "  ./setup.fish idle-cancel        Cancel auto-shutdown (run indefinitely)"
+        echo "  ./setup.fish daemon             Enable the monitoring daemon service"
+        echo "  ./setup.fish stop-daemon        Stop the monitoring daemon"
+        echo "  ./setup.fish install-launchers  Install icons and refresh the desktop database"
+        echo "  ./setup.fish test               Run the daemon unit tests"
         echo ""
 end

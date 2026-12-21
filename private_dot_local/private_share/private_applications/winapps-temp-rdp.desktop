@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Windows Temp (RDP)
+Comment=Connect to the disposable Windows VM (fresh install, wiped on temp-down) via FreeRDP
+Exec=fish -c "\\$HOME/projects/winapps/setup.fish temp-rdp"
+Icon=winapps
+Terminal=false
+Categories=System;RemoteAccess;Network;
+Keywords=windows;temp;disposable;vm;winapps;rdp;freerdp;
+StartupNotify=true

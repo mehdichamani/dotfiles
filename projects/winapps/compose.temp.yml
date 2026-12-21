@@ -1,0 +1,37 @@
+# Disposable WinApps: separate Compose project so the permanent WinApps
+# lifecycle (up/down/rdp) never touches this container or its volume.
+# Freshness is enforced by setup.fish: temp-up/temp-down always run with -v.
+name: "winapps-temp"
+
+volumes:
+  data:
+
+services:
+  windows:
+    image: ghcr.io/dockur/windows:latest
+    container_name: WinAppsTemp
+    env_file:
+      - ${HOME}/.ssh/secrets/winapps-temp.env
+    environment:
+      VERSION: "core11"
+      RAM_SIZE: "6G"
+      CPU_CORES: "4"
+      DISK_SIZE: "64G"
+      HOME: "${HOME}"
+    ports:
+      - "127.0.0.1:8007:8006"
+      - "127.0.0.1:3390:3389/tcp"
+      - "127.0.0.1:3390:3389/udp"
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/kvm
+      - /dev/net/tun
+    stop_grace_period: 120s
+    restart: "no"
+    volumes:
+      - data:/storage
+      - ${HOME}/WinAppsTemp-Shared:/shared/Temp
+      - ${WINAPPS_PROGRAMS_DIR}:/shared/Programs:ro
+      - ./oem:/oem
+      - ${WINAPPS_TEMP_ISO_PATH}:/custom.iso:ro

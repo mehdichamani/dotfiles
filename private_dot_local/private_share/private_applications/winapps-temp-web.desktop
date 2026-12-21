@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Windows Temp Console (Web)
+Comment=Open the disposable Windows VM web VNC console (port 8007) in the default browser
+Exec=fish -c "\\$HOME/projects/winapps/setup.fish temp-web"
+Icon=winapps
+Terminal=false
+Categories=System;RemoteAccess;Network;
+Keywords=windows;temp;disposable;vm;winapps;vnc;console;
+StartupNotify=true
