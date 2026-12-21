@@ -73,28 +73,35 @@ Runs a password-protected OpenCode web server in a detached tmux session, identi
 - **Desktop:** `SUPER + A` starts the server (if needed) and opens the local web UI.
 - **No systemd, no IP/TUN detection, no Termux widget.** One implementation for both devices.
 
-### 5. 🪟 `win-access` + `win-ssh` — Temporary Windows Access over LAN
+### 5. 🪟 `win-exec` + `win-ssh-temp` + `win-sshd-install` — Windows Access over LAN
 Two single-file PowerShell scripts for any Windows 10/11 box, no install and no service:
 
-- **`win-access.ps1`** - token-authenticated TCP listener that runs each request in a child
+- **`win-exec.ps1`** - token-authenticated TCP listener that runs each request in a child
   PowerShell. For the first minute and small work (logs, queries, registry). Random 8-digit token,
   one client at a time, `-Life` for auto-stop and `-Idle` to drop a silent client.
-- **`win-ssh.ps1`** - turns the same box into a **temporary OpenSSH server**: writes the session
+- **`win-ssh-temp.ps1`** - turns the same box into a **temporary OpenSSH server**: writes the session
   public key into `administrators_authorized_keys` with the required ACL, opens the port for the
   local subnet only, switches the default shell to PowerShell, and after `-LifeMinutes` restores
   everything (key, firewall rule, shell, extracted binaries). Uses the portable
   `OpenSSH-Win64.zip` on machines without a built-in `sshd.exe` (tiny11 and friends).
+- **`win-sshd-install.ps1`** - the permanent counterpart for a fresh box you cannot reach yet: one short
+  `irm … | iex` line (self-elevating through UAC) installs `Microsoft.OpenSSH.Preview` 10.4 via
+  winget (post-quantum ML-KEM key exchange), PowerShell 7.6.11 as the SSH default shell, the
+  `sshd` service on Automatic and a Private-profile firewall rule. It downloads `win-sshd-install.pub`
+  from this repo, verifies the fingerprint pinned in the script, and installs the key into the
+  logged-in user's `.ssh\authorized_keys` - nobody types or pastes a key. Password fallback stays
+  on as recovery; `-OnlyKey` closes it. Temp and permanent never run at the same time.
 
 > Measured on a clean Windows VM: `scp` of a 128 MiB file in **1.4 s (91 MB/s up, 102 MB/s down)**
 > versus 1-5 MB/s over the base64 channel. The timer closed the port, removed the rule and wiped the
 > key by itself.
 
-Both survive a half-finished run: firewall rules carry a group name (`win-access`, `wa-ssh`) and are
+Both survive a half-finished run: firewall rules carry a group name (`win-exec`, `wa-ssh`) and are
 purged on the next start, so a crashed run never leaves a rule behind.
 
 📖 **[Quick-connect guide → https://mehdichamani.github.io/dotfiles/](https://mehdichamani.github.io/dotfiles/)**
 
-🤖 **[Agent skill (SKILL.md) →](./dot_agents/skills/temp-win-remote/SKILL.md)** - the full flow: shell, `scp`, cleanup.
+🤖 **[Agent skill (SKILL.md) →](./dot_agents/skills/win-remote/SKILL.md)** - the full flow: shell, `scp`, cleanup.
 
 ---
 
@@ -210,26 +217,33 @@ chezmoi apply
 - **دسکتاپ:** `SUPER + A` سرور را (در صورت نیاز) بالا می‌آورد و رابط وب لوکال را باز می‌کند.
 - **بدون systemd، بدون تشخیص IP/TUN و بدون ویجت Termux.** یک پیاده‌سازی برای هر دو دستگاه.
 
-### ۵. 🪟 `win-access` + `win-ssh` — شل موقت ویندوز روی شبکه محلی
+### ۵. 🪟 `win-exec` + `win-ssh-temp` + `win-sshd-install` — دسترسی ویندوز روی شبکه محلی
 دو اسکریپت تک‌فایلی PowerShell برای هر ویندوز ۱۰/۱۱، بدون نصب و بدون سرویس:
 
-- **`win-access.ps1`** — لیسنر TCP که هر درخواست را به‌صورت یک PowerShell فرزند اجرا می‌کند.
+- **`win-exec.ps1`** — لیسنر TCP که هر درخواست را به‌صورت یک PowerShell فرزند اجرا می‌کند.
   برای اولین دقیقه و کارهای سبک (لاگ، کوئری، رجیستری). توکن ۸ رقمی تصادفی، یک کلاینت هم‌زمان،
   `-Life` برای خاموش‌شدن خودکار و `-Idle` برای رهاکردن کلاینت ساکت.
-- **`win-ssh.ps1`** — همان کانال را به یک **OpenSSH موقت** تبدیل می‌کند: کلید عمومی سشن را در
+- **`win-ssh-temp.ps1`** — همان کانال را به یک **OpenSSH موقت** تبدیل می‌کند: کلید عمومی سشن را در
   `administrators_authorized_keys` می‌نویسد، پورت را فقط برای ساب‌نت باز می‌کند، `sshd` را
   بالا می‌آورد و بعد از `-LifeMinutes` همه‌چیز را برمی‌گرداند (کلید، رول فایروال، پوشهٔ باینری‌ها،
   پوستهٔ پیش‌فرض). روی ویندوزهای بدون OpenSSH از باینری پرتابل `OpenSSH-Win64.zip` استفاده می‌کند.
+- **`win-sshd-install.ps1`** — نسخهٔ دائمی برای ویندوز تازه‌ای که هنوز هیچ دسترسی‌ای به آن نداری: یک خط
+  کوتاه `irm … | iex` (با خودارتقایی از طریق UAC)، ‏`Microsoft.OpenSSH.Preview` نسخهٔ ۱۰٫۴ را با
+  winget نصب می‌کند (تبادل کلید Post-Quantum از نوع ML-KEM)، PowerShell ‏۷٫۶٫۱۱ را پوستهٔ پیش‌فرض
+  SSH می‌کند، سرویس `sshd` را روی Automatic و رول فایروال Private می‌سازد. فایل `win-sshd-install.pub` را
+  از همین ریپو دانلود، با فینگرپرینت پین‌شده داخل اسکریپت راستی‌آزمایی و در `.ssh\authorized_keys`
+  کاربرِ لاگین‌شده نصب می‌کند — هیچ‌کس کلید تایپ یا پیست نمی‌کند. فالبک پسورد برای ریکاوری روشن
+  می‌ماند و با `-OnlyKey` بسته می‌شود. حالت موقت و دائمی هم‌زمان اجرا نمی‌شوند.
 
 > در تست واقعی روی یک ویندوز تمیز: `scp` یک فایل ۱۲۸MiB در **۱٫۴ ثانیه (۹۱MB/s آپلود، ۱۰۲MB/s دانلود)**
 > در برابر ۱–۵ MB/s کانال base64. سرور بعد از تایمر خودش پورت را بست، رول را حذف کرد و کلید را پاک کرد.
 
-هر دو در برابر اجرای نیمه‌کاره مقاوم‌اند: رول‌های فایروال با نام گروه (`win-access`, `wa-ssh`)
+هر دو در برابر اجرای نیمه‌کاره مقاوم‌اند: رول‌های فایروال با نام گروه (`win-exec`, `wa-ssh`)
 شماره‌گذاری می‌شوند و در شروع بعدی پاک می‌شوند، پس اجرای کرش‌شده رول لو رفته باقی نمی‌گذارد.
 
 📖 **[راهنمای اتصال سریع ← https://mehdichamani.github.io/dotfiles/](https://mehdichamani.github.io/dotfiles/)**
 
-🤖 **[مهارت عامل (SKILL.md)](./dot_agents/skills/temp-win-remote/SKILL.md)** — روند کامل: از گرفتن شل تا `scp` و پاک‌سازی.
+🤖 **[مهارت عامل (SKILL.md)](./dot_agents/skills/win-remote/SKILL.md)** — روند کامل: از گرفتن شل تا `scp` و پاک‌سازی.
 
 ---
 

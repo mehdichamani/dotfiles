@@ -1,32 +1,44 @@
 ---
-name: temp-win-remote
-description: Get a temporary remote shell on any Windows machine over the LAN - win-access.ps1 for the first commands, then win-ssh.ps1 for real SSH (scp/sftp, tunnels, ~100 MB/s). Use when asked to check, fix, or run anything on a Windows machine, or when reconnecting to one. Triggers: windows box, windows pc, remote powershell, win-access, win-ssh, scp to windows, copy files to windows, check my windows machine, run on windows, fix on windows.
+name: win-remote
+description: Get a temporary remote shell on any Windows machine over the LAN - win-exec.ps1 for the first commands, then win-ssh-temp.ps1 for real SSH (scp/sftp, tunnels, ~100 MB/s). Use when asked to check, fix, or run anything on a Windows machine, or when reconnecting to one. Triggers: windows box, windows pc, remote powershell, win-exec, win-ssh-temp, scp to windows, copy files to windows, check my windows machine, run on windows, fix on windows.
 ---
 
-# Windows remote access: win-access, then win-ssh
+# Windows remote access: win-exec, then win-ssh-temp
 
 Two scripts, each for a different job. Start with the first, hand over to the
 second when data or a real shell is needed:
 
-| | `win-access.ps1` | `win-ssh.ps1` |
+| | `win-exec.ps1` | `win-ssh-temp.ps1` |
 |---|---|---|
 | what | line-based TCP command channel | temporary OpenSSH server |
 | cost | ~0.7 s (cmd) to ~1.9 s (PowerShell) per call, 1-5 MB/s | ~0.7 s per command, **90-100 MB/s** over scp |
 | good for | bootstrapping, small queries, logs | sftp/scp, tunnels, interactive shell, many commands |
 | needs | nothing installed (admin only for the firewall rule) | admin; OpenSSH binaries (built-in or the portable zip) |
 
-Both are self-cleaning: the firewall rule goes on exit, and `win-ssh` also
+Both are self-cleaning: the firewall rule goes on exit, and `win-ssh-temp` also
 removes the key line and the extracted binaries after `-LifeMinutes`.
 
-One client at a time on `win-access`; commands are non-interactive (no TUI, no stdio).
+One client at a time on `win-exec`; commands are non-interactive (no TUI, no stdio).
+
+For a **permanent** server on a fresh box (survives reboots, no temp session),
+use `win-sshd-install.ps1` instead - see "Permanent OpenSSH (win-sshd-install.ps1)" at the end.
+Temp and permanent never run at the same time on one box; `win-sshd-install.ps1`
+refuses to start while a `win-ssh-temp` temp session holds its mutex.
 
 ## 1. Locate the scripts
 
 ```
-~/.config/scripts/win-access.ps1                      # live copies (chezmoi apply)
-~/.config/scripts/win-ssh.ps1
+~/.config/scripts/win-exec.ps1                      # live copies (chezmoi apply)
+~/.config/scripts/win-ssh-temp.ps1
+~/.config/scripts/win-sshd-install.ps1                        # permanent installer
+~/.config/scripts/win-sshd-install.pub                        # public key it installs
 ~/.../chezmoi/dot_config/scripts/                    # source, if not applied yet
 ```
+
+Identical static copies are served from GitHub Pages for one-line runs:
+`https://mehdichamani.github.io/dotfiles/win-exec.ps1` (same pattern for
+`win-ssh-temp.ps1` and `win-sshd-install.ps1`). Keep the copies in sync with
+`dot_config/scripts/` - the `dot_config` files are the source of truth.
 
 ## 2. Get them onto the Windows box
 
@@ -36,8 +48,8 @@ b. Box has internet - download straight from the repo (simplest):
 
    ```powershell
    $d = "$env:USERPROFILE\Desktop\wa"; New-Item -ItemType Directory $d -Force | Out-Null
-   iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-access.ps1 -OutFile "$d\win-access.ps1"
-   Unblock-File "$d\win-access.ps1"
+   iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-exec.ps1 -OutFile "$d\win-exec.ps1"
+   Unblock-File "$d\win-exec.ps1"
    ```
 
 c. No internet - serve from here. **Check the firewall first**: on this laptop
@@ -48,22 +60,22 @@ c. No internet - serve from here. **Check the firewall first**: on this laptop
    bypass ufw and confuse the diagnosis.
 
    ```bash
-   d=$(mktemp -d); cp ~/.config/scripts/win-access.ps1 "$d/"
+   d=$(mktemp -d); cp ~/.config/scripts/win-exec.ps1 "$d/"
    python3 -m http.server 6800 --bind <linux-ip> --directory "$d"
    ```
    ```powershell
-   iwr http://<linux-ip>:6800/win-access.ps1 -OutFile "$env:USERPROFILE\Desktop\win-access.ps1"
+   iwr http://<linux-ip>:6800/win-exec.ps1 -OutFile "$env:USERPROFILE\Desktop\win-exec.ps1"
    ```
 
 d. No route at all: paste the contents into Notepad, or copy over USB/Syncthing.
 
-## 3. Start win-access on Windows
+## 3. Start win-exec on Windows
 
 Elevated is preferred: it adds the inbound rule itself and removes it on exit.
 Without admin it still runs, but a `Public` profile blocks the first connection.
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\Desktop\wa\win-access.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\Desktop\wa\win-exec.ps1"
 # options: -Port 2222 -Timeout 300 -Life 30 -Idle 120   (random token unless -Token is given)
 ```
 
@@ -73,7 +85,7 @@ if 2222 is busy the next free port is used. `-Life 30` makes it stop by itself
 after 30 minutes - use it whenever nobody is sitting in front of the machine.
 
 Blocked by an `AllSigned` GPO:
-`powershell -Command "& {Get-Content .\win-access.ps1 -Raw | iex}"`.
+`powershell -Command "& {Get-Content .\win-exec.ps1 -Raw | iex}"`.
 
 ## 4. Drive it from Linux
 
@@ -122,13 +134,13 @@ same 128 MiB file took **1.4 s over scp** versus minutes over the base64 channel
    cat /tmp/wa-session.pub    # one line, copy it to the Windows box
    ```
 
-2. Put the bundle next to each other on Windows - `win-ssh.ps1`, the public key
+2. Put the bundle next to each other on Windows - `win-ssh-temp.ps1`, the public key
    saved as `session.pub`, and `OpenSSH-Win64.zip` only if the box has no
    built-in `sshd.exe` (tiny11 / stripped images do not):
 
    ```powershell
    $d = "$env:USERPROFILE\Desktop\wa"; New-Item -ItemType Directory $d -Force | Out-Null
-   iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-ssh.ps1 -OutFile "$d\win-ssh.ps1"
+   iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-ssh-temp.ps1 -OutFile "$d\win-ssh-temp.ps1"
    # session.pub: paste the single line, no wrapping
    iwr https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-Win64.zip -OutFile "$d\OpenSSH-Win64.zip"
    ```
@@ -136,7 +148,7 @@ same 128 MiB file took **1.4 s over scp** versus minutes over the base64 channel
 3. Run it in an **elevated console** and leave the window open:
 
    ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File "$d\win-ssh.ps1" -Port 2222 -LifeMinutes 30
+   powershell -NoProfile -ExecutionPolicy Bypass -File "$d\win-ssh-temp.ps1" -Port 2222 -LifeMinutes 30
    ```
 
    It prints `READY ip=... port=2222 user=<name>` and the command to use. The
@@ -162,14 +174,14 @@ same 128 MiB file took **1.4 s over scp** versus minutes over the base64 channel
 
 Notes that cost time if ignored:
 
-- **Never start `win-ssh.ps1` directly inside an SSH session.** Windows OpenSSH
+- **Never start `win-ssh-temp.ps1` directly inside an SSH session.** Windows OpenSSH
   puts every session in a job object and kills the whole process tree when the
   connection ends, so sshd dies with it. Start it from the machine's own console,
   or - when nobody is sitting there - through Task Scheduler, which owns the
   process instead of your session:
 
   ```cmd
-  schtasks /create /tn wa-ssh /tr "powershell -NoProfile -ExecutionPolicy Bypass -File C:\wa\win-ssh.ps1 -Port 2222 -LifeMinutes 30" /sc once /st 00:00 /ru SYSTEM /rl highest /f
+  schtasks /create /tn wa-ssh /tr "powershell -NoProfile -ExecutionPolicy Bypass -File C:\wa\win-ssh-temp.ps1 -Port 2222 -LifeMinutes 30" /sc once /st 00:00 /ru SYSTEM /rl highest /f
   schtasks /run /tn wa-ssh
   del /q C:\ProgramData\win-ssh.log
   type C:\ProgramData\win-ssh.log
@@ -180,7 +192,7 @@ Notes that cost time if ignored:
 
   It runs as SYSTEM, which is fine: the key still lands in
   `administrators_authorized_keys`, and the port/username are known from
-  `win-access`, so the `READY` banner is only a convenience.
+  `win-exec`, so the `READY` banner is only a convenience.
 - The firewall rule is scoped to `LocalSubnet` on purpose. A client on another
   VLAN gets "connection timed out during banner exchange" - rerun with
   `-RemoteAddress 10.0.0.0/8` (or `Any` on a trusted network).
@@ -189,7 +201,7 @@ Notes that cost time if ignored:
 - Tenant/short-lived VMs often have a wrong clock; the lifetime timer only
   decides how long the session lives, not whether keys match, so it is harmless.
 
-## Protocol (win-access)
+## Protocol (win-exec)
 
 ```
 client: AUTH <token>                server: OK <host> <os>   |  DENY
@@ -213,7 +225,7 @@ on a terminating error, -1 when killed by the timeout).
 - `-Life <minutes>` closes the listener by itself; `0` means until `Ctrl+C`.
 - Plaintext on the LAN, the 8-digit token is the only auth, and 8 digits is
   bruteforceable by a determined LAN peer - stop the listener when done, pass a
-  longer `-Token` on untrusted networks, or hand over to `win-ssh`, which only
+  longer `-Token` on untrusted networks, or hand over to `win-ssh-temp`, which only
   accepts key authentication.
 
 ## Troubleshooting
@@ -228,8 +240,8 @@ on a terminating error, -1 when killed by the timeout).
 | `iwr` from Linux port:8099 never connects | `ufw` drop, not a Windows problem - `sudo ufw status`, use an allowed port |
 | ssh connects, then "timed out during banner exchange" | the inbound rule is `LocalSubnet` and the client sits in another subnet, or the rule was never created (not elevated) |
 | sshd is listening but `ssh` says `Permission denied (publickey)` | key not in `administrators_authorized_keys`, wrong ACL, or the user is not an administrator |
-| `win-ssh` dies when the starting connection closes | it was started inside an SSH session job; start it from the console or via `schtasks` |
-| `win-ssh` says "no built-in sshd.exe ... no OpenSSH-Win64.zip" | put the zip next to the script (stripped images have no OpenSSH) |
+| `win-ssh-temp` dies when the starting connection closes | it was started inside an SSH session job; start it from the console or via `schtasks` |
+| `win-ssh-temp` says "no built-in sshd.exe ... no OpenSSH-Win64.zip" | put the zip next to the script (stripped images have no OpenSSH) |
 | `scp` slower than expected | check the link (`iperf3`), not the script - 90-100 MB/s is what a 1 Gbit LAN gives |
 | output cut at 400k chars | narrow it down on the Windows side (`-Tail 200`, `Select -Last 50`) |
 | command timed out | raise `-Timeout`/send `TIMEOUT 900`, or split the work |
@@ -246,7 +258,7 @@ Both scripts clean up after themselves, but a hard kill (closed console, killed
 process) skips it. Verify on Windows:
 
 ```powershell
-Get-NetFirewallRule -Group wa-access,wa-ssh -ErrorAction SilentlyContinue | ft DisplayName,Enabled
+Get-NetFirewallRule -Group win-exec,wa-ssh -ErrorAction SilentlyContinue | ft DisplayName,Enabled
 Get-Content C:\ProgramData\ssh\administrators_authorized_keys -ErrorAction SilentlyContinue
 Test-Path C:\ProgramData\wa-ssh, C:\ProgramData\win-ssh.log
 ```
@@ -254,14 +266,51 @@ Test-Path C:\ProgramData\wa-ssh, C:\ProgramData\win-ssh.log
 A re-run of either script purges its own leftovers first. Delete copied `.ps1`
 files when they were one-off.
 
-## Alternative: permanent OpenSSH
+## Permanent OpenSSH (win-sshd-install.ps1)
 
-Only when the box is admin and the shell should survive reboots:
+For a fresh Windows box with **no access channel yet** - the operator at the
+console only types (or copies from the browser) one short line; no key is
+typed or pasted, and there is no RDP/shell to ride in on:
 
 ```powershell
-Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
-Set-Service sshd -StartupType Automatic; Start-Service sshd
-New-NetFirewallRule -Name sshd -DisplayName 'OpenSSH Server' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22
-# key auth: append the Linux public key to
-#   C:\ProgramData\ssh\administrators_authorized_keys   (admin)  |  %USERPROFILE%\.ssh\authorized_keys
+irm https://mehdichamani.github.io/dotfiles/win-sshd-install.ps1 | iex
+```
+
+The script self-elevates via UAC (click Yes), then installs and verifies
+everything itself, idempotently:
+
+- removes the built-in OpenSSH capabilities and installs
+  `Microsoft.OpenSSH.Preview` 10.4 via winget (ML-KEM PQ kex; the built-in
+  capability is 8/9 and has none - do **not** use `Add-WindowsCapability`)
+- installs PowerShell 7.6.11 MSI (SHA256 checked, downloaded in parallel
+  with winget) and sets it as `HKLM\SOFTWARE\OpenSSH\DefaultShell`
+- downloads `win-sshd-install.pub` from this repo, checks its SHA256 fingerprint
+  against the pin inside the script (mismatch = abort), and installs it into
+  the logged-in user's `.ssh\authorized_keys` (SYSTEM+user ACL). The file is
+  a **public** key - publishing it is safe; the private key never leaves
+  Linux. Deleting it from GitHub does not revoke installed copies
+- `sshd_config`: global password auth on by default (recovery path), the
+  `Match administrators` block commented out so the user's own
+  `authorized_keys` is read; `-OnlyKey` turns both password methods off,
+  `-NoKey` installs no key, `-PubKeyFile` uses a local key file instead
+- service `Automatic`, Private-profile firewall rule for port 22, one
+  restart, `sshd -T` check, then a READY banner with address/user/port -
+  have the operator read those numbers back over your normal channel
+
+Verify from Linux: `ssh <user>@<ip>` (key auth, no password prompt) and
+`ssh -vv <user>@<ip> 2>&1 | grep 'kex: algorithm'` →
+`mlkem768x25519-sha256`. Log on Windows: `C:\ProgramData\win-sshd.log`.
+
+Two-stage fallback - only if the one-liner misbehaves on that box (UAC
+relaunch from a scriptblock, no `$PSScriptRoot`, opaque errors). Stage 1
+fetches the files (no admin), stage 2 runs the file elevated:
+
+```powershell
+# stage 1, any PowerShell window:
+$d = 'C:\wa'; New-Item -ItemType Directory $d -Force | Out-Null
+iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.ps1 -OutFile "$d\win-sshd-install.ps1"
+iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.pub -OutFile "$d\win-sshd-install.pub"
+Unblock-File "$d\win-sshd-install.ps1"
+# stage 2, admin terminal (the script also self-elevates from here):
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\wa\win-sshd-install.ps1 -PubKeyFile C:\wa\win-sshd-install.pub
 ```

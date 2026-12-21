@@ -1,6 +1,6 @@
 #Requires -Version 5.1
 <#
-  win-access.ps1
+  win-exec.ps1
 
   Temporary remote command access for Windows over the local network.
   Starts a tiny line-based TCP server that executes PowerShell commands for a
@@ -8,7 +8,7 @@
   OpenSSH, no admin rights required (admin is only used to add a firewall rule).
 
   Run:
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\win-access.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\win-exec.ps1
 
   Options:
     -Port 2222      TCP port (a free one is picked if busy)
@@ -19,7 +19,7 @@
 
   Stop with Ctrl+C. The inbound firewall rule is removed on exit, and rules
   left behind by a crashed run are purged on the next start (they all carry
-  the group name "win-access").
+  the group name "win-exec").
 #>
 [CmdletBinding()]
 param(
@@ -28,7 +28,7 @@ param(
   [int]$Timeout = 300,
   [int]$Life = 0,
   [int]$Idle = 120,
-  [string]$Group = 'win-access'
+  [string]$Group = 'win-exec'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -147,16 +147,16 @@ function Invoke-Remote {
         $code = 0
       }
     }
-  } catch { $text = "win-access: could not read result: $($_.Exception.Message)" }
+  } catch { $text = "win-exec: could not read result: $($_.Exception.Message)" }
   finally { try { Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue } catch { } }
 
   try { if (-not $so.IsCompleted) { [void]$so.Wait(1000) } ; $extra = $so.Result } catch { $extra = '' }
   try { $errText = $se.Result } catch { $errText = '' }
-  if ($timedOut) { $text += "`n[win-access] command killed after $TimeoutSec s" }
+  if ($timedOut) { $text += "`n[win-exec] command killed after $TimeoutSec s" }
   if ($extra) { $text += "`n" + $extra }
   if ($errText) { $text += "`n" + $errText }
   if ($text.Length -gt $MaxChars) {
-    $text = $text.Substring(0, $MaxChars) + "`n[win-access] output truncated at $MaxChars chars"
+    $text = $text.Substring(0, $MaxChars) + "`n[win-exec] output truncated at $MaxChars chars"
   }
   return [pscustomobject]@{ Code = $code; Text = $text; TimedOut = $timedOut }
 }
@@ -190,7 +190,7 @@ try {
 if (-not $Token) { $Token = New-Token }
 if (-not (Test-PortFree $Port)) { $Port = Get-FreePort $Port }
 
-$RuleName = "win-access-temp-$Port"
+$RuleName = "win-exec-temp-$Port"
 $ruleAdded = $false
 $fwMode = 'none'
 
@@ -254,7 +254,7 @@ if ($Life -gt 0) { $deadline = (Get-Date).AddMinutes($Life) }
 
 Write-Host ''
 Write-Host '==============================================================' -ForegroundColor Cyan
-Write-Host ' win-access: temporary remote command access' -ForegroundColor Cyan
+Write-Host ' win-exec: temporary remote command access' -ForegroundColor Cyan
 Write-Host '==============================================================' -ForegroundColor Cyan
 Write-Host (' computer   : ' + $env:COMPUTERNAME + '  (user: ' + $env:USERNAME + ')')
 Write-Host (' elevation  : ' + $(if ($isAdmin) { 'admin (firewall rule handled)' } else { 'user (no firewall rule)' }))
@@ -271,7 +271,7 @@ if (-not $isAdmin) {
   Write-Host ' NOTE: not running as Administrator.' -ForegroundColor Yellow
   Write-Host ' If the first connection is refused, Windows Firewall is blocking it.' -ForegroundColor Yellow
   Write-Host ' Fix: close this, right-click PowerShell -> Run as administrator, run it again.' -ForegroundColor Yellow
-  Write-Host '      (or in an admin prompt: New-NetFirewallRule -DisplayName win-access-temp' -ForegroundColor Yellow
+  Write-Host '      (or in an admin prompt: New-NetFirewallRule -DisplayName win-exec-temp' -ForegroundColor Yellow
   Write-Host ('       -Direction Inbound -Action Allow -Protocol TCP -LocalPort ' + $Port) -ForegroundColor Yellow
 } elseif ($ruleAdded) {
   Write-Host (' firewall   : inbound TCP ' + $Port + ' opened via ' + $fwMode + ' (removed on exit)')
@@ -389,5 +389,5 @@ try {
   # Only our own rule here; leftovers from crashed runs were purged at startup.
   if ($ruleAdded) { try { Remove-WaRule -Name $RuleName } catch { } }
   Write-Host ''
-  Write-Host 'win-access stopped.'
+  Write-Host 'win-exec stopped.'
 }

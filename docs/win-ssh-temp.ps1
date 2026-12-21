@@ -1,9 +1,9 @@
 #Requires -Version 5.1
 <#
-  win-ssh.ps1 - temporary OpenSSH server on a Windows box
+  win-ssh-temp.ps1 - temporary OpenSSH server on a Windows box
                 (no install, no service, nothing permanent)
 
-  Companion to win-access.ps1. win-access gives a slow command channel for the
+  Companion to win-exec.ps1. win-exec gives a slow command channel for the
   first minute; this hands over to real SSH when data has to move: scp/sftp,
   ssh tunnels, or an interactive shell (measured 90-100 MB/s on a 1 Gbit LAN
   against 1-5 MB/s over the base64 channel).
@@ -20,11 +20,15 @@
        restores the shell and deletes the extracted binaries
 
   Usage (run it in a normal elevated console, leave the window open):
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\win-ssh.ps1 -Port 2222 -LifeMinutes 30
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\win-ssh-temp.ps1 -Port 2222 -LifeMinutes 30
+
+  Or from memory (no file needed next to it; the key is a parameter):
+    & ([scriptblock]::Create((irm 'https://mehdichamani.github.io/dotfiles/win-ssh-temp.ps1'))) -PubKey 'ssh-ed25519 AAAA... wa-session' -Port 2222 -LifeMinutes 30
 
   Options:
     -Port 2222              inbound TCP port
     -LifeMinutes 30         auto stop; 0 disables the timer (Ctrl+C still works)
+    -PubKey <line>          the session public key as a single line (iex mode)
     -PubKeyFile <path>      default: session.pub next to this script
     -RemoteAddress <cidr>   default LocalSubnet; use Any or 10.0.0.0/8 when the
                             client is on another subnet (otherwise it is blocked)
@@ -49,6 +53,7 @@
 param(
   [int]$Port = 2222,
   [int]$LifeMinutes = 30,
+  [string]$PubKey = '',
   [string]$PubKeyFile,
   [string]$LogFile,
   [string]$Group = 'wa-ssh',
@@ -57,8 +62,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
 if (-not $LogFile)    { $LogFile    = Join-Path $env:ProgramData 'win-ssh.log' }
-if (-not $PubKeyFile) { $PubKeyFile = Join-Path $PSScriptRoot 'session.pub' }
+# $PSScriptRoot is empty when the script runs from a scriptblock (irm | iex)
+$scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Join-Path $env:ProgramData 'wa-ssh-incoming' }
+if (-not $PubKeyFile -and -not $PubKey) { $PubKeyFile = Join-Path $scriptDir 'session.pub' }
 
 function Log([string]$m) {
   $line = '[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $m
@@ -72,6 +80,11 @@ function Test-Admin {
     return (New-Object Security.Principal.WindowsPrincipal($id)).IsInRole(
       [Security.Principal.WindowsBuiltInRole]::Administrator)
   } catch { return $false }
+}
+function Test-KeyLine([string]$line) {
+  # one public-key line only; a private key or multi-line blob never passes
+  if ($line -match 'PRIVATE KEY') { return $false }
+  return ($line.Trim() -match '^(ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-rsa)\s+[A-Za-z0-9+/]+={0,2}(\s+.*)?$')
 }
 
 $sessionTag = 'wa-session'
@@ -88,7 +101,7 @@ $mutex      = $null
 $ownsMutex  = $false
 
 try {
-  Log ("win-ssh start: host={0} user={1} port={2} life={3}m" -f $env:COMPUTERNAME, $env:USERNAME, $Port, $LifeMinutes)
+  Log ("win-ssh-temp start: host={0} user={1} port={2} life={3}m" -f $env:COMPUTERNAME, $env:USERNAME, $Port, $LifeMinutes)
 
   if (-not (Test-Admin)) { Log 'FATAL not elevated - right click PowerShell, Run as administrator'; exit 2 }
   Log 'elevated: yes'
@@ -100,20 +113,36 @@ try {
   } catch { $ownsMutex = $true }
   if (-not $ownsMutex) { Log 'another instance is already running, nothing to do'; exit 0 }
 
+  # a permanent install (win-sshd-install) can coexist on its own port, but
+  # say so out loud - this session still owns the DefaultShell until it ends
+  $permExe = Join-Path $env:ProgramFiles 'OpenSSH\sshd.exe'
+  $permSvc = Get-Service sshd -ErrorAction SilentlyContinue
+  if ((Test-Path $permExe) -or $permSvc) {
+    Log "WARNING a permanent OpenSSH install seems present ($permExe, service sshd) - this temp session runs separately on port $Port and restores the previous DefaultShell on exit"
+  }
+
   # ---------------------------------------------------------------- binaries --
   $builtin = Join-Path $env:SystemRoot 'System32\OpenSSH\sshd.exe'
   if (Test-Path $builtin) {
     $bin = Split-Path $builtin
     Log "sshd: built-in ($builtin)"
   } else {
-    $zip = Join-Path $PSScriptRoot 'OpenSSH-Win64.zip'
-    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $zip = Join-Path $scriptDir 'OpenSSH-Win64.zip'
+    if (-not (Test-Path $dir))       { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    if (-not (Test-Path $scriptDir)) { New-Item -ItemType Directory -Path $scriptDir -Force | Out-Null }
     $bin = $dir
     $portable = $true
     $already = Test-Path (Join-Path $dir 'sshd.exe')
     if (-not $already -and -not (Test-Path $zip)) {
-      Log 'FATAL no built-in sshd.exe, no extracted copy, and no OpenSSH-Win64.zip next to the script'
-      exit 3
+      # iex mode (or a plain file run): fetch the portable zip ourselves
+      $zipUrl = 'https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-Win64.zip'
+      Log "no local OpenSSH-Win64.zip; downloading $zipUrl"
+      try {
+        Invoke-WebRequest -UseBasicParsing -Uri $zipUrl -OutFile $zip
+      } catch {
+        Log "FATAL no built-in sshd.exe, no extracted copy, download failed: $($_.Exception.Message)"
+        exit 3
+      }
     }
     if (-not $already) {
       Log "extracting $zip -> $dir"
@@ -147,6 +176,11 @@ try {
     if ($LASTEXITCODE) { throw "ssh-keygen failed with $LASTEXITCODE" }
   }
   Log 'host key: ok'
+  $hostFp = ''
+  try {
+    $kgOut = (& $keygen -lf $hostKey 2>$null | Out-String)
+    if ($kgOut -match 'SHA256:[A-Za-z0-9+/=]+') { $hostFp = $Matches[0] }
+  } catch { }
 
   # ------------------------------------------------------------------ config --
   $conf = @"
@@ -169,10 +203,21 @@ LogLevel VERBOSE
   if (-not (Test-Path $sshDir)) { New-Item -ItemType Directory -Path $sshDir -Force | Out-Null }
   if (-not (Test-Path $ak))     { New-Item -ItemType File -Path $ak -Force | Out-Null }
 
-  if (-not (Test-Path $PubKeyFile)) { Log "FATAL public key file missing: $PubKeyFile"; exit 3 }
-  $raw = (Get-Content -LiteralPath $PubKeyFile -Raw).Trim()
-  if (-not $raw) { Log "FATAL public key file is empty: $PubKeyFile"; exit 3 }
-  $keyLine = (($raw -replace "`r?`n", ' ') -replace '\s+', ' ') + ' ' + $sessionTag
+  $raw = $null
+  if ($PubKey) {
+    $raw = $PubKey.Trim()
+    Log 'authorized_keys: session key from -PubKey parameter'
+  } else {
+    if (-not (Test-Path $PubKeyFile)) { Log "FATAL public key file missing: $PubKeyFile"; exit 3 }
+    $raw = (Get-Content -LiteralPath $PubKeyFile -Raw).Trim()
+  }
+  if (-not $raw) { Log 'FATAL public key is empty'; exit 3 }
+  $candidate = (($raw -replace "`r?`n", ' ') -replace '\s+', ' ').Trim()
+  if (-not (Test-KeyLine $candidate)) {
+    Log 'FATAL not a valid single-line public key (refusing to install it) - pass one ssh-ed25519/ecdsa/rsa public-key line via -PubKey or session.pub'
+    exit 3
+  }
+  $keyLine = $candidate + ' ' + $sessionTag
 
   $lines = @()
   if (Test-Path $ak) { $lines = @(Get-Content -LiteralPath $ak | Where-Object { $_ -notmatch 'wa-session' }) }
@@ -281,6 +326,13 @@ LogLevel VERBOSE
 
   Log ("READY ip={0} port={1} user={2} key=wa-session" -f ($ips -join ','), $Port, $env:USERNAME)
   Log ("connect: ssh -i <session key> -p {0} {1}@{2}" -f $Port, $env:USERNAME, ($ips -join '|'))
+  if ($hostFp) { Log "host key fingerprint: $hostFp" }
+  Log 'ssh_config entry for Linux (Host wintemp):'
+  Log '    HostName ' + $ips[0]
+  Log "    Port $Port"
+  Log "    User $env:USERNAME"
+  Log '    IdentityFile /tmp/wa-session'
+  Log '    StrictHostKeyChecking accept-new'
 
   # ---------------------------------------------------------------- watchdog --
   if ($LifeMinutes -gt 0) {
