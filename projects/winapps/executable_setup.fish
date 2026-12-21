@@ -787,7 +787,10 @@ finally:
         return 1
     end
 
-    set -l rdp_args /v:127.0.0.1:3390 /u:"$user" /sec:nla /cert:tofu /dynamic-resolution /sound /microphone +clipboard
+    # Disposable VM gets a brand-new self-signed RDP certificate on every
+    # reset, and the forward is loopback-only: ignore cert changes here
+    # (the permanent VM keeps /cert:tofu in vm_rdp).
+    set -l rdp_args /v:127.0.0.1:3390 /u:"$user" /sec:nla /cert:ignore /dynamic-resolution /sound /microphone +clipboard
     mkdir -p "$LOG_DIR"
     if $rdp_bin /help 2>/dev/null | string match -q '*from-stdin*'
         printf '%s\n' "$pass" | nohup $rdp_bin $rdp_args /from-stdin:force >>"$LOG_DIR/xfreerdp-temp.log" 2>&1 &
