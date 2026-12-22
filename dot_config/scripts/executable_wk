@@ -8,14 +8,15 @@
 # work
 #   LAN      -> L2 WoL + MikroTik routers -> unlock through `work-unlock`
 #   remote   -> MikroTik WAN routers -> WAN probe -> unlock via port-forward
-# winserver3 (Windows Server 2025, no initramfs unlock)
+# it2 (Windows 11 Pro روی 192.168.1.90، no initramfs unlock)
+#   HOST SCOPE: it2 is a separate Windows host, not the Linux work PC - wk work != wk it2.
 #   LAN      -> L2 WoL + mastermind router -> wait for port 22
 #   remote   -> mastermind WAN router only (no SSH probe across the WAN)
 #
 # Stage detection is banner-based: an open port 22456 is not enough, because
 # the initramfs (tinyssh) and the booted OS (OpenSSH) share it.
 #
-# Supports: home | work | winserver3
+# Supports: home | work | it2
 # ==============================================================================
 
 set -uo pipefail
@@ -39,7 +40,7 @@ TARGET=""
 AUTO_UNLOCK=true
 
 usage() {
-    echo -e "${BOLD}${CYAN}Usage:${RESET} wk ${YELLOW}<home | work | winserver3>${RESET} ${GRAY}[--auto | -a | --manual | -m]${RESET}"
+    echo -e "${BOLD}${CYAN}Usage:${RESET} wk ${YELLOW}<home | work | it2>${RESET} ${GRAY}[--auto | -a | --manual | -m]${RESET}"
 }
 
 for arg in "$@"; do
@@ -50,7 +51,7 @@ for arg in "$@"; do
         -a|--auto|--desktop)
             AUTO_UNLOCK=true
             ;;
-        home|work|winserver3)
+        home|work|it2)
             TARGET="$arg"
             ;;
         *)
@@ -116,18 +117,18 @@ elif [[ "$TARGET" == "work" ]]; then
     HOME_MODEM_WG_IP=""
     UNLOCK_HOST_WG=""
 else
-    TARGET_LABEL="Windows Server 3"
+    TARGET_LABEL="Windows it2"
     TARGET_MAC="18:60:24:ec:08:c7"
     LAN_PREFIX="192.168.1."
-    LAN_IP="192.168.1.60"
+    LAN_IP="192.168.1.90"
     BROADCAST_IP="192.168.1.255"
     OS_ROUTES=()
     REMOTE_ROUTES=()
     # The server sits on the mastermind LAN bridge; WAN router is the remote path.
     WAKE_ROUTERS=("mastermind-mikrotik-router" "mastermind-wan-mikrotik-router")
-    WIN_SSH_PORT="22"
-    WIN_WAKE_ACTION="wake-winserver3"
-    WIN_READY_TIMEOUT="${WIN_READY_TIMEOUT:-180}"
+    IT2_SSH_PORT="22"
+    WAKE_ROUTER_CMD="/tool wol mac=18:60:24:EC:08:C7 interface=bridge-LAN"
+    IT2_READY_TIMEOUT="${IT2_READY_TIMEOUT:-180}"
 
     # Windows Server has no early-boot unlock stage.
     UNLOCK_KEY_ID=""
@@ -784,22 +785,22 @@ work_flow() {
 }
 
 # ==============================================================================
-# Windows Server flow (no initramfs unlock: WoL + wait for sshd)
+# Windows it2 flow (no initramfs unlock: WoL + wait for sshd)
 # ==============================================================================
 
-WIN_STATE="OFFLINE"
-WIN_IP=""
+IT2_STATE="OFFLINE"
+IT2_IP=""
 
-winserver_detect() {
-    WIN_STATE="OFFLINE"
-    WIN_IP=""
-    if [[ -n "$(probe_tcp_port "$WIN_SSH_PORT" "$LAN_IP")" ]]; then
-        WIN_STATE="ONLINE"
-        WIN_IP="$LAN_IP"
+it2_detect() {
+    IT2_STATE="OFFLINE"
+    IT2_IP=""
+    if [[ -n "$(probe_tcp_port "$IT2_SSH_PORT" "$LAN_IP")" ]]; then
+        IT2_STATE="ONLINE"
+        IT2_IP="$LAN_IP"
     fi
 }
 
-winserver_flow() {
+it2_flow() {
     local mode router_ok=0 node limit elapsed start
     local spinner=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
 
@@ -812,11 +813,11 @@ winserver_flow() {
     fi
 
     echo -ne "${GRAY}[*] Checking ${TARGET_LABEL} state... ${RESET}"
-    winserver_detect
-    if [[ "$WIN_STATE" == "ONLINE" ]]; then
-        echo -e "${GREEN}${BOLD}ONLINE${RESET} ${GRAY}(${WIN_IP})${RESET}"
+    it2_detect
+    if [[ "$IT2_STATE" == "ONLINE" ]]; then
+        echo -e "${GREEN}${BOLD}ONLINE${RESET} ${GRAY}(${IT2_IP})${RESET}"
         log_ok "Server is up and sshd answers."
-        log_info "To connect: s winserver3"
+        log_info "To connect: s it2"
         exit 0
     fi
     echo -e "${YELLOW}OFFLINE${RESET}"
@@ -829,8 +830,8 @@ winserver_flow() {
     fi
 
     for node in "${WAKE_ROUTERS[@]}"; do
-        log_step "wake via ${node}"
-        if run_s "$node" "$WIN_WAKE_ACTION" >/dev/null 2>&1; then
+        log_step "wake via ${node} (direct ssh)"
+        if ssh_run "$node" "$WAKE_ROUTER_CMD" >/dev/null 2>&1; then
             router_ok=1
         fi
     done
@@ -846,13 +847,13 @@ winserver_flow() {
 
     if [[ "$mode" == "remote" ]]; then
         log_info "Wake packet sent over the WAN. sshd on ${LAN_IP} is not reachable from here,"
-        log_info "so reachability cannot be verified remotely. Give it 1-2 minutes, then: s winserver3"
+        log_info "so reachability cannot be verified remotely. Give it 1-2 minutes, then: s it2"
         exit 0
     fi
 
     # --- wait ---------------------------------------------------------------
-    limit="$WIN_READY_TIMEOUT"
-    echo -e "\n${BOLD}[2/2] Waiting for SSH (port ${WIN_SSH_PORT})...${RESET}"
+    limit="$IT2_READY_TIMEOUT"
+    echo -e "\n${BOLD}[2/2] Waiting for SSH (port ${IT2_SSH_PORT})...${RESET}"
     start=$(date +%s)
     while true; do
         elapsed=$(( $(date +%s) - start ))
@@ -860,18 +861,18 @@ winserver_flow() {
             break
         fi
         echo -ne "\r  ${CYAN}${spinner[$((elapsed % 10))]}${RESET} Waiting... [${elapsed}s] "
-        winserver_detect
-        if [[ "$WIN_STATE" == "ONLINE" ]]; then
+        it2_detect
+        if [[ "$IT2_STATE" == "ONLINE" ]]; then
             echo ""
             log_ok "Server is up (${elapsed}s)."
-            log_info "To connect: s winserver3"
+            log_info "To connect: s it2"
             exit 0
         fi
         sleep 2
     done
 
     echo ""
-    log_err "Server did not answer on port ${WIN_SSH_PORT} within ${limit}s."
+    log_err "Server did not answer on port ${IT2_SSH_PORT} within ${limit}s."
     if [[ "$mode" == "remote" ]]; then
         log_info "Remote wake needs the mastermind WAN router; the SSH probe still targets the LAN IP."
     fi
@@ -890,7 +891,7 @@ echo -e "${GRAY}Target Host:${RESET} ${TARGET_LABEL} (${BOLD}${TARGET_MAC}${RESE
 
 case "$TARGET" in
     home)        home_flow ;;
-    winserver3)  winserver_flow ;;
+    it2)           it2_flow ;;
     *)           work_flow ;;
 esac
 

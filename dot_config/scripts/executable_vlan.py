@@ -2,6 +2,8 @@
 """
 Multi-VLAN Cisco Trunk and vNIC Manager for Linux (NetworkManager).
 Mirrors the functionality of Documents/PowerShell/Functions/vlan.ps1.
+HOST SCOPE: Linux work host only (eno1). Separate from the Windows host it2 (vlan.ps1) -
+do not mix VLAN MACs or DHCP reservations between the two systems.
 
 Manages 802.1Q VLAN sub-interfaces on eno1 with predefined MAC addresses,
 DHCP reservations, and internet route metric prioritization:
