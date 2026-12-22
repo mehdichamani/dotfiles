@@ -4,7 +4,7 @@
 # ==============================================================================
 
 set SCRIPT_DIR (path resolve (dirname (status filename)))
-set SECRETS_FILE "$HOME/.ssh/secrets/winapps.env"
+set SECRETS_FILE "$SCRIPT_DIR/.env"
 set ENV_FILE "$SCRIPT_DIR/.env"
 set DAEMON_SCRIPT "$SCRIPT_DIR/winapps_daemon.py"
 set CMD_SOCK "$HOME/.config/winapps/daemon.sock"
@@ -16,7 +16,7 @@ set STATE_FILE "$STATE_DIR/state.json"
 set LOG_DIR "$HOME/.local/state/winapps"
 set ICON_FILE "$SCRIPT_DIR/winapps.png"
 set SYSTEMD_UNIT "$HOME/.config/systemd/user/winapps-idle.service"
-set TEMP_SECRETS_FILE "$HOME/.ssh/secrets/winapps-temp.env"
+set TEMP_SECRETS_FILE "$SCRIPT_DIR/temp.env"
 set TEMP_COMPOSE_FILE "$SCRIPT_DIR/compose.temp.yml"
 set TEMP_CONTAINER "WinAppsTemp"
 set TEMP_SHARED_DIR "$HOME/WinAppsTemp-Shared"
@@ -43,9 +43,10 @@ load_local_env
 
 # --- First-run local configuration -------------------------------------------
 # Machine-local paths and passwords are NEVER stored in chezmoi/git: paths go
-# to the local (ignored) .env next to this script, passwords are generated
-# randomly per machine into ~/.ssh/secrets/*.env (mode 600). On a new machine
-# the wizard simply asks again; nothing needs to be synced.
+# to the local (ignored) .env next to this script, and passwords are generated
+# randomly per machine into that same .env (permanent VM) and temp.env
+# (disposable VM), mode 600. On a new machine the wizard simply asks again;
+# nothing needs to be synced - keep them out of sm/chezmoi on purpose.
 
 function _ask_validated_path
     # $argv[1]=label $argv[2]=current value (Enter accepts) $argv[3]=file|dir
@@ -113,7 +114,21 @@ end
 
 function _write_local_env
     # $argv[1]=main ISO $argv[2]=temp ISO $argv[3]=programs dir $argv[4]=username
+    # .env also carries the permanent VM's USERNAME/PASSWORD (SECRETS_FILE is
+    # the same file): preserve them across a rewrite of the path entries.
+    set -l keep_user ""
+    set -l keep_pass ""
+    if test -f "$ENV_FILE"
+        set keep_user (grep '^USERNAME=' "$ENV_FILE" 2>/dev/null | cut -d= -f2-)
+        set keep_pass (grep '^PASSWORD=' "$ENV_FILE" 2>/dev/null | cut -d= -f2-)
+    end
     printf "WINAPPS_ISO_PATH=%s\nWINAPPS_TEMP_ISO_PATH=%s\nWINAPPS_PROGRAMS_DIR=%s\nWINAPPS_USERNAME=%s\n" $argv[1] $argv[2] $argv[3] $argv[4] >"$ENV_FILE"
+    if test -n "$keep_user"
+        printf "USERNAME=%s\n" "$keep_user" >>"$ENV_FILE"
+    end
+    if test -n "$keep_pass"
+        printf "PASSWORD=%s\n" "$keep_pass" >>"$ENV_FILE"
+    end
     chmod 600 "$ENV_FILE"
     load_local_env
 end
@@ -153,7 +168,7 @@ function init_env
     check_secrets
     check_secrets_temp
     _log_success "Local configuration written to $ENV_FILE (kept outside chezmoi/git)."
-    _log_success "Secrets are stored per-machine under ~/.ssh/secrets/ (mode 600); passwords were generated randomly where missing and are never printed."
+    _log_success "Secrets are stored per-machine in .env / temp.env in this folder (mode 600); passwords were generated randomly where missing and are never printed."
 end
 
 function ensure_local_env
@@ -201,17 +216,33 @@ end
 # 2. Check/create secrets (per-machine, random, never in repo, never printed)
 function ensure_secret_file
     # $argv[1]=secret file $argv[2]=username (empty falls back to $USER)
+    # The file may already exist without the secret keys (the shared .env
+    # with path entries): append only what is missing, never rewrite others.
     set -l file $argv[1]
     set -l uname $argv[2]
     test -z "$uname"; and set uname "$USER"
-    if not test -f "$file"
-        _log_warn "Secret file not found; generating a random password: $file"
-        mkdir -p (dirname "$file")
-        set -l generated_pwd (python3 -c "import secrets, string; print(''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8)))")
-        printf "USERNAME=%s\nPASSWORD=%s\n" "$uname" "$generated_pwd" >"$file"
-        chmod 600 "$file"
-        _log_success "Secret file created with a random password: $file"
+    set -l have_user ""
+    set -l have_pass ""
+    if test -f "$file"
+        set have_user (grep '^USERNAME=' "$file" 2>/dev/null | cut -d= -f2-)
+        set have_pass (grep '^PASSWORD=' "$file" 2>/dev/null | cut -d= -f2-)
     end
+    if test -n "$have_user"; and test -n "$have_pass"
+        return 0
+    end
+    _log_warn "Secret entries missing in $file; generating a random password"
+    if not test -f "$file"
+        mkdir -p (dirname "$file")
+    end
+    if test -z "$have_user"
+        printf "USERNAME=%s\n" "$uname" >>"$file"
+    end
+    if test -z "$have_pass"
+        set -l generated_pwd (python3 -c "import secrets, string; print(''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8)))")
+        printf "PASSWORD=%s\n" "$generated_pwd" >>"$file"
+    end
+    chmod 600 "$file"
+    _log_success "Secret entries ensured in $file (mode 600)"
 end
 
 function check_secrets

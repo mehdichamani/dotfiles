@@ -11,7 +11,7 @@ services:
     image: ghcr.io/dockur/windows:latest
     container_name: WinAppsTemp
     env_file:
-      - ${HOME}/.ssh/secrets/winapps-temp.env
+      - ./temp.env
     environment:
       VERSION: "core11"
       RAM_SIZE: "6G"
@@ -23,6 +23,8 @@ services:
       - "127.0.0.1:3390:3389/tcp"
       - "127.0.0.1:3390:3389/udp"
       - "127.0.0.1:2222:22/tcp"
+      - "127.0.0.1:2233:2233/tcp"
+      - "127.0.0.1:2224:2222/tcp"
     cap_add:
       - NET_ADMIN
     devices:
