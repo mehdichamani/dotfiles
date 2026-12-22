@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Deskflow network switcher (deskflow-net)
+#
+# Moves the Deskflow pair between the networks this desk sees (client = it2):
+#   500 -> Linux 192.168.1.100  (eno1)      + it2      192.168.1.90
+#   400 -> Linux 172.20.0.100   (eno1.400)  + it2-400  172.20.0.90
+#   100 -> Linux 172.30.39.126  (eno1.100)  + it2-100  172.30.39.129
+#
+# Both sides must sit on the same subnet, so a switch rewrites:
+#   - Linux  : interface= in ~/.config/Deskflow/Deskflow.conf   (then restarts the user unit)
+#   - Windows: remoteHost= in the client INI                    (then restarts the Deskflow service)
+#
+# Nothing is written until both the local IP and the Windows host validate, so
+# a mistaken switch on the wrong VLAN leaves the working config untouched.
+#
+# Usage: deskflow-net {500|400|100|auto|status}
+# ==============================================================================
+
+set -uo pipefail
+
+LINUX_CONF="${LINUX_CONF:-$HOME/.config/Deskflow/Deskflow.conf}"
+SERVER_UNIT="${SERVER_UNIT:-deskflow-server}"
+WIN_CONF="${WIN_CONF:-C:/Users/Admin/AppData/Roaming/Deskflow/Deskflow.conf}"
+WIN_SERVICE="${WIN_SERVICE:-Deskflow}"
+PORT="${PORT:-24800}"
+WAIT_TIMEOUT="${WAIT_TIMEOUT:-15}"
+
+BOLD="\033[1m"
+RESET="\033[0m"
+GREEN="\033[38;5;48m"
+RED="\033[38;5;196m"
+YELLOW="\033[38;5;220m"
+CYAN="\033[38;5;51m"
+GRAY="\033[38;5;245m"
+
+if [[ -t 1 ]]; then
+  C_BOLD=$BOLD; C_RESET=$RESET; C_GREEN=$GREEN; C_RED=$RED
+  C_YELLOW=$YELLOW; C_CYAN=$CYAN; C_GRAY=$GRAY
+else
+  C_BOLD=""; C_RESET=""; C_GREEN=""; C_RED=""; C_YELLOW=""; C_CYAN=""; C_GRAY=""
+fi
+
+ok()   { echo -e "${C_GREEN}✔${C_RESET} $*"; }
+warn() { echo -e "${C_YELLOW}!${C_RESET} $*"; }
+die()  { echo -e "${C_RED}✘${C_RESET} $*" >&2; exit 1; }
+info() { echo -e "${C_CYAN}→${C_RESET} $*"; }
+dim()  { echo -e "${C_GRAY}$*${C_RESET}"; }
+
+# ------------------------------------------------------------------ profiles --
+# key | label | linux ip | iface | ssh host | windows ip
+PROFILES=(
+  "500|VLAN 500 (main LAN)|192.168.1.100|eno1|it2|192.168.1.90"
+  "400|VLAN 400 (trunk .400)|172.20.0.100|eno1.400|it2-400|172.20.0.90"
+  "100|VLAN 100|172.30.39.126|eno1.100|it2-100|172.30.39.129"
+)
+
+profile_get() { # $1=key -> sets P_LABEL P_LINUX_IP P_IFACE P_WIN_HOST P_WIN_IP
+  local row
+  for row in "${PROFILES[@]}"; do
+    IFS='|' read -r key label lip iface whost wip <<<"$row"
+    if [[ "$key" == "$1" ]]; then
+      P_KEY="$key"; P_LABEL="$label"; P_LINUX_IP="$lip"
+      P_IFACE="$iface"; P_WIN_HOST="$whost"; P_WIN_IP="$wip"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# ------------------------------------------------------------------- helpers --
+local_ip_ok() {
+  ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -qx "$1"
+}
+
+tcp_probe() { # $1=ip [$2=port]
+  timeout 3 bash -c "</dev/tcp/$1/${2:-22}" 2>/dev/null
+}
+
+win_ssh() { # $1=host, rest=command
+  local host="$1"; shift
+  ssh -o ConnectTimeout=5 -o BatchMode=yes "$host" "$@" 2>&1
+}
+
+current_linux_ip() { sed -n 's/^interface=//p' "$LINUX_CONF" 2>/dev/null | head -1; }
+
+current_win_ip() {
+  win_ssh "$1" "\$p='$WIN_CONF'; if (-not (Test-Path \$p)) { exit 1 }; (Select-String -Path \$p -Pattern '^remoteHost=').Line" \
+    | tr -d '\r' | sed -n 's/^remoteHost=//p'
+}
+
+set_linux_ip() {
+  cp -f "$LINUX_CONF" "$LINUX_CONF.bak"
+  sed -i "s/^interface=.*/interface=$1/" "$LINUX_CONF"
+  grep -q "^interface=$1" "$LINUX_CONF" || die "could not write interface= into $LINUX_CONF"
+}
+
+set_win_ip() { # $1=host $2=ip
+  local out
+  out=$(win_ssh "$1" "\$p='$WIN_CONF'; \$c=Get-Content \$p -Raw; if (\$c -notmatch 'remoteHost=') { throw 'remoteHost= missing' }; [IO.File]::WriteAllText(\$p, (\$c -replace 'remoteHost=[^\r\n]*','remoteHost=$2')); (Select-String -Path \$p -Pattern '^remoteHost=').Line")
+  grep -q "remoteHost=$2" <<<"$out" || die "Windows config not updated: $out"
+}
+
+restart_linux() {
+  systemctl --user restart "$SERVER_UNIT" || die "systemctl --user restart $SERVER_UNIT failed"
+  sleep 1
+  systemctl --user is-active --quiet "$SERVER_UNIT" || die "$SERVER_UNIT is not active after restart"
+}
+
+restart_windows() {
+  local out
+  out=$(win_ssh "$1" "Restart-Service $WIN_SERVICE -Force; Start-Sleep -Seconds 4; (Get-Service $WIN_SERVICE).Status")
+  grep -q "Running" <<<"$out" || die "Windows service did not come back up: $out"
+}
+
+wait_for_link() { # $1=linux ip $2=windows ip
+  local i
+  for ((i = 1; i <= WAIT_TIMEOUT; i++)); do
+    if ss -tn 2>/dev/null | grep -q "$1:$PORT" && ss -tn 2>/dev/null | grep -q "$2"; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+# ------------------------------------------------------------------- actions --
+cmd_status() {
+  local lip wip host key
+  lip=$(current_linux_ip)
+  echo -e "${C_BOLD}Deskflow status${C_RESET}"
+  echo
+  printf '  %-22s %s\n' "Linux interface=" "${lip:-?}"
+  for row in "${PROFILES[@]}"; do
+    IFS='|' read -r key label _ _ host wip <<<"$row"
+    if tcp_probe "$wip" 22; then
+      printf '  %-22s %s %b(ssh reachable)%b\n' "Windows via $key" "$wip" "$C_GREEN" "$C_RESET"
+      local remote
+      remote=$(current_win_ip "$host")
+      [[ -n "$remote" ]] && printf '  %-22s %s\n' "  remoteHost=" "$remote"
+    else
+      printf '  %-22s %s %s\n' "Windows via $key" "$wip" "(unreachable)"
+    fi
+  done
+  echo
+  dim "  listener : $(ss -tlnp 2>/dev/null | grep ":$PORT" | awk '{print $4}' | paste -sd' ' -)"
+  dim "  sessions : $(ss -tn 2>/dev/null | grep ":$PORT" | awk '{print $4" -> "$5}' | paste -sd' ' -)"
+  dim "  server   : $(systemctl --user is-active "$SERVER_UNIT" 2>/dev/null) / $(systemctl --user is-enabled "$SERVER_UNIT" 2>/dev/null)"
+}
+
+cmd_switch() {
+  local key="$1"
+  profile_get "$key" || die "unknown network '$key' (try 500, 400, auto, status)"
+
+  echo -e "${C_BOLD}Switching Deskflow to ${P_LABEL}${C_RESET}"
+
+  local_ip_ok "$P_LINUX_IP" \
+    || die "local IP $P_LINUX_IP not found. Is ${P_IFACE} up?  ip -4 -br addr show ${P_IFACE}"
+
+  tcp_probe "$P_WIN_IP" 22 \
+    || die "Windows $P_WIN_IP is not reachable on port 22. Is it on ${P_LABEL}? Not changing anything."
+  info "Windows $P_WIN_IP reachable"
+
+  local old_lip old_wip
+  old_lip=$(current_linux_ip)
+  old_wip=$(current_win_ip "$P_WIN_HOST")
+
+  if [[ "$old_lip" == "$P_LINUX_IP" && "$old_wip" == "$P_LINUX_IP" ]]; then
+    warn "already pointing at $P_LINUX_IP; restarting anyway"
+  fi
+
+  set_linux_ip "$P_LINUX_IP"
+  ok "Linux   interface=$P_LINUX_IP  (was ${old_lip:-none})"
+
+  set_win_ip "$P_WIN_HOST" "$P_LINUX_IP"
+  ok "Windows remoteHost=$P_LINUX_IP  (was ${old_wip:-none})"
+
+  restart_linux
+  ok "restarted $SERVER_UNIT"
+
+  restart_windows "$P_WIN_HOST"
+  ok "restarted Windows service $WIN_SERVICE"
+
+  if wait_for_link "$P_LINUX_IP" "$P_WIN_IP"; then
+    ok "link established: $P_LINUX_IP:$PORT <-> $P_WIN_IP"
+  else
+    die "no session on port $PORT after ${WAIT_TIMEOUT}s. Check ~/.config/Deskflow/logs/server.log and C:\\Deskflow\\client.log"
+  fi
+}
+
+cmd_auto() {
+  local row key label lip iface whost wip
+  for row in "${PROFILES[@]}"; do
+    IFS='|' read -r key label lip iface whost wip <<<"$row"
+    if local_ip_ok "$lip" && tcp_probe "$wip" 22; then
+      cmd_switch "$key"
+      return 0
+    fi
+  done
+  die "neither network matched (no local IP + Windows SSH pair available)"
+}
+
+usage() {
+  cat <<EOF
+${C_BOLD}deskflow-net${C_RESET} - move the Deskflow link between the two desks' networks
+
+  deskflow-net 500      main LAN      192.168.1.x    (eno1)
+  deskflow-net 400      trunk VLAN    172.20.0.x     (eno1.400)
+  deskflow-net 100      VLAN 100      172.30.39.x    (eno1.100)
+  deskflow-net auto     pick the pair that is actually reachable
+  deskflow-net status   show current config and live sessions
+EOF
+}
+
+case "${1:-}" in
+  500 | 400 | 100) cmd_switch "$1" ;;
+  auto)      cmd_auto ;;
+  status)    cmd_status ;;
+  "" | -h | --help | help) usage ;;
+  *)         usage; exit 1 ;;
+esac
