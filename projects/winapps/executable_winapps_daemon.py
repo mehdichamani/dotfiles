@@ -26,6 +26,16 @@ DEFAULT_IDLE_TIMEOUT_SECONDS = 1800  # 30 minutes
 WARN_TIMEOUT_SECONDS = 300           # 5 minutes remaining
 MIN_TIMEOUT_SECONDS = 60
 
+# The daemon is deliberately lazy: the timer loop wakes at most every
+# CHECK_INTERVAL_SECONDS (or immediately when another thread signals a
+# change), the idle countdown is derived from a stored deadline instead of
+# per-second decrements, and state.json is rewritten on changes plus a
+# STATE_HEARTBEAT_SECONDS heartbeat. Precision to the second is not needed
+# for a multi-minute idle timeout.
+CHECK_INTERVAL_SECONDS = 30
+STATE_HEARTBEAT_SECONDS = 60
+CONTAINER_REFRESH_SECONDS = 60      # safety net; docker events push sooner
+
 CONFIG_DIR = Path.home() / ".config" / "winapps"
 CONFIG_FILE = CONFIG_DIR / "daemon_config.json"
 CMD_SOCK = CONFIG_DIR / "daemon.sock"
@@ -87,6 +97,13 @@ class WinAppsDaemon:
         self.container_status = "none"
         self.paused_by_suspend = False
         self.lock = threading.RLock()
+        # Monotonic deadline for the idle countdown (None when not counting).
+        self.deadline = None
+        # Other threads set this to wake the timer loop immediately on change.
+        self.wakeup = threading.Event()
+        self.wakeup.set()  # first check runs right away
+        self._last_container_refresh = 0.0
+        self._last_state_write = 0.0
 
     # ------------------------------------------------------------------ config
     def load_base_timeout(self) -> int:
@@ -125,6 +142,7 @@ class WinAppsDaemon:
                 temp_file.write_text(json.dumps(data))
                 os.chmod(temp_file, 0o600)
                 os.replace(temp_file, STATE_FILE)
+                self._last_state_write = time.monotonic()
             except Exception:
                 pass
 
@@ -163,6 +181,8 @@ class WinAppsDaemon:
                     bufsize=1,
                 )
                 self.refresh_container_status()
+                self._last_container_refresh = time.monotonic()
+                self.wakeup.set()
                 for line in proc.stdout:
                     if not self.running:
                         break
@@ -170,6 +190,8 @@ class WinAppsDaemon:
                     if action:
                         print(f"[INFO] docker event: {action}")
                         self.refresh_container_status()
+                        self._last_container_refresh = time.monotonic()
+                        self.wakeup.set()
             except Exception as e:
                 print(f"[WARN] docker events stream error: {e}", file=sys.stderr)
             finally:
@@ -217,6 +239,7 @@ class WinAppsDaemon:
         with self.lock:
             self.state = "paused"
             self.remaining_seconds = 0
+            self.deadline = None
             self.write_state()
 
     def resume_container(self, notify: bool = True):
@@ -237,6 +260,7 @@ class WinAppsDaemon:
             self.state = "idle"
             self.remaining_seconds = self.base_timeout_seconds
             self.warn_sent = False
+            self.deadline = time.monotonic() + self.remaining_seconds
             self.write_state()
         return True
 
@@ -261,6 +285,7 @@ class WinAppsDaemon:
         self.container_status = "exited"
         with self.lock:
             self.state = "stopped"
+            self.deadline = None
             self.write_state()
 
     # ------------------------------------------------------------- hyprland
@@ -372,7 +397,9 @@ class WinAppsDaemon:
                         self.state = "active"
                         self.remaining_seconds = self.base_timeout_seconds
                         self.warn_sent = False
+                        self.deadline = None
                         self.write_state()
+                    self.wakeup.set()
 
         # Event: closewindow>>WINDOWADDRESS
         elif event_type == "closewindow":
@@ -382,6 +409,7 @@ class WinAppsDaemon:
                     self.open_windows.remove(addr)
                     print(f"[INFO] WinApps window closed: {addr}. Remaining windows: {len(self.open_windows)}")
                     self.write_state()
+                    self.wakeup.set()
 
     # ---------------------------------------------------------- suspend hook
     def on_suspend_prepare(self, sleeping: bool):
@@ -401,6 +429,7 @@ class WinAppsDaemon:
                     self.remaining_seconds = self.base_timeout_seconds
                     self.warn_sent = False
                     self.write_state()
+        self.wakeup.set()
 
     def logind_monitor_loop(self):
         """Watch logind's PrepareForSleep signal without extra Python dependencies."""
@@ -458,6 +487,8 @@ class WinAppsDaemon:
                 if self.state in ("disabled", "stopped"):
                     if self.is_container_running():
                         self.state = "idle"
+                if self.state == "idle":
+                    self.deadline = time.monotonic() + self.remaining_seconds
                 mins = max(1, round(self.base_timeout_seconds / 60))
                 self.send_notification(
                     "Idle Timer Reset",
@@ -466,6 +497,7 @@ class WinAppsDaemon:
                 self.write_state()
             elif lower_cmd == "cancel":
                 self.state = "disabled"
+                self.deadline = None
                 self.send_notification(
                     "Auto-Shutdown Disabled (Indefinite)",
                     "Windows VM container will remain running indefinitely for this session.",
@@ -484,6 +516,8 @@ class WinAppsDaemon:
                             if self.state != "disabled":
                                 self.remaining_seconds = new_sec
                                 self.warn_sent = False
+                                if self.state == "idle":
+                                    self.deadline = time.monotonic() + new_sec
                             self.send_notification(
                                 "Base Timeout Updated",
                                 f"Default idle timer set to {mins} minutes.",
@@ -503,6 +537,8 @@ class WinAppsDaemon:
                                 self.state = "idle"
                             self.remaining_seconds = new_sec
                             self.warn_sent = False
+                            if self.state == "idle":
+                                self.deadline = time.monotonic() + new_sec
                             self.send_notification(
                                 "Timer Updated",
                                 f"Current session timer set to {mins} minutes.",
@@ -516,6 +552,7 @@ class WinAppsDaemon:
                 self.pause_container(reason="manual command")
             elif lower_cmd == "stop":
                 self.stop_container()
+        self.wakeup.set()
 
     def is_container_running(self) -> bool:
         return self.get_container_status() == "running"
@@ -564,15 +601,21 @@ class WinAppsDaemon:
 
     # ---------------------------------------------------------------- timer
     def timer_loop(self):
-        ticks = 0
         while self.running:
-            time.sleep(1)
-            ticks += 1
+            # Sleep until woken by an event (window, docker, command or
+            # suspend activity) or CHECK_INTERVAL_SECONDS elapses.
+            self.wakeup.wait(timeout=CHECK_INTERVAL_SECONDS)
+            self.wakeup.clear()
+            now = time.monotonic()
 
             # The docker events thread keeps this current; the periodic refresh
             # only covers missed events (daemon restarts, docker restarts).
-            if ticks % 15 == 0 or self.container_status == "none":
+            if (
+                now - self._last_container_refresh >= CONTAINER_REFRESH_SECONDS
+                or self.container_status == "none"
+            ):
                 self.refresh_container_status()
+                self._last_container_refresh = now
 
             self.sessions = count_established_sessions()
             status = self.container_status
@@ -582,6 +625,7 @@ class WinAppsDaemon:
                     if self.state != "paused":
                         self.state = "paused"
                         self.remaining_seconds = 0
+                        self.deadline = None
                         self.write_state()
 
             elif status != "running":
@@ -590,6 +634,7 @@ class WinAppsDaemon:
                         self.state = "stopped"
                         self.remaining_seconds = self.base_timeout_seconds
                         self.had_active_windows = False
+                        self.deadline = None
                         self.write_state()
 
             else:
@@ -598,6 +643,7 @@ class WinAppsDaemon:
                     if active:
                         # A Windows session is currently in use
                         self.had_active_windows = True
+                        self.deadline = None
                         if self.state != "active":
                             self.state = "active"
                             self.remaining_seconds = self.base_timeout_seconds
@@ -611,6 +657,7 @@ class WinAppsDaemon:
                             self.state = "idle"
                             self.remaining_seconds = self.base_timeout_seconds
                             self.warn_sent = False
+                            self.deadline = now + self.remaining_seconds
                             self.write_state()
                             # Only notify if windows were actually open before and just closed
                             if self.had_active_windows or prev_state == "active":
@@ -621,24 +668,30 @@ class WinAppsDaemon:
                                     urgency="normal",
                                 )
 
-                        if self.remaining_seconds > 0:
-                            self.remaining_seconds -= 1
+                        # The countdown is derived from the stored deadline
+                        # instead of per-second decrements; being up to one
+                        # check interval late does not matter for this timer.
+                        if self.deadline is None:
+                            self.deadline = now + max(0, self.remaining_seconds)
+                        self.remaining_seconds = max(0, int(self.deadline - now))
 
-                            # 5 minute reminder warning
-                            if self.remaining_seconds == WARN_TIMEOUT_SECONDS and not self.warn_sent:
-                                self.warn_sent = True
-                                self.send_notification(
-                                    "Windows VM Pause Warning",
-                                    "Only 5 minutes remaining before Windows container pauses due to inactivity.",
-                                    urgency="critical",
-                                )
+                        # 5 minute reminder warning
+                        if not self.warn_sent and 0 < self.remaining_seconds <= WARN_TIMEOUT_SECONDS:
+                            self.warn_sent = True
+                            self.send_notification(
+                                "Windows VM Pause Warning",
+                                "Only 5 minutes remaining before Windows container pauses due to inactivity.",
+                                urgency="critical",
+                            )
 
-                            if self.remaining_seconds <= 0:
-                                self.pause_container()
+                        if self.remaining_seconds <= 0:
+                            self.pause_container()
 
-            # Keep the state file fresh for the bar panel even while idle/stopped.
-            if ticks % 5 == 0:
-                self.write_state()
+            # Heartbeat so bar widgets can tell the daemon is alive; the
+            # transitions above already write the state file immediately.
+            if now - self._last_state_write >= STATE_HEARTBEAT_SECONDS:
+                with self.lock:
+                    self.write_state()
 
 
 def main():

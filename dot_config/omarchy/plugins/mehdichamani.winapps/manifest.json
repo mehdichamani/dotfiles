@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "id": "mehdichamani.winapps",
+  "name": "WinApps",
+  "version": "1.0.0",
+  "author": "User",
+  "description": "Windows VM (WinApps + disposable WinAppsTemp) status and controls for the Omarchy bar.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "WinApps",
+    "description": "Windows VM status and controls: start/stop/pause, idle timer, RDP, web console, logs.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  },
+  "omarchy": {
+    "capabilities": ["process"]
+  }
+}

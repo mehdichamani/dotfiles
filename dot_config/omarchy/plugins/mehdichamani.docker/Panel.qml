@@ -14,9 +14,6 @@ Panel {
   manageIpc: true
 
   property var dockerData: ({ containers: [], projects: [], standalone: [], totalRunning: 0, totalCount: 0 })
-  property var winappsState: ({ state: "stopped", remaining: 1800, base_timeout: 1800 })
-  property int winappsStepMinutes: 30
-  property bool winappsStepInitialized: false
   property bool dockerAvailable: true
   property bool isRefreshing: false
   property var expandedProjects: ({})
@@ -44,9 +41,6 @@ Panel {
     if (!dockerProc.running) {
       root.isRefreshing = true
       dockerProc.running = true
-    }
-    if (!winappsStateProc.running) {
-      winappsStateProc.running = true
     }
   }
 
@@ -87,45 +81,6 @@ Panel {
   }
   function openLogs(id) { runCmd("omarchy-launch-floating-terminal-with-presentation \"docker logs -f --tail 100 " + id + "\"") }
   function openExec(id) { runCmd("omarchy-launch-floating-terminal-with-presentation \"docker exec -it " + id + " sh || docker exec -it " + id + " bash\"") }
-  function sendWinappsCmd(cmd) {
-    var pyCmd = "python3 -c \"import os, socket; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(2); s.connect(os.path.expanduser('~/.config/winapps/daemon.sock')); s.sendall(b'" + cmd + "\\n'); s.close()\""
-    runCmd(pyCmd)
-  }
-
-  function resetWinappsIdle() { sendWinappsCmd("reset") }
-  function cancelWinappsIdle() { sendWinappsCmd("cancel") }
-  function resumeWinapps() { sendWinappsCmd("resume") }
-  function pauseWinapps() { sendWinappsCmd("pause") }
-  function applyWinappsBaseTimeout(minutes) { sendWinappsCmd("set_timeout " + minutes) }
-  function applyWinappsCurrentTimeout(minutes) { sendWinappsCmd("set_current " + minutes) }
-
-  // Background WinApps state reader
-  Process {
-    id: winappsStateProc
-    command: ["sh", "-c", "cat \"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/winapps/state.json\" 2>/dev/null || echo '{}'"]
-    running: false
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        try {
-          var t = String(text || "").trim()
-          if (t && t !== "{}") {
-            var parsed = JSON.parse(t)
-            root.winappsState = parsed
-            if (parsed.base_timeout && !root.winappsStepInitialized) {
-              root.winappsStepMinutes = Math.round(parsed.base_timeout / 60)
-              root.winappsStepInitialized = true
-            }
-          } else {
-            root.winappsState = { state: "stopped", remaining: 1800, base_timeout: 1800 }
-          }
-        } catch(e) {
-          root.winappsState = { state: "stopped", remaining: 1800, base_timeout: 1800 }
-        }
-      }
-    }
-  }
-
   // Background Docker poller
   Process {
     id: dockerProc
@@ -398,130 +353,6 @@ Panel {
                       Layout.fillWidth: true
                     }
 
-                    // WinApps Stepper Controls (- 5m + Apply)
-                    Row {
-                      visible: projCol.proj.name === "winapps"
-                      spacing: Style.space(2)
-                      Layout.alignment: Qt.AlignVCenter
-
-                      // Decrease 5 min button
-                      PanelActionButton {
-                        iconText: "󰍴"
-                        tooltipText: "Decrease 5 min"
-                        foreground: root.foreground
-                        fontFamily: root.fontFamily
-                        onClicked: root.winappsStepMinutes = Math.max(5, root.winappsStepMinutes - 5)
-                      }
-
-                      // Target value badge
-                      Rectangle {
-                        implicitWidth: stepValText.implicitWidth + Style.space(8)
-                        implicitHeight: Style.space(18)
-                        radius: Style.cornerRadius
-                        anchors.verticalCenter: parent.verticalCenter
-                        color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.1)
-
-                        Text {
-                          id: stepValText
-                          anchors.centerIn: parent
-                          text: root.winappsStepMinutes + "m"
-                          color: root.foreground
-                          font.family: root.fontFamily
-                          font.pixelSize: Style.font.caption
-                          font.bold: true
-                        }
-                      }
-
-                      // Increase 5 min button
-                      PanelActionButton {
-                        iconText: "󰐕"
-                        tooltipText: "Increase 5 min"
-                        foreground: root.foreground
-                        fontFamily: root.fontFamily
-                        onClicked: root.winappsStepMinutes = root.winappsStepMinutes + 5
-                      }
-
-                      // Apply button (applies to base timeout AND current session if running)
-                      PanelActionButton {
-                        iconText: "󰄬"
-                        tooltipText: "Apply (" + root.winappsStepMinutes + "m to Base & Current Timer)"
-                        foreground: root.accent
-                        fontFamily: root.fontFamily
-                        onClicked: {
-                          root.applyWinappsBaseTimeout(root.winappsStepMinutes)
-                          if (projCol.proj.anyRunning) {
-                            root.applyWinappsCurrentTimeout(root.winappsStepMinutes)
-                          }
-                        }
-                      }
-                    }
-
-                    // WinApps Indefinite / Keep Alive Action
-                    PanelActionButton {
-                      visible: projCol.proj.name === "winapps" && projCol.proj.anyRunning
-                      iconText: "󰅒"
-                      tooltipText: root.winappsState.state === "disabled" ? "Auto-Shutdown Disabled (Infinite)" : "Keep Alive (Disable Auto-Shutdown for this session)"
-                      foreground: root.winappsState.state === "disabled" ? root.accent : root.dim
-                      fontFamily: root.fontFamily
-                      onClicked: {
-                        if (root.winappsState.state === "disabled") {
-                          root.resetWinappsIdle()
-                        } else {
-                          root.cancelWinappsIdle()
-                        }
-                      }
-                    }
-
-                    // WinApps Resume / Pause controls
-                    PanelActionButton {
-                      visible: projCol.proj.name === "winapps" && root.winappsState.state === "paused"
-                      iconText: "󰐊"
-                      tooltipText: "Resume Windows VM (unpause)"
-                      foreground: root.accent
-                      fontFamily: root.fontFamily
-                      onClicked: root.resumeWinapps()
-                    }
-
-                    PanelActionButton {
-                      visible: projCol.proj.name === "winapps" && projCol.proj.anyRunning && root.winappsState.state !== "paused"
-                      iconText: "󰏤"
-                      tooltipText: "Pause Windows VM now"
-                      foreground: root.dim
-                      fontFamily: root.fontFamily
-                      onClicked: root.pauseWinapps()
-                    }
-
-                    // WinApps Idle Status Badge (if applicable)
-                    Rectangle {
-                      visible: projCol.proj.name === "winapps" && (root.winappsState.state === "idle" || root.winappsState.state === "disabled" || root.winappsState.state === "paused")
-                      implicitWidth: winappsIdleText.implicitWidth + Style.space(8)
-                      implicitHeight: Style.space(18)
-                      radius: Style.cornerRadius
-                      color: {
-                        if (root.winappsState.state === "disabled") return Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.25)
-                        if (root.winappsState.state === "paused") return Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.25)
-                        return Qt.rgba(0.9, 0.7, 0.2, 0.25)
-                      }
-
-                      Text {
-                        id: winappsIdleText
-                        anchors.centerIn: parent
-                        text: {
-                          if (root.winappsState.state === "disabled") return "⏳ ∞"
-                          if (root.winappsState.state === "paused") return "⏸ paused"
-                          return "⏳ " + Math.ceil(root.winappsState.remaining / 60) + "m"
-                        }
-                        color: {
-                          if (root.winappsState.state === "disabled") return root.accent
-                          if (root.winappsState.state === "paused") return root.urgent
-                          return "#EBCB8B"
-                        }
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.caption
-                        font.bold: true
-                      }
-                    }
-
                     // Project Status Badge
                     Rectangle {
                       implicitWidth: projStatusText.implicitWidth + Style.space(8)
@@ -538,16 +369,6 @@ Panel {
                         font.pixelSize: Style.font.caption
                         font.bold: true
                       }
-                    }
-
-                    // WinApps Reset Timer Action
-                    PanelActionButton {
-                      visible: projCol.proj.name === "winapps" && root.winappsState.state === "idle"
-                      iconText: "󱫌"
-                      tooltipText: "Reset Idle Timer (+" + Math.round((root.winappsState.base_timeout || 1800) / 60) + "m)"
-                      foreground: "#EBCB8B"
-                      fontFamily: root.fontFamily
-                      onClicked: root.resetWinappsIdle()
                     }
 
                     // Bulk Project Controls

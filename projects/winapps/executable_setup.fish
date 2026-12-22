@@ -745,7 +745,11 @@ finally:
         return 1
     end
 
-    set -l rdp_args /v:127.0.0.1:3389 /u:"$user" /sec:nla /cert:tofu /dynamic-resolution /sound /microphone +clipboard
+    # The RDP forward is loopback-only to our own VM, and Windows generates
+    # a new self-signed certificate on every reinstall, so the certificate
+    # is ignored entirely instead of kept in a known-hosts file that goes
+    # stale (same as the disposable VM in temp_rdp).
+    set -l rdp_args /v:127.0.0.1:3389 /u:"$user" /sec:nla /cert:ignore /dynamic-resolution /sound /microphone +clipboard
     mkdir -p "$LOG_DIR"
     if $rdp_bin /help 2>/dev/null | string match -q '*from-stdin*'
         # The password is passed via stdin so it never appears in ps output.
@@ -819,8 +823,8 @@ finally:
     end
 
     # Disposable VM gets a brand-new self-signed RDP certificate on every
-    # reset, and the forward is loopback-only: ignore cert changes here
-    # (the permanent VM keeps /cert:tofu in vm_rdp).
+    # reset, and the forward is loopback-only: ignore certificates here
+    # (same as the permanent VM in vm_rdp).
     set -l rdp_args /v:127.0.0.1:3390 /u:"$user" /sec:nla /cert:ignore /dynamic-resolution /sound /microphone +clipboard
     mkdir -p "$LOG_DIR"
     if $rdp_bin /help 2>/dev/null | string match -q '*from-stdin*'
