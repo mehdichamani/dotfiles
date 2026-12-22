@@ -3,517 +3,209 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>win-exec + win-ssh-temp + win-sshd-install — Windows access</title>
-<meta name="description" content="Three one-line scripts for Windows: a temporary PowerShell shell, temporary real SSH, and a permanent SSH server on a fresh box you cannot reach yet.">
-<style>
-  :root{
-    --bg:#e9e4da; --panel:#f2eee6;
-    --fg:#4b4553; --dim:#7a7385;
-    --accent:#4d8f97; --accent-dark:#2f6b73; --accent-soft:rgba(77,143,151,.12);
-    --border:#cfc8ba; --border-strong:#b3ab9c;
-    --code:#f4f0e7; --code-fg:#3f3a46; --code-comment:#8d8593; --code-var:#a8632f;
-    --sans:"Vazirmatn",-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Tahoma,sans-serif;
-    --mono:ui-monospace,SFMono-Regular,"SF Mono",Menlo,Consolas,"Liberation Mono",monospace;
-  }
-  *{box-sizing:border-box}
-  html{-webkit-text-size-adjust:100%}
-  body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.75 var(--sans)}
-  a{color:var(--accent-dark);text-decoration:none}
-  a:hover{text-decoration:underline}
-  .wrap{max-width:720px;margin:0 auto;padding:0 20px}
-
-  /* top bar */
-  .top{border-bottom:1px solid var(--border)}
-  .top .wrap{display:flex;align-items:center;gap:16px;min-height:64px;flex-wrap:wrap;padding-block:10px}
-  .brand{display:flex;align-items:center;gap:10px;font:600 15px/1 var(--mono);color:var(--fg)}
-  .brand:hover{text-decoration:none;color:var(--accent-dark)}
-  .brand svg{display:block;color:var(--accent)}
-  .top nav{margin-inline-start:auto;display:flex;align-items:center;gap:8px}
-  .tabs{display:flex;border:1px solid var(--border-strong);border-radius:8px;overflow:hidden;background:var(--panel)}
-  .tab{font:600 12px/1 var(--mono);padding:8px 12px;border:0;background:transparent;color:var(--dim);cursor:pointer}
-  .tab[aria-selected="true"]{background:var(--accent);color:#fff}
-  .gh{font:600 12px/1 var(--mono);padding:9px 11px;border:1px solid var(--border-strong);border-radius:8px;color:var(--fg);background:var(--panel)}
-  .gh:hover{text-decoration:none;border-color:var(--accent);color:var(--accent-dark)}
-
-  /* page head */
-  .head{position:relative;overflow:hidden;padding:56px 0 8px}
-  .head::before{
-    content:"";position:absolute;inset:0;pointer-events:none;opacity:.28;
-    background-image:radial-gradient(rgba(77,143,151,.5) 1.1px,transparent 1.1px);
-    background-size:13px 13px;
-    -webkit-mask-image:radial-gradient(130% 100% at 50% 0%,#000 8%,transparent 70%);
-            mask-image:radial-gradient(130% 100% at 50% 0%,#000 8%,transparent 70%);
-  }
-  .head .wrap{position:relative}
-  h1{font:600 1.6rem/1.3 var(--mono);color:var(--accent-dark);margin:0 0 10px;letter-spacing:-.01em}
-  [dir="rtl"] h1{font-family:var(--sans)}
-  .head p{color:var(--dim);margin:0;font-size:15px;max-width:56ch}
-  .head p b{color:var(--fg);font-weight:600}
-
-  /* sections */
-  main{padding:8px 0 24px}
-  p{color:var(--dim);font-size:15px}
-  p b{color:var(--fg);font-weight:600}
-
-  /* tool cards + accordions */
-  .tool{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:18px 18px 6px;margin:18px 0}
-  .toolname{font:600 1.05rem/1.3 var(--mono);color:var(--accent-dark)}
-  [dir="rtl"] .toolname{font-family:var(--sans)}
-  .tool .tag{margin:4px 0 14px;color:var(--dim);font-size:14.5px}
-  .tool .tag b{color:var(--fg)}
-  details.acc{border-top:1px solid var(--border);margin-top:4px;padding:12px 0 10px}
-  details.acc>summary{cursor:pointer;font:600 11px/1.4 var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--accent-dark);list-style:none}
-  details.acc>summary::-webkit-details-marker{display:none}
-  details.acc>summary::before{content:"+ "}
-  details.acc[open]>summary::before{content:"– "}
-  [dir="rtl"] details.acc>summary{font-family:var(--sans);letter-spacing:0;text-transform:none;font-size:13px}
-  details.acc .inner{padding-top:6px}
-
-  /* commands */
-  .cmd{margin:0 0 14px}
-  .cmdhead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 6px}
-  .lbl{font:600 11px/1 var(--mono);color:var(--dim);letter-spacing:.06em;text-transform:uppercase}
-  [dir="rtl"] .lbl{letter-spacing:0;text-transform:none;font:600 12px/1 var(--sans)}
-  .copy{
-    font:600 11px/1 var(--mono);background:var(--panel);border:1px solid var(--border-strong);
-    color:var(--dim);border-radius:6px;padding:6px 9px;cursor:pointer;
-  }
-  .copy:hover{color:var(--accent-dark);border-color:var(--accent)}
-  .copy.done{color:var(--accent-dark);border-color:var(--accent);background:var(--accent-soft)}
-  pre{
-    direction:ltr;text-align:left;margin:0;background:var(--code);border:1px solid var(--border);
-    border-radius:10px;padding:14px 16px;overflow-x:auto;
-    font:13.5px/1.7 var(--mono);color:var(--code-fg);
-  }
-  pre .c{color:var(--code-comment)}
-  pre .s{color:var(--accent-dark)}
-  pre .v{color:var(--code-var)}
-  code{font:0.9em var(--mono);background:var(--accent-soft);color:var(--accent-dark);padding:.1em .35em;border-radius:5px}
-
-  .note{
-    margin:14px 0;padding:12px 15px;background:var(--code);border:1px solid var(--border);
-    border-inline-start:3px solid var(--accent);border-radius:8px;color:var(--dim);font-size:14px;
-  }
-  .note code{background:rgba(0,0,0,.035)}
-
-  footer{border-top:1px solid var(--border);margin-top:36px;padding:26px 0 56px;color:var(--dim);font-size:13.5px}
-  footer a{color:var(--accent-dark)}
-
-  html[data-lang="en"] [lang="fa"],
-  html[data-lang="fa"] [lang="en"]{display:none}
-
-  @media (max-width:600px){
-    .head{padding:40px 0 8px}
-    .top nav{margin-inline-start:0;width:100%}
-    .top nav .gh{margin-inline-start:auto}
-  }
-</style>
+<title>dotfiles — chezmoi for Omarchy, Termux &amp; Windows</title>
+<meta name="description" content="A chezmoi dotfiles setup for Omarchy, Termux and the occasional Windows box. cm (config manager), sm (secret manager), win-remote.">
+<meta name="theme-color" content="#1e1e2e">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%23cba6f7'/%3E%3Crect x='26' y='26' width='17' height='17' fill='%231e1e2e'/%3E%3Crect x='57' y='26' width='17' height='17' fill='%231e1e2e'/%3E%3Crect x='26' y='57' width='17' height='17' fill='%231e1e2e'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script>try{var l=localStorage.getItem('lang');if(l==='fa'){var d=document.documentElement;d.lang='fa';d.dir='rtl';d.dataset.lang='fa';}}catch(e){}</script>
 </head>
 <body>
-
-<div class="top">
-  <div class="wrap">
-    <a class="brand" href="https://mehdichamani.github.io/">
-      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-        <rect x="1.5" y="1.5" width="17" height="17" rx="3" stroke="currentColor" stroke-width="1.6"/>
-        <rect x="6" y="6" width="5" height="5" fill="currentColor"/>
-        <rect x="12.5" y="12.5" width="2.5" height="2.5" fill="currentColor"/>
-      </svg>
-      dotfiles
-    </a>
-    <nav>
-      <div class="tabs" role="tablist" aria-label="Language">
-        <button class="tab" role="tab" data-lang="en" aria-selected="true">EN</button>
-        <button class="tab" role="tab" data-lang="fa" aria-selected="false">فارسی</button>
-      </div>
-      <a class="gh" href="https://github.com/mehdichamani/dotfiles">GitHub</a>
-    </nav>
+<a class="skip" href="#main"><span lang="en">Skip to content</span><span lang="fa">پرش به محتوا</span></a>
+<div class="top"><div class="wrap">
+  <a class="brand" href="index.html"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="17" height="17" rx="3" stroke="currentColor" stroke-width="1.6"/><rect x="6" y="6" width="5" height="5" fill="currentColor"/><rect x="12.5" y="12.5" width="2.5" height="2.5" fill="currentColor"/></svg>dotfiles</a>
+  <nav class="main" aria-label="Main"><a href="index.html" class="active"><span lang="en">Home</span><span lang="fa">خانه</span></a><a href="win-remote.html"><span lang="en">win-remote</span><span lang="fa">win-remote</span></a></nav>
+  <div class="side">
+    <div class="tabs" role="tablist" aria-label="Language">
+      <button type="button" class="tab" data-lang="en" aria-selected="true">EN</button>
+      <button type="button" class="tab" data-lang="fa" aria-selected="false">فارسی</button>
+    </div>
+    <a class="gh" href="https://github.com/mehdichamani/dotfiles">GitHub</a>
   </div>
-</div>
-
+</div></div>
+<main id="main">
 <div lang="en" dir="ltr">
-  <div class="head">
-    <div class="wrap">
-      <h1>Windows access, three scripts</h1>
-      <p>One line each: a temporary shell, temporary real SSH, or a <b>permanent SSH server</b> on a fresh box. Details are folded under each one.</p>
-    </div>
+<div class="hero"><div class="wrap">
+  <p class="kicker">chezmoi · fish · windows</p>
+  <h1>One config, three systems</h1>
+  <p class="lead">A chezmoi setup for Omarchy, Termux, and the occasional Windows box.
+  Clone it, apply it, and the same shell, editor and scripts are there.</p>
+  <div class="cta">
+    <a class="btn btn-primary" href="#start">Start here</a>
+    <a class="btn btn-ghost" href="https://github.com/mehdichamani/dotfiles">View the repo</a>
   </div>
-
-  <main class="wrap">
-
-    <section class="tool">
-      <div class="toolname">win-exec.ps1</div>
-      <p class="tag">Temporary PowerShell shell on any Windows box in the LAN. Nothing installed.</p>
-      <div class="cmd">
-        <div class="cmdhead"><span class="lbl">one line — any PowerShell window</span><button class="copy">copy</button></div>
-        <pre>irm https://mehdichamani.github.io/dotfiles/win-exec.ps1 | iex</pre>
-      </div>
-      <details class="acc">
-        <summary>Details — token, lifetime, step by step</summary>
-        <div class="inner">
-          <div class="note">
-            The banner prints <code>elevation</code>, <code>address</code>, <code>port</code> and <code>token</code>.
-            The token is 8 random digits per run (you can pin it with <code>-Token</code>, but better not to).
-            <code>-Life 30</code> stops by itself after 30 minutes; <code>Ctrl+C</code> also removes the listener and the firewall rule.
-          </div>
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">or step by step — 1 · download</span><button class="copy">copy</button></div>
-            <pre>Invoke-WebRequest -Uri <span class="s">"https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-exec.ps1"</span> -OutFile <span class="s">"$HOME\Downloads\win-exec.ps1"</span></pre>
-          </div>
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">2 · unblock</span><button class="copy">copy</button></div>
-            <pre>Unblock-File <span class="s">"$HOME\Downloads\win-exec.ps1"</span></pre>
-          </div>
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">3 · run</span><button class="copy">copy</button></div>
-            <pre>powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$HOME\Downloads\win-exec.ps1"</span> <span class="v">-Life 30</span></pre>
-          </div>
-        </div>
-      </details>
-    </section>
-
-    <section class="tool">
-      <div class="toolname">win-ssh-temp.ps1</div>
-      <p class="tag">Temporary <b>real SSH</b> — scp, tunnels, interactive shell. Measured <b>91 MB/s up · 102 MB/s down</b> on gigabit LAN. Cleans up after <code>-LifeMinutes</code>.</p>
-      <div class="cmd">
-        <div class="cmdhead"><span class="lbl">one line — admin PowerShell window (repo key, fingerprint-pinned)</span><button class="copy">copy</button></div>
-        <pre>irm https://mehdichamani.github.io/dotfiles/win-ssh-temp.ps1 | iex</pre>
-      </div>
-      <details class="acc">
-        <summary>Details — session key, connect, teardown</summary>
-        <div class="inner">
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">1 — optional, on Linux: a one-shot key instead of the repo key</span><button class="copy">copy</button></div>
-            <pre>ssh-keygen -q -t ed25519 -f /tmp/wa-session -N <span class="s">''</span> -C wa-session
-cat /tmp/wa-session.pub   <span class="c"># only needed for the one-shot variant (as -PubKey, or session.pub below)</span></pre>
-          </div>
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">2 — on Windows, step by step: script + binary</span><button class="copy">copy</button></div>
-            <pre><span class="v">$d</span> = <span class="s">"$env:USERPROFILE\Desktop\wa"</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force
-iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-ssh-temp.ps1 -OutFile <span class="s">"$d\win-ssh-temp.ps1"</span>
-iwr https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-Win64.zip -OutFile <span class="s">"$d\OpenSSH-Win64.zip"</span>
-<span class="c"># optional: save a one-shot public key as $d\session.pub (omit it to use the repo key), then run in an admin PowerShell:</span>
-powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$d\win-ssh-temp.ps1"</span> <span class="v">-Port 2233 -LifeMinutes 30</span></pre>
-          </div>
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">3 — connect from Linux</span><button class="copy">copy</button></div>
-            <pre>ssh -p 2233 &lt;user&gt;@&lt;ip&gt;    <span class="c"># repo key, no password prompt</span>
-ssh -i /tmp/wa-session -p 2233 &lt;user&gt;@&lt;ip&gt;   <span class="c"># only with a one-shot key</span>
-scp -P 2233 ./file &lt;user&gt;@&lt;ip&gt;:C:/Users/&lt;user&gt;/</pre>
-          </div>
-          <div class="note">
-            When it ends it stops <code>sshd</code>, deletes the firewall rule, removes the key line from the
-            user's <code>.ssh\authorized_keys</code> (same model as the permanent installer) and restores
-            the default Windows shell. The private key never leaves Linux, and the Windows user must be an
-            Administrator. The port accepts any source by default (key-only auth is the boundary, and behind
-            NAT/port-forwards the source is never the local subnet) — restrict it with <code>-RemoteAddress LocalSubnet</code> on a trusted LAN.
-          </div>
-        </div>
-      </details>
-    </section>
-
-    <section class="tool">
-      <div class="toolname">win-sshd-install.ps1</div>
-      <p class="tag"><b>Permanent</b> SSH on a fresh Windows you cannot reach yet — no SSH, no transfer tool, nobody types a key. The script elevates itself, fetches its own public key, and prints the address to read back.</p>
-      <div class="cmd">
-        <div class="cmdhead"><span class="lbl">one line — any PowerShell window on that box (click Yes on UAC)</span><button class="copy">copy</button></div>
-        <pre>irm https://mehdichamani.github.io/dotfiles/win-sshd-install.ps1 | iex</pre>
-      </div>
-      <details class="acc">
-        <summary>Details — what it installs, verify, fallback</summary>
-        <div class="inner">
-          <p>
-            Installs OpenSSH Preview 10.4 via winget (post-quantum <code>mlkem768x25519-sha256</code>), PowerShell 7.6.11
-            as the SSH shell, the Automatic service and a Private firewall rule for port 22. The public key
-            (<code>win-sshd-install.pub</code>) is downloaded from this repo, verified against the fingerprint pinned in the
-            script, and installed into the logged-in user's <code>.ssh\authorized_keys</code>. Takes a few minutes — mostly downloads.
-          </p>
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">from Linux — verify</span><button class="copy">copy</button></div>
-            <pre>ssh &lt;user&gt;@&lt;ip&gt;    <span class="c"># key login, no password prompt</span>
-ssh -vv &lt;user&gt;@&lt;ip&gt; 2&gt;&amp;1 | grep <span class="s">'kex: algorithm'</span>   <span class="c"># expect mlkem768x25519-sha256</span></pre>
-          </div>
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">fallback — two stages, if the one-liner misbehaves</span><button class="copy">copy</button></div>
-            <pre><span class="c"># stage 1, any PowerShell window: fetch the files</span>
-<span class="v">$d</span> = <span class="s">'C:\wa'</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force | Out-Null
-iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.ps1 -OutFile <span class="s">"$d\win-sshd-install.ps1"</span>
-iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.pub -OutFile <span class="s">"$d\win-sshd-install.pub"</span>
-Unblock-File <span class="s">"$d\win-sshd-install.ps1"</span>
-<span class="c"># stage 2, admin terminal:</span>
-powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">C:\wa\win-sshd-install.ps1</span> <span class="v">-PubKeyFile C:\wa\win-sshd-install.pub</span></pre>
-          </div>
-          <div class="note">
-            The key in this repo is a <b>public</b> key — publishing it is safe, and the private key never leaves Linux.
-            Password fallback stays on as a recovery path; after a key login works, re-run with <code>-OnlyKey</code> to close it.
-            Removing the key file from GitHub does <b>not</b> revoke copies already installed on machines.
-            Temporary and permanent modes never run at the same time on one box.
-            Preview builds are officially non-production — the accepted trade for post-quantum key exchange.
-          </div>
-        </div>
-      </details>
-    </section>
-
-    <details class="acc">
-      <summary>Download failed? DNS troubleshooting</summary>
-      <div class="inner">
-        <p>
-          The error <code>The remote name could not be resolved</code> means the name never turned into an IP —
-          it is not the proxy and not the firewall. Test first:
-        </p>
-        <div class="cmd">
-          <div class="cmdhead"><span class="lbl">detect</span><button class="copy">copy</button></div>
-          <pre>Resolve-DnsName raw.githubusercontent.com -Type A -QuickTimeout
-Resolve-DnsName raw.githubusercontent.com -Type A -Server 1.1.1.1</pre>
-        </div>
-        <p>If the first one comes back <b>empty</b> and the second returns an IP, the local resolver is filtering. Change it with admin rights (the active interface is found automatically):</p>
-        <div class="cmd">
-          <div class="cmdhead"><span class="lbl">fix</span><button class="copy">copy</button></div>
-          <pre><span class="v">$i</span> = (Get-NetRoute -DestinationPrefix <span class="s">'0.0.0.0/0'</span> | Sort-Object RouteMetric | Select-Object -First 1).InterfaceAlias
-Set-DnsClientServerAddress -InterfaceAlias <span class="v">$i</span> -ServerAddresses 1.1.1.1,8.8.8.8
-Clear-DnsClientCache</pre>
-        </div>
-        <div class="cmd">
-          <div class="cmdhead"><span class="lbl">back to DHCP</span><button class="copy">copy</button></div>
-          <pre>Set-DnsClientServerAddress -InterfaceAlias <span class="v">$i</span> -ResetServerAddresses; Clear-DnsClientCache</pre>
-        </div>
-        <div class="note">
-          More durable: Windows 11 DoH —
-          <code>netsh dns add encryption server=1.1.1.1 dohtemplate=https://cloudflare-dns.com/dns-query autoupgrade=yes</code>
-        </div>
-      </div>
-    </details>
-  </main>
-
-  <footer>
-    <div class="wrap">
-      <a href="https://mehdichamani.github.io/">← all tools</a>
-      &nbsp;·&nbsp;
-      <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-exec.ps1">win-exec source</a>
-      &nbsp;·&nbsp;
-      <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-ssh-temp.ps1">win-ssh-temp source</a>
-      &nbsp;·&nbsp;
-      <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-sshd-install.ps1">win-sshd-install source</a>
+</div></div>
+<div class="wrap">
+  <section id="start">
+    <h2>Start here</h2>
+    <div class="step">
+      <h3><span class="num">1</span> What you need first</h3>
+      <p>Only <a href="https://www.chezmoi.io/">chezmoi</a>. It reads this repo, renders the templates
+      for your machine (OS, device name), and writes the real files into place.</p>
+      <p class="mut">Nothing is installed until you run it, and <code>chezmoi diff</code> shows exactly what would change
+      before anything is written.</p>
     </div>
-  </footer>
-</div>
+    <div class="step">
+      <h3><span class="num">2</span> Install chezmoi</h3>
+      <div class="cmd"><div class="cmdhead"><span class="lbl">per platform</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre><span class="c"># Omarchy / Arch</span>
+sudo pacman -S chezmoi
+<span class="c"># Termux (Android)</span>
+pkg install chezmoi
+<span class="c"># Windows</span>
+winget install chezmoi.chezmoi
+<span class="c"># macOS</span>
+brew install chezmoi</pre></div>
+      <p class="mut">Any other platform, or a single binary without a package manager:
+      <a href="https://www.chezmoi.io/install/">chezmoi.io/install</a>.</p>
+    </div>
+    <div class="step">
+      <h3><span class="num">3</span> Apply this repo</h3>
+      <div class="cmd"><div class="cmdhead"><span class="lbl">one command</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>chezmoi init mehdichamani <span class="v">--apply</span></pre></div>
+      <p class="mut">That resolves to <a href="https://github.com/mehdichamani/dotfiles">mehdichamani/dotfiles</a>.
+      It asks once for a device name (<code>home</code>, <code>work</code>, <code>s24</code>, …) and then applies everything.</p>
+    </div>
+    <div class="step">
+      <h3><span class="num">4</span> Finish the setup in fish</h3>
+      <div class="cmd"><div class="cmdhead"><span class="lbl">packages &amp; links</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>cm install</pre></div>
+      <p class="mut">Verifies and installs the packages this config expects, adds the Omarchy plugins,
+      and links the repo's scripts into <code>~/.config/scripts</code>.</p>
+      <div class="cmd"><div class="cmdhead"><span class="lbl">system patches</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>cm patch          <span class="c"># list, then pick one</span>
+cm patch status   <span class="c"># what is already applied</span></pre></div>
+      <p class="mut">Four patches: <code>1</code> omarchy icon-font, <code>2</code> plymouth branding,
+      <code>3</code> playwright browser, <code>4</code> montop.</p>
+    </div>
+  </section>
 
+  <section>
+    <h2>Who this is for</h2>
+    <p>For Omarchy and Termux users who occasionally land on a Windows box.</p>
+    <p class="mut">Same fish aliases and the same <code>cm</code> on Arch and Android. When you have to sit at a
+    Windows machine, everything you need is one script away — temporary when you visit, permanent SSH when the box is yours to keep.</p>
+    <div class="rows">
+      <div class="row"><b>Omarchy</b><span>primary desktop — Hyprland, WezTerm, fish</span></div>
+      <div class="row"><b>Termux</b><span>the phone — same fish, trimmed scripts</span></div>
+      <div class="row"><b>Windows</b><span>a guest you visit — temporary shell, or a permanent SSH server</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Tools</h2>
+    <div class="tools">
+      <a class="tool" href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/fish/functions/cm.fish">
+        <span class="name">cm</span><span class="role">config manager</span>
+        <p><code>sync</code> peer-to-peer, <code>apply</code>, <code>patch</code>, <code>install</code>,
+        <code>diff</code>, <code>status</code> — written twice, in fish and in PowerShell.</p>
+      </a>
+      <a class="tool" href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/sm.py">
+        <span class="name">sm</span><span class="role">secret manager</span>
+        <p>An encrypted vault for <code>~/.ssh</code> and secrets, pushed to your own vault endpoint —
+        every user brings their own. <code>push</code>, <code>pull</code>, <code>status</code>,
+        <code>history</code>, <code>rekey</code>, <code>doctor</code>.</p>
+      </a>
+      <a class="tool" href="win-remote.html">
+        <span class="name">win-remote</span><span class="role">temporary &amp; permanent access</span>
+        <p>A shell on any Windows 10/11 in the LAN. <code>win-exec.ps1</code> for a few commands,
+        <code>win-ssh-temp.ps1</code> for temporary real SSH, scp and tunnels — and
+        <code>win-sshd-install.ps1</code> for a permanent SSH server on a fresh box: it fetches its
+        public key from this repo, verifies the pinned fingerprint, and installs everything itself. Nobody types a key.</p>
+        <span class="url">dotfiles/win-remote.html →</span>
+      </a>
+    </div>
+  </section>
+</div>
+</div>
 <div lang="fa" dir="rtl">
-  <div class="head">
-    <div class="wrap">
-      <h1>دسترسی به ویندوز، سه اسکریپت</h1>
-      <p>هر کدام یک خط: شل موقت، SSH واقعی موقت، یا <b>سرور SSH دائمی</b> روی یک ویندوز تازه. توضیحات بیشتر زیر هرکدام تا شده است.</p>
-    </div>
+<div class="hero"><div class="wrap">
+  <p class="kicker">chezmoi · fish · ویندوز</p>
+  <h1>یک پیکربندی، سه سیستم</h1>
+  <p class="lead">یک ستاپ chezmoi برای Omarchy، Termux و ویندوزی که گاهی سر به آن می‌زنی.
+  کلون کن، اعمال کن؛ همان شل، همان ادیتور و همان اسکریپت‌ها سر جایشان هستند.</p>
+  <div class="cta">
+    <a class="btn btn-primary" href="#start-fa">شروع از اینجا</a>
+    <a class="btn btn-ghost" href="https://github.com/mehdichamani/dotfiles">مشاهدهٔ ریپو</a>
   </div>
-
-  <main class="wrap">
-
-    <section class="tool">
-      <div class="toolname">win-exec.ps1</div>
-      <p class="tag">شل موقت PowerShell روی هر ویندوز در شبکهٔ محلی. چیزی نصب نمی‌شود.</p>
-      <div class="cmd">
-        <div class="cmdhead"><span class="lbl">تک‌خطی — در هر پنجرهٔ PowerShell</span><button class="copy">copy</button></div>
-        <pre>irm https://mehdichamani.github.io/dotfiles/win-exec.ps1 | iex</pre>
-      </div>
-      <details class="acc">
-        <summary>جزئیات — توکن، مدت اجرا، روش قدم‌به‌قدم</summary>
-        <div class="inner">
-          <div class="note">
-            بنر بالا <code>elevation</code>، <code>address</code>، <code>port</code> و <code>token</code> را چاپ می‌کند؛
-            توکن هر اجرا ۸ رقم تصادفی است (با <code>-Token</code> می‌توانی ثابتش کنی، ولی بهتر است نکنی).
-            <code>-Life 30</code> یعنی بعد از ۳۰ دقیقه خودش خاموش می‌شود؛ <code>Ctrl+C</code> هم لیسنر و رول فایروال را پاک می‌کند.
-          </div>
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">یا قدم‌به‌قدم — ۱ · دانلود</span><button class="copy">copy</button></div>
-            <pre>Invoke-WebRequest -Uri <span class="s">"https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-exec.ps1"</span> -OutFile <span class="s">"$HOME\Downloads\win-exec.ps1"</span></pre>
-          </div>
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">۲ · آنبلاک</span><button class="copy">copy</button></div>
-            <pre>Unblock-File <span class="s">"$HOME\Downloads\win-exec.ps1"</span></pre>
-          </div>
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">۳ · اجرا</span><button class="copy">copy</button></div>
-            <pre>powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$HOME\Downloads\win-exec.ps1"</span> <span class="v">-Life 30</span></pre>
-          </div>
-        </div>
-      </details>
-    </section>
-
-    <section class="tool">
-      <div class="toolname">win-ssh-temp.ps1</div>
-      <p class="tag"><b>SSH واقعی</b> موقت — scp، تونل و شل تعاملی. در تست واقعی <b>۹۱MB/s آپلود · ۱۰۲MB/s دانلود</b> روی شبکهٔ گیگابیتی. بعد از <code>-LifeMinutes</code> خودش را پاک می‌کند.</p>
-      <div class="cmd">
-        <div class="cmdhead"><span class="lbl">تک‌خطی — پنجرهٔ PowerShell ادمین (کلید ریپو، فینگرپرینت پین‌شده)</span><button class="copy">copy</button></div>
-        <pre>irm https://mehdichamani.github.io/dotfiles/win-ssh-temp.ps1 | iex</pre>
-      </div>
-      <details class="acc">
-        <summary>جزئیات — کلید سشن، اتصال و پاک‌سازی</summary>
-        <div class="inner">
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">۱ — اختیاری، روی لینوکس: کلید یک‌بارمصرف به‌جای کلید ریپو</span><button class="copy">copy</button></div>
-            <pre>ssh-keygen -q -t ed25519 -f /tmp/wa-session -N <span class="s">''</span> -C wa-session
-cat /tmp/wa-session.pub   <span class="c"># فقط برای حالت یک‌بارمصرف لازم است</span></pre>
-          </div>
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">۲ — روی ویندوز قدم‌به‌قدم: اسکریپت + باینری</span><button class="copy">copy</button></div>
-            <pre><span class="v">$d</span> = <span class="s">"$env:USERPROFILE\Desktop\wa"</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force
-iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-ssh-temp.ps1 -OutFile <span class="s">"$d\win-ssh-temp.ps1"</span>
-iwr https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-Win64.zip -OutFile <span class="s">"$d\OpenSSH-Win64.zip"</span>
-<span class="c"># اختیاری: کلید یک‌بارمصرف را در $d\session.pub ذخیره کن (بدون آن از کلید ریپو استفاده می‌شود)، بعد در PowerShell ادمین اجرا کن:</span>
-powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$d\win-ssh-temp.ps1"</span> <span class="v">-Port 2233 -LifeMinutes 30</span></pre>
-          </div>
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">۳ — از لینوکس وصل شو</span><button class="copy">copy</button></div>
-            <pre>ssh -p 2233 &lt;user&gt;@&lt;ip&gt;    <span class="c"># repo key, no password prompt</span>
-ssh -i /tmp/wa-session -p 2233 &lt;user&gt;@&lt;ip&gt;   <span class="c"># only with a one-shot key</span>
-scp -P 2233 ./file &lt;user&gt;@&lt;ip&gt;:C:/Users/&lt;user&gt;/</pre>
-          </div>
-          <div class="note">
-            در پایان، خودش <code>sshd</code> را می‌خواباند، رول فایروال را حذف می‌کند، خط کلید را از
-            <code>.ssh\authorized_keys</code> کاربر پاک می‌کند (همان مدل نصب‌کنندهٔ دائمی) و
-            پوستهٔ پیش‌فرض ویندوز را برمی‌گرداند. کلید خصوصی هیچ‌وقت از لینوکس خارج نمی‌شود و کاربر ویندوز باید
-            Administrator باشد. پورت به‌صورت پیش‌فرض از هر سورسی قبول می‌کند (مرز امنیتی احراز هویت با کلید است
-            و پشت NAT/فورward سورس هیچ‌وقت ساب‌نت لوکال نیست) — روی LAN مورداعتماد با <code>-RemoteAddress LocalSubnet</code> محدودش کن.
-          </div>
-        </div>
-      </details>
-    </section>
-
-    <section class="tool">
-      <div class="toolname">win-sshd-install.ps1</div>
-      <p class="tag"><b>SSH دائمی</b> روی یک ویندوز تازه که هنوز هیچ دسترسی‌ای به آن نداری — نه SSH هست، نه ابزار انتقال فایل، و کسی کلید تایپ نمی‌کند. اسکریپت خودش را ارتقا می‌دهد، کلید عمومی خودش را می‌گیرد و آدرس را چاپ می‌کند تا برایت خوانده شود.</p>
-      <div class="cmd">
-        <div class="cmdhead"><span class="lbl">تک‌خطی — روی همان ماشین، هر پنجرهٔ PowerShell (روی UAC گزینهٔ Yes)</span><button class="copy">copy</button></div>
-        <pre>irm https://mehdichamani.github.io/dotfiles/win-sshd-install.ps1 | iex</pre>
-      </div>
-      <details class="acc">
-        <summary>جزئیات — چه چیزی نصب می‌شود، راستی‌آزمایی، فالبک</summary>
-        <div class="inner">
-          <p>
-            OpenSSH ‏Preview ‏۱۰٫۴ را با winget نصب می‌کند (تبادل کلید Post-Quantum ‏<code>mlkem768x25519-sha256</code>)،
-            پاورشل ۷٫۶٫۱۱ را شل SSH می‌کند، سرویس Automatic و رول فایروال Private برای پورت ۲۲ می‌سازد.
-            کلید عمومی (<code>win-sshd-install.pub</code>) از همین ریپو دانلود، با فینگرپرینت پین‌شده داخل اسکریپت راستی‌آزمایی
-            و در <code>.ssh\authorized_keys</code> کاربرِ لاگین‌شده نصب می‌شود. چند دقیقه طول می‌کشد — بیشترش دانلود است.
-          </p>
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">از لینوکس — راستی‌آزمایی</span><button class="copy">copy</button></div>
-            <pre>ssh &lt;user&gt;@&lt;ip&gt;    <span class="c"># ورود با کلید، بدون پرسیدن پسورد</span>
-ssh -vv &lt;user&gt;@&lt;ip&gt; 2&gt;&amp;1 | grep <span class="s">'kex: algorithm'</span>   <span class="c"># انتظار: mlkem768x25519-sha256</span></pre>
-          </div>
-          <div class="cmd">
-            <div class="cmdhead"><span class="lbl">فالبک دومرحله‌ای — فقط اگر تک‌خطی جواب نداد</span><button class="copy">copy</button></div>
-            <pre><span class="c"># مرحلهٔ ۱، هر پنجرهٔ PowerShell: گرفتن فایل‌ها</span>
-<span class="v">$d</span> = <span class="s">'C:\wa'</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force | Out-Null
-iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.ps1 -OutFile <span class="s">"$d\win-sshd-install.ps1"</span>
-iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.pub -OutFile <span class="s">"$d\win-sshd-install.pub"</span>
-Unblock-File <span class="s">"$d\win-sshd-install.ps1"</span>
-<span class="c"># مرحلهٔ ۲، ترمینال ادمین:</span>
-powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">C:\wa\win-sshd-install.ps1</span> <span class="v">-PubKeyFile C:\wa\win-sshd-install.pub</span></pre>
-          </div>
-          <div class="note">
-            کلید داخل این ریپو یک کلید <b>عمومی</b> است — منتشرکردنش امن است و کلید خصوصی هیچ‌وقت از لینوکس خارج نمی‌شود.
-            فالبک پسورد به‌عنوان راه برگشت روشن می‌ماند؛ بعد از اینکه لاگین با کلید کار کرد، اسکریپت را با <code>-OnlyKey</code>
-            دوباره اجرا کن تا بسته شود. حذف فایل کلید از گیت‌هاب، کپی‌هایی را که روی ماشین‌ها نصب شده‌اند revoke
-            <b>نمی‌کند</b>. حالت موقت و دائمی روی یک ماشین هم‌زمان اجرا نمی‌شوند. بیلدهای Preview رسماً non-production هستند —
-            مصالحهٔ پذیرفته‌شده برای تبادل کلید Post-Quantum.
-          </div>
-        </div>
-      </details>
-    </section>
-
-    <details class="acc">
-      <summary>اگه دانلود نشد — عیب‌یابی DNS</summary>
-      <div class="inner">
-        <p>
-          خطای <code>The remote name could not be resolved</code> یعنی اسم به IP تبدیل نشده؛
-          نه پروکسی، نه فایروال. اول تست کن:
-        </p>
-        <div class="cmd">
-          <div class="cmdhead"><span class="lbl">تشخیص</span><button class="copy">copy</button></div>
-          <pre>Resolve-DnsName raw.githubusercontent.com -Type A -QuickTimeout
-Resolve-DnsName raw.githubusercontent.com -Type A -Server 1.1.1.1</pre>
-        </div>
-        <p>اگه اولی <b>خالی</b> بود و دومی IP داد → resolver محلی فیلتر می‌کند. با دسترسی ادمین عوضش کن (اینترفیس فعال خودکار پیدا می‌شود):</p>
-        <div class="cmd">
-          <div class="cmdhead"><span class="lbl">اصلاح</span><button class="copy">copy</button></div>
-          <pre><span class="v">$i</span> = (Get-NetRoute -DestinationPrefix <span class="s">'0.0.0.0/0'</span> | Sort-Object RouteMetric | Select-Object -First 1).InterfaceAlias
-Set-DnsClientServerAddress -InterfaceAlias <span class="v">$i</span> -ServerAddresses 1.1.1.1,8.8.8.8
-Clear-DnsClientCache</pre>
-        </div>
-        <div class="cmd">
-          <div class="cmdhead"><span class="lbl">برگشت به DHCP</span><button class="copy">copy</button></div>
-          <pre>Set-DnsClientServerAddress -InterfaceAlias <span class="v">$i</span> -ResetServerAddresses; Clear-DnsClientCache</pre>
-        </div>
-        <div class="note">
-          پایدارتر: DoH ویندوز ۱۱ —
-          <code>netsh dns add encryption server=1.1.1.1 dohtemplate=https://cloudflare-dns.com/dns-query autoupgrade=yes</code>
-        </div>
-      </div>
-    </details>
-  </main>
-
-  <footer>
-    <div class="wrap">
-      <a href="https://mehdichamani.github.io/">← همهٔ ابزارها</a>
-      &nbsp;·&nbsp;
-      <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-exec.ps1">سورس win-exec</a>
-      &nbsp;·&nbsp;
-      <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-ssh-temp.ps1">سورس win-ssh-temp</a>
-      &nbsp;·&nbsp;
-      <a href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/win-sshd-install.ps1">سورس win-sshd-install</a>
+</div></div>
+<div class="wrap">
+  <section id="start-fa">
+    <h2>شروع از اینجا</h2>
+    <div class="step">
+      <h3><span class="num">۱</span> اول چه چیزی لازم داری</h3>
+      <p>فقط <a href="https://www.chezmoi.io/">chezmoi</a>. ریپو را می‌خواند، تمپلیت‌ها را برای همان دستگاه
+      رندر می‌کند (سیستم‌عامل، اسم دستگاه) و فایل‌های واقعی را سر جایشان می‌نویسد.</p>
+      <p class="mut">تا وقتی اجرا نکنی چیزی نصب نمی‌شود؛ و <code>chezmoi diff</code> دقیقاً نشان می‌دهد چه چیزی
+      قرار است تغییر کند.</p>
     </div>
-  </footer>
+    <div class="step">
+      <h3><span class="num">۲</span> نصب chezmoi</h3>
+      <div class="cmd"><div class="cmdhead"><span class="lbl">هر سیستم‌عامل</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre><span class="c"># Omarchy / Arch</span>
+sudo pacman -S chezmoi
+<span class="c"># Termux (اندروید)</span>
+pkg install chezmoi
+<span class="c"># Windows</span>
+winget install chezmoi.chezmoi
+<span class="c"># macOS</span>
+brew install chezmoi</pre></div>
+      <p class="mut">هر سیستم‌عامل دیگری، یا باینری تک‌فایل بدون پکیج‌منیجر:
+      <a href="https://www.chezmoi.io/install/">chezmoi.io/install</a>.</p>
+    </div>
+    <div class="step">
+      <h3><span class="num">۳</span> اعمال همین ریپو</h3>
+      <div class="cmd"><div class="cmdhead"><span class="lbl">یک دستور</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>chezmoi init mehdichamani <span class="v">--apply</span></pre></div>
+      <p class="mut">به <a href="https://github.com/mehdichamani/dotfiles">mehdichamani/dotfiles</a> می‌رسد.
+      یک‌بار اسم دستگاه را می‌پرسد (<code>home</code>، <code>work</code>، <code>s24</code> و …) و بعد همه‌چیز را اعمال می‌کند.</p>
+    </div>
+    <div class="step">
+      <h3><span class="num">۴</span> تکمیل مراحل با شل fish</h3>
+      <div class="cmd"><div class="cmdhead"><span class="lbl">پکیج‌ها و سیم‌لینک‌ها</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>cm install</pre></div>
+      <p class="mut">پکیج‌هایی که این پیکربندی انتظار دارد را بررسی و نصب می‌کند، پلاگین‌های Omarchy را اضافه می‌کند
+      و اسکریپت‌های ریپو را در <code>~/.config/scripts</code> لینک می‌کند.</p>
+      <div class="cmd"><div class="cmdhead"><span class="lbl">پچ‌های سیستم</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>cm patch          <span class="c"># فهرست، بعد یکی را انتخاب کن</span>
+cm patch status   <span class="c"># چه چیزی قبلاً اعمال شده</span></pre></div>
+      <p class="mut">چهار پچ: <code>۱</code> omarchy icon-font، <code>۲</code> plymouth branding،
+      <code>۳</code> playwright browser، <code>۴</code> montop.</p>
+    </div>
+  </section>
+
+  <section>
+    <h2>این برای کیه</h2>
+    <p>برای کاربران Omarchy و Termux که گاهی سر به یک ویندوز هم می‌زنند.</p>
+    <p class="mut">همان الیاس‌های fish و همان <code>cm</code> روی آرچ و اندروید. وقتی مجبور شدی پشت ویندوز بنشینی،
+    هرچه لازم داری یک اسکریپت دورتر است — موقت وقتی مهمانی، SSH دائمی وقتی ماشین مال توست.</p>
+    <div class="rows">
+      <div class="row"><b>Omarchy</b><span>دسکتاپ اصلی — Hyprland، WezTerm، fish</span></div>
+      <div class="row"><b>Termux</b><span>گوشی — همان fish، اسکریپت‌های سبک‌تر</span></div>
+      <div class="row"><b>ویندوز</b><span>مهمانی که سر می‌زنی — شل موقت، یا سرور SSH دائمی</span></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>ابزارها</h2>
+    <div class="tools">
+      <a class="tool" href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/fish/functions/cm.fish">
+        <span class="name">cm</span><span class="role">مدیر پیکربندی</span>
+        <p><code>sync</code> نظیر‌به‌نظیر، <code>apply</code>، <code>patch</code>، <code>install</code>،
+        <code>diff</code>، <code>status</code> — دو بار نوشته شده، یک بار در fish و یک بار در PowerShell.</p>
+      </a>
+      <a class="tool" href="https://github.com/mehdichamani/dotfiles/blob/main/dot_config/scripts/sm.py">
+        <span class="name">sm</span><span class="role">مدیر رمزها</span>
+        <p>والِت رمزنگاری‌شده برای <code>~/.ssh</code> و سکرت‌ها، که به endpoint خودت push می‌شود — هر کس
+        والِت خودش را دارد. <code>push</code>، <code>pull</code>، <code>status</code>،
+        <code>history</code>، <code>rekey</code>، <code>doctor</code>.</p>
+      </a>
+      <a class="tool" href="win-remote.html">
+        <span class="name">win-remote</span><span class="role">دسترسی موقت و دائمی</span>
+        <p>شل روی هر ویندوز ۱۰/۱۱ در شبکه محلی. <code>win-exec.ps1</code> برای چند دستور،
+        <code>win-ssh-temp.ps1</code> برای SSH واقعیِ موقت، scp و تونل، و <code>win-sshd-install.ps1</code> برای یک
+        سرور SSH دائمی روی ویندوز تازه: کلید عمومی‌اش را از همین ریپو می‌گیرد، فینگرپرینت پین‌شده را
+        راستی‌آزمایی می‌کند و همه‌چیز را خودش نصب می‌کند. کسی کلید تایپ نمی‌کند.</p>
+        <span class="url">dotfiles/win-remote.html ←</span>
+      </a>
+    </div>
+  </section>
 </div>
-
-<script>
-(function () {
-  var root = document.documentElement;
-  var tabs = document.querySelectorAll('.tab');
-
-  function setLang(lang) {
-    root.setAttribute('data-lang', lang);
-    root.setAttribute('lang', lang);
-    root.setAttribute('dir', lang === 'fa' ? 'rtl' : 'ltr');
-    for (var i = 0; i < tabs.length; i++) {
-      tabs[i].setAttribute('aria-selected', String(tabs[i].dataset.lang === lang));
-    }
-    try { localStorage.setItem('lang', lang); } catch (e) {}
-  }
-
-  for (var i = 0; i < tabs.length; i++) {
-    tabs[i].addEventListener('click', function () { setLang(this.dataset.lang); });
-  }
-
-  var saved = 'en';
-  try { saved = localStorage.getItem('lang') || 'en'; } catch (e) {}
-  setLang(saved === 'fa' ? 'fa' : 'en');
-
-  document.querySelectorAll('.copy').forEach(function (btn) {
-    var label = btn.textContent;
-    btn.addEventListener('click', function () {
-      var text = btn.closest('.cmd').querySelector('pre').innerText;
-      var done = function () {
-        btn.textContent = 'copied';
-        btn.classList.add('done');
-        setTimeout(function () {
-          btn.textContent = label;
-          btn.classList.remove('done');
-        }, 1200);
-      };
-      if (navigator.clipboard && window.isSecureContext) {
-        navigator.clipboard.writeText(text).then(done);
-      } else {
-        var ta = document.createElement('textarea');
-        ta.value = text;
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-        done();
-      }
-    });
-  });
-})();
-</script>
+</div>
+</main>
+<footer><div class="wrap"><a href="index.html"><span lang="en">← dotfiles home</span><span lang="fa">← خانهٔ دات‌فایلز</span></a> · <a href="https://github.com/mehdichamani/dotfiles"><span lang="en">repo</span><span lang="fa">ریپو</span></a> · <a href="https://www.chezmoi.io/"><span lang="en">chezmoi.io</span><span lang="fa">chezmoi.io</span></a> · <a href="https://ajbv.ir"><span lang="en">ajbv.ir</span><span lang="fa">ajbv.ir</span></a></div></footer>
+<script src="site.js"></script>
 </body>
 </html>

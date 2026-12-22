@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr" data-lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>win-remote — Windows access, three scripts · dotfiles</title>
+<meta name="description" content="Three one-line scripts for Windows: a temporary PowerShell shell, temporary real SSH, and a permanent SSH server on a fresh box you cannot reach yet.">
+<meta name="theme-color" content="#1e1e2e">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%23cba6f7'/%3E%3Crect x='26' y='26' width='17' height='17' fill='%231e1e2e'/%3E%3Crect x='57' y='26' width='17' height='17' fill='%231e1e2e'/%3E%3Crect x='26' y='57' width='17' height='17' fill='%231e1e2e'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script>try{var l=localStorage.getItem('lang');if(l==='fa'){var d=document.documentElement;d.lang='fa';d.dir='rtl';d.dataset.lang='fa';}}catch(e){}</script>
+</head>
+<body>
+<a class="skip" href="#main"><span lang="en">Skip to content</span><span lang="fa">پرش به محتوا</span></a>
+<div class="top"><div class="wrap">
+  <a class="brand" href="index.html"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="1.5" y="1.5" width="17" height="17" rx="3" stroke="currentColor" stroke-width="1.6"/><rect x="6" y="6" width="5" height="5" fill="currentColor"/><rect x="12.5" y="12.5" width="2.5" height="2.5" fill="currentColor"/></svg>dotfiles</a>
+  <nav class="main" aria-label="Main"><a href="index.html"><span lang="en">Home</span><span lang="fa">خانه</span></a><a href="win-remote.html" class="active"><span lang="en">win-remote</span><span lang="fa">win-remote</span></a></nav>
+  <div class="side">
+    <div class="tabs" role="tablist" aria-label="Language">
+      <button type="button" class="tab" data-lang="en" aria-selected="true">EN</button>
+      <button type="button" class="tab" data-lang="fa" aria-selected="false">فارسی</button>
+    </div>
+    <a class="gh" href="https://github.com/mehdichamani/dotfiles">GitHub</a>
+  </div>
+</div></div>
+<main id="main">
+<div lang="en" dir="ltr">
+<div class="wrap" style="padding-top:36px">
+  <p class="crumb"><a href="index.html">← dotfiles</a> / win-remote</p>
+  <h1 class="pagetitle" style="font-family:var(--sans)">Windows access, three scripts</h1>
+  <p class="tagline">One line each: a temporary shell, temporary real SSH, or a <b>permanent SSH server</b> on a fresh box. Details are folded under each one.</p>
+</div>
+<div class="wrap">
+  <section class="tool" id="win-exec">
+    <div class="toolname">win-exec.ps1</div>
+    <p class="tag">Temporary PowerShell shell on any Windows box in the LAN. Nothing installed.</p>
+    <div class="cmd"><div class="cmdhead"><span class="lbl">one line — any PowerShell window</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>irm https://mehdichamani.github.io/dotfiles/win-exec.ps1 | iex</pre></div>
+    <details class="acc">
+      <summary>Details — token, lifetime, step by step</summary>
+      <div class="inner">
+        <div class="note">The banner prints <code>elevation</code>, <code>address</code>, <code>port</code> and <code>token</code>.
+        The token is 8 random digits per run (you can pin it with <code>-Token</code>, but better not to).
+        <code>-Life 30</code> stops by itself after 30 minutes; <code>Ctrl+C</code> also removes the listener and the firewall rule.</div>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">or step by step — 1 · download</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>Invoke-WebRequest -Uri <span class="s">"https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-exec.ps1"</span> -OutFile <span class="s">"$HOME\Downloads\win-exec.ps1"</span></pre></div>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">2 · unblock</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>Unblock-File <span class="s">"$HOME\Downloads\win-exec.ps1"</span></pre></div>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">3 · run</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$HOME\Downloads\win-exec.ps1"</span> <span class="v">-Life 30</span></pre></div>
+      </div>
+    </details>
+  </section>
+
+  <section class="tool" id="win-ssh-temp">
+    <div class="toolname">win-ssh-temp.ps1</div>
+    <p class="tag">Temporary <b>real SSH</b> — scp, tunnels, interactive shell. Measured <b>91 MB/s up · 102 MB/s down</b> on gigabit LAN. Cleans up after <code>-LifeMinutes</code>.</p>
+    <div class="cmd"><div class="cmdhead"><span class="lbl">one line — admin PowerShell window (repo key, fingerprint-pinned)</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>irm https://mehdichamani.github.io/dotfiles/win-ssh-temp.ps1 | iex</pre></div>
+    <details class="acc">
+      <summary>Details — session key, connect, teardown</summary>
+      <div class="inner">
+        <div class="cmd"><div class="cmdhead"><span class="lbl">1 — optional, on Linux: a one-shot key instead of the repo key</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>ssh-keygen -q -t ed25519 -f /tmp/wa-session -N <span class="s">''</span> -C wa-session
+cat /tmp/wa-session.pub   <span class="c"># only needed for the one-shot variant (as -PubKey, or session.pub below)</span></pre></div>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">2 — on Windows, step by step: script + binary</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre><span class="v">$d</span> = <span class="s">"$env:USERPROFILE\Desktop\wa"</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force
+iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-ssh-temp.ps1 -OutFile <span class="s">"$d\win-ssh-temp.ps1"</span>
+iwr https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-Win64.zip -OutFile <span class="s">"$d\OpenSSH-Win64.zip"</span>
+<span class="c"># optional: save a one-shot public key as $d\session.pub (omit it to use the repo key), then run in an admin PowerShell:</span>
+powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$d\win-ssh-temp.ps1"</span> <span class="v">-Port 2233 -LifeMinutes 30</span></pre></div>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">3 — connect from Linux</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>ssh -p 2233 &lt;user&gt;@&lt;ip&gt;    <span class="c"># repo key, no password prompt</span>
+ssh -i /tmp/wa-session -p 2233 &lt;user&gt;@&lt;ip&gt;   <span class="c"># only with a one-shot key</span>
+scp -P 2233 ./file &lt;user&gt;@&lt;ip&gt;:C:/Users/&lt;user&gt;/</pre></div>
+        <div class="note">When it ends it stops <code>sshd</code>, deletes the firewall rule, removes the key line from the
+        user's <code>.ssh\authorized_keys</code> (same model as the permanent installer) and restores
+        the default Windows shell. The private key never leaves Linux, and the Windows user must be an
+        Administrator. The port accepts any source by default (key-only auth is the boundary, and behind
+        NAT/port-forwards the source is never the local subnet) — restrict it with <code>-RemoteAddress LocalSubnet</code> on a trusted LAN.</div>
+      </div>
+    </details>
+  </section>
+
+  <section class="tool" id="win-sshd-install">
+    <div class="toolname">win-sshd-install.ps1</div>
+    <p class="tag"><b>Permanent</b> SSH on a fresh Windows you cannot reach yet — no SSH, no transfer tool, nobody types a key. The script elevates itself, fetches its own public key, and prints the address to read back.</p>
+    <div class="cmd"><div class="cmdhead"><span class="lbl">one line — any PowerShell window on that box (click Yes on UAC)</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>irm https://mehdichamani.github.io/dotfiles/win-sshd-install.ps1 | iex</pre></div>
+    <details class="acc">
+      <summary>Details — what it installs, verify, fallback</summary>
+      <div class="inner">
+        <p>Installs OpenSSH Preview 10.4 via winget (post-quantum <code>mlkem768x25519-sha256</code>), PowerShell 7.6.11
+        as the SSH shell, the Automatic service and a Private firewall rule for port 22. The public key
+        (<code>win-sshd-install.pub</code>) is downloaded from this repo, verified against the fingerprint pinned in the
+        script, and installed into the logged-in user's <code>.ssh\authorized_keys</code>. Takes a few minutes — mostly downloads.</p>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">from Linux — verify</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>ssh &lt;user&gt;@&lt;ip&gt;    <span class="c"># key login, no password prompt</span>
+ssh -vv &lt;user&gt;@&lt;ip&gt; 2&gt;&amp;1 | grep <span class="s">'kex: algorithm'</span>   <span class="c"># expect mlkem768x25519-sha256</span></pre></div>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">fallback — two stages, if the one-liner misbehaves</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre><span class="c"># stage 1, any PowerShell window: fetch the files</span>
+<span class="v">$d</span> = <span class="s">'C:\wa'</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force | Out-Null
+iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.ps1 -OutFile <span class="s">"$d\win-sshd-install.ps1"</span>
+iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.pub -OutFile <span class="s">"$d\win-sshd-install.pub"</span>
+Unblock-File <span class="s">"$d\win-sshd-install.ps1"</span>
+<span class="c"># stage 2, admin terminal:</span>
+powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">C:\wa\win-sshd-install.ps1</span> <span class="v">-PubKeyFile C:\wa\win-sshd-install.pub</span></pre></div>
+        <div class="note">The key in this repo is a <b>public</b> key — publishing it is safe, and the private key never leaves Linux.
+        Password fallback stays on as a recovery path; after a key login works, re-run with <code>-OnlyKey</code> to close it.
+        Removing the key file from GitHub does <b>not</b> revoke copies already installed on machines.
+        Temporary and permanent modes never run at the same time on one box.
+        Preview builds are officially non-production — the accepted trade for post-quantum key exchange.</div>
+      </div>
+    </details>
+  </section>
+
+  <details class="acc">
+    <summary>Download failed? DNS troubleshooting</summary>
+    <div class="inner">
+      <p>The error <code>The remote name could not be resolved</code> means the name never turned into an IP —
+      it is not the proxy and not the firewall. Test first:</p>
+      <div class="cmd"><div class="cmdhead"><span class="lbl">detect</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>Resolve-DnsName raw.githubusercontent.com -Type A -QuickTimeout
+Resolve-DnsName raw.githubusercontent.com -Type A -Server 1.1.1.1</pre></div>
+      <p>If the first one comes back <b>empty</b> and the second returns an IP, the local resolver is filtering.
+      Change it with admin rights (the active interface is found automatically):</p>
+      <div class="cmd"><div class="cmdhead"><span class="lbl">fix</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre><span class="v">$i</span> = (Get-NetRoute -DestinationPrefix <span class="s">'0.0.0.0/0'</span> | Sort-Object RouteMetric | Select-Object -First 1).InterfaceAlias
+Set-DnsClientServerAddress -InterfaceAlias <span class="v">$i</span> -ServerAddresses 1.1.1.1,8.8.8.8
+Clear-DnsClientCache</pre></div>
+      <div class="cmd"><div class="cmdhead"><span class="lbl">back to DHCP</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>Set-DnsClientServerAddress -InterfaceAlias <span class="v">$i</span> -ResetServerAddresses; Clear-DnsClientCache</pre></div>
+      <div class="note">More durable: Windows 11 DoH —
+      <code>netsh dns add encryption server=1.1.1.1 dohtemplate=https://cloudflare-dns.com/dns-query autoupgrade=yes</code></div>
+    </div>
+  </details>
+  <p class="mut"><a href="index.html">← dotfiles home</a></p>
+</div>
+</div>
+<div lang="fa" dir="rtl">
+<div class="wrap" style="padding-top:36px">
+  <p class="crumb"><a href="index.html">← دات‌فایلز</a> / win-remote</p>
+  <h1 class="pagetitle" style="font-family:var(--sans)">دسترسی به ویندوز، سه اسکریپت</h1>
+  <p class="tagline">هر کدام یک خط: شل موقت، SSH واقعی موقت، یا <b>سرور SSH دائمی</b> روی یک ویندوز تازه. توضیحات بیشتر زیر هرکدام تا شده است.</p>
+</div>
+<div class="wrap">
+  <section class="tool" id="win-exec">
+    <div class="toolname">win-exec.ps1</div>
+    <p class="tag">شل موقت PowerShell روی هر ویندوز در شبکهٔ محلی. چیزی نصب نمی‌شود.</p>
+    <div class="cmd"><div class="cmdhead"><span class="lbl">تک‌خطی — در هر پنجرهٔ PowerShell</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>irm https://mehdichamani.github.io/dotfiles/win-exec.ps1 | iex</pre></div>
+    <details class="acc">
+      <summary>جزئیات — توکن، مدت اجرا، روش قدم‌به‌قدم</summary>
+      <div class="inner">
+        <div class="note">بنر بالا <code>elevation</code>، <code>address</code>، <code>port</code> و <code>token</code> را چاپ می‌کند؛
+        توکن هر اجرا ۸ رقم تصادفی است (با <code>-Token</code> می‌توانی ثابتش کنی، ولی بهتر است نکنی).
+        <code>-Life 30</code> یعنی بعد از ۳۰ دقیقه خودش خاموش می‌شود؛ <code>Ctrl+C</code> هم لیسنر و رول فایروال را پاک می‌کند.</div>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">یا قدم‌به‌قدم — ۱ · دانلود</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>Invoke-WebRequest -Uri <span class="s">"https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-exec.ps1"</span> -OutFile <span class="s">"$HOME\Downloads\win-exec.ps1"</span></pre></div>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">۲ · آنبلاک</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>Unblock-File <span class="s">"$HOME\Downloads\win-exec.ps1"</span></pre></div>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">۳ · اجرا</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$HOME\Downloads\win-exec.ps1"</span> <span class="v">-Life 30</span></pre></div>
+      </div>
+    </details>
+  </section>
+
+  <section class="tool" id="win-ssh-temp">
+    <div class="toolname">win-ssh-temp.ps1</div>
+    <p class="tag"><b>SSH واقعی</b> موقت — scp، تونل و شل تعاملی. در تست واقعی <b>۹۱MB/s آپلود · ۱۰۲MB/s دانلود</b> روی شبکهٔ گیگابیتی. بعد از <code>-LifeMinutes</code> خودش را پاک می‌کند.</p>
+    <div class="cmd"><div class="cmdhead"><span class="lbl">تک‌خطی — پنجرهٔ PowerShell ادمین (کلید ریپو، فینگرپرینت پین‌شده)</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>irm https://mehdichamani.github.io/dotfiles/win-ssh-temp.ps1 | iex</pre></div>
+    <details class="acc">
+      <summary>جزئیات — کلید سشن، اتصال و پاک‌سازی</summary>
+      <div class="inner">
+        <div class="cmd"><div class="cmdhead"><span class="lbl">۱ — اختیاری، روی لینوکس: کلید یک‌بارمصرف به‌جای کلید ریپو</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>ssh-keygen -q -t ed25519 -f /tmp/wa-session -N <span class="s">''</span> -C wa-session
+cat /tmp/wa-session.pub   <span class="c"># فقط برای حالت یک‌بارمصرف لازم است</span></pre></div>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">۲ — روی ویندوز قدم‌به‌قدم: اسکریپت + باینری</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre><span class="v">$d</span> = <span class="s">"$env:USERPROFILE\Desktop\wa"</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force
+iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-ssh-temp.ps1 -OutFile <span class="s">"$d\win-ssh-temp.ps1"</span>
+iwr https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-Win64.zip -OutFile <span class="s">"$d\OpenSSH-Win64.zip"</span>
+<span class="c"># اختیاری: کلید یک‌بارمصرف را در $d\session.pub ذخیره کن (بدون آن از کلید ریپو استفاده می‌شود)، بعد در PowerShell ادمین اجرا کن:</span>
+powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$d\win-ssh-temp.ps1"</span> <span class="v">-Port 2233 -LifeMinutes 30</span></pre></div>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">۳ — از لینوکس وصل شو</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>ssh -p 2233 &lt;user&gt;@&lt;ip&gt;    <span class="c"># repo key, no password prompt</span>
+ssh -i /tmp/wa-session -p 2233 &lt;user&gt;@&lt;ip&gt;   <span class="c"># only with a one-shot key</span>
+scp -P 2233 ./file &lt;user&gt;@&lt;ip&gt;:C:/Users/&lt;user&gt;/</pre></div>
+        <div class="note">در پایان، خودش <code>sshd</code> را می‌خواباند، رول فایروال را حذف می‌کند، خط کلید را از
+        <code>.ssh\authorized_keys</code> کاربر پاک می‌کند (همان مدل نصب‌کنندهٔ دائمی) و
+        پوستهٔ پیش‌فرض ویندوز را برمی‌گرداند. کلید خصوصی هیچ‌وقت از لینوکس خارج نمی‌شود و کاربر ویندوز باید
+        Administrator باشد. پورت به‌صورت پیش‌فرض از هر سورسی قبول می‌کند (مرز امنیتی احراز هویت با کلید است
+        و پشت NAT/فورward سورس هیچ‌وقت ساب‌نت لوکال نیست) — روی LAN مورداعتماد با <code>-RemoteAddress LocalSubnet</code> محدودش کن.</div>
+      </div>
+    </details>
+  </section>
+
+  <section class="tool" id="win-sshd-install">
+    <div class="toolname">win-sshd-install.ps1</div>
+    <p class="tag"><b>SSH دائمی</b> روی یک ویندوز تازه که هنوز هیچ دسترسی‌ای به آن نداری — نه SSH هست، نه ابزار انتقال فایل، و کسی کلید تایپ نمی‌کند. اسکریپت خودش را ارتقا می‌دهد، کلید عمومی خودش را می‌گیرد و آدرس را چاپ می‌کند تا برایت خوانده شود.</p>
+    <div class="cmd"><div class="cmdhead"><span class="lbl">تک‌خطی — روی همان ماشین، هر پنجرهٔ PowerShell (روی UAC گزینهٔ Yes)</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>irm https://mehdichamani.github.io/dotfiles/win-sshd-install.ps1 | iex</pre></div>
+    <details class="acc">
+      <summary>جزئیات — چه چیزی نصب می‌شود، راستی‌آزمایی، فالبک</summary>
+      <div class="inner">
+        <p>OpenSSH ‏Preview ‏۱۰٫۴ را با winget نصب می‌کند (تبادل کلید Post-Quantum ‏<code>mlkem768x25519-sha256</code>)،
+        پاورشل ۷٫۶٫۱۱ را شل SSH می‌کند، سرویس Automatic و رول فایروال Private برای پورت ۲۲ می‌سازد.
+        کلید عمومی (<code>win-sshd-install.pub</code>) از همین ریپو دانلود، با فینگرپرینت پین‌شده داخل اسکریپت راستی‌آزمایی
+        و در <code>.ssh\authorized_keys</code> کاربرِ لاگین‌شده نصب می‌شود. چند دقیقه طول می‌کشد — بیشترش دانلود است.</p>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">از لینوکس — راستی‌آزمایی</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>ssh &lt;user&gt;@&lt;ip&gt;    <span class="c"># ورود با کلید، بدون پرسیدن پسورد</span>
+ssh -vv &lt;user&gt;@&lt;ip&gt; 2&gt;&amp;1 | grep <span class="s">'kex: algorithm'</span>   <span class="c"># انتظار: mlkem768x25519-sha256</span></pre></div>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">فالبک دومرحله‌ای — فقط اگر تک‌خطی جواب نداد</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre><span class="c"># مرحلهٔ ۱، هر پنجرهٔ PowerShell: گرفتن فایل‌ها</span>
+<span class="v">$d</span> = <span class="s">'C:\wa'</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force | Out-Null
+iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.ps1 -OutFile <span class="s">"$d\win-sshd-install.ps1"</span>
+iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.pub -OutFile <span class="s">"$d\win-sshd-install.pub"</span>
+Unblock-File <span class="s">"$d\win-sshd-install.ps1"</span>
+<span class="c"># مرحلهٔ ۲، ترمینال ادمین:</span>
+powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">C:\wa\win-sshd-install.ps1</span> <span class="v">-PubKeyFile C:\wa\win-sshd-install.pub</span></pre></div>
+        <div class="note">کلید داخل این ریپو یک کلید <b>عمومی</b> است — منتشرکردنش امن است و کلید خصوصی هیچ‌وقت از لینوکس خارج نمی‌شود.
+        فالبک پسورد به‌عنوان راه برگشت روشن می‌ماند؛ بعد از اینکه لاگین با کلید کار کرد، اسکریپت را با <code>-OnlyKey</code>
+        دوباره اجرا کن تا بسته شود. حذف فایل کلید از گیت‌هاب، کپی‌هایی را که روی ماشین‌ها نصب شده‌اند revoke
+        <b>نمی‌کند</b>. حالت موقت و دائمی روی یک ماشین هم‌زمان اجرا نمی‌شوند. بیلدهای Preview رسماً non-production هستند —
+        مصالحهٔ پذیرفته‌شده برای تبادل کلید Post-Quantum.</div>
+      </div>
+    </details>
+  </section>
+
+  <details class="acc">
+    <summary>اگه دانلود نشد — عیب‌یابی DNS</summary>
+    <div class="inner">
+      <p>خطای <code>The remote name could not be resolved</code> یعنی اسم به IP تبدیل نشده؛
+      نه پروکسی، نه فایروال. اول تست کن:</p>
+      <div class="cmd"><div class="cmdhead"><span class="lbl">تشخیص</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>Resolve-DnsName raw.githubusercontent.com -Type A -QuickTimeout
+Resolve-DnsName raw.githubusercontent.com -Type A -Server 1.1.1.1</pre></div>
+      <p>اگه اولی <b>خالی</b> بود و دومی IP داد → resolver محلی فیلتر می‌کند. با دسترسی ادمین عوضش کن (اینترفیس فعال خودکار پیدا می‌شود):</p>
+      <div class="cmd"><div class="cmdhead"><span class="lbl">اصلاح</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre><span class="v">$i</span> = (Get-NetRoute -DestinationPrefix <span class="s">'0.0.0.0/0'</span> | Sort-Object RouteMetric | Select-Object -First 1).InterfaceAlias
+Set-DnsClientServerAddress -InterfaceAlias <span class="v">$i</span> -ServerAddresses 1.1.1.1,8.8.8.8
+Clear-DnsClientCache</pre></div>
+      <div class="cmd"><div class="cmdhead"><span class="lbl">برگشت به DHCP</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>Set-DnsClientServerAddress -InterfaceAlias <span class="v">$i</span> -ResetServerAddresses; Clear-DnsClientCache</pre></div>
+      <div class="note">پایدارتر: DoH ویندوز ۱۱ —
+      <code>netsh dns add encryption server=1.1.1.1 dohtemplate=https://cloudflare-dns.com/dns-query autoupgrade=yes</code></div>
+    </div>
+  </details>
+  <p class="mut"><a href="index.html">← خانهٔ دات‌فایلز</a></p>
+</div>
+</div>
+</main>
+<footer><div class="wrap"><a href="index.html"><span lang="en">← dotfiles home</span><span lang="fa">← خانهٔ دات‌فایلز</span></a> · <a href="https://github.com/mehdichamani/dotfiles"><span lang="en">repo</span><span lang="fa">ریپو</span></a> · <a href="https://www.chezmoi.io/"><span lang="en">chezmoi.io</span><span lang="fa">chezmoi.io</span></a> · <a href="https://ajbv.ir"><span lang="en">ajbv.ir</span><span lang="fa">ajbv.ir</span></a></div></footer>
+<script src="site.js"></script>
+</body>
+</html>
