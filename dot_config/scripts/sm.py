@@ -849,13 +849,14 @@ def page_output(text: str) -> None:
         sys.stdout.write(text)
 
 
-def show_diff_details(
+def show_diff_text(
     left_name: str,
     left_dir: Path,
     right_name: str,
     right_dir: Path,
     diff_summary: Dict[str, List[str]],
 ) -> None:
+    """Plain-text unified diff — fallback when no diff editor is available."""
     modified = diff_summary.get("modified", [])
     only_left = diff_summary.get("only_left", [])
     only_right = diff_summary.get("only_right", [])
@@ -884,6 +885,150 @@ def show_diff_details(
             path = right_dir / name
             lines.append(f"  - {name}  {DIM}({path.stat().st_size if path.exists() else 0:,} bytes){RESET}")
     page_output("".join(lines) + "\n")
+
+
+VSCODE_FAMILY = ("code", "cursor", "agy")
+
+
+def _editor_argv(raw: str) -> Optional[Tuple[str, List[str]]]:
+    """Turn an editor command into (label, argv) with side-by-side diff flags."""
+    import shlex
+
+    try:
+        parts = shlex.split(raw)
+    except ValueError:
+        return None
+    if not parts or shutil.which(parts[0]) is None:
+        return None
+    binary = Path(parts[0]).name
+    if binary.lower().endswith((".cmd", ".exe")):
+        binary = binary.rsplit(".", 1)[0]
+    if binary in VSCODE_FAMILY:
+        label = {"code": "VS Code", "cursor": "Cursor", "agy": "Antigravity"}.get(binary, binary)
+        for flag in ("--wait", "--diff"):
+            if flag not in parts:
+                parts.append(flag)
+    elif binary in ("nvim", "vim"):
+        label = binary
+        if "-d" not in parts and "--diff" not in parts:
+            parts.append("-d")
+    else:
+        label = binary
+    return label, parts
+
+
+def _diff_editor_command() -> Optional[Tuple[str, List[str]]]:
+    """Pick the side-by-side diff editor: VS Code first, then nvim/vim.
+
+    SM_DIFF_EDITOR overrides the choice (e.g. ``SM_DIFF_EDITOR=nvim``).
+    Returns (label, argv prefix), or None when no editor is available.
+    """
+    override = os.environ.get("SM_DIFF_EDITOR", "").strip()
+    if override:
+        picked = _editor_argv(override)
+        if picked:
+            return picked
+        print(f"{YELLOW}⚠️  SM_DIFF_EDITOR={override!r} not found; auto-detecting instead.{RESET}")
+    for binary in ("code", "nvim", "vim"):
+        picked = _editor_argv(binary)
+        if picked:
+            return picked
+    return None
+
+
+def _open_side_by_side(
+    label: str,
+    cmd: List[str],
+    name: str,
+    left_path: Optional[Path],
+    right_path: Optional[Path],
+) -> bool:
+    """Open one file pair side-by-side; a missing side opens as an empty file."""
+    with tempfile.TemporaryDirectory(prefix="sm_diff_") as stage:
+        def _side(path: Optional[Path], side: str) -> Path:
+            if path is not None and path.exists():
+                return path
+            empty = Path(stage) / side / name
+            empty.parent.mkdir(parents=True, exist_ok=True)
+            empty.write_bytes(b"")
+            return empty
+
+        left = _side(left_path, "left")
+        right = _side(right_path, "right")
+        print(f"{DIM}Opening {name} in {label}: "
+              f"{left_path if left_path is not None else '(missing)'}{RESET} ↔ "
+              f"{right_path if right_path is not None else '(missing)'}{RESET}")
+        try:
+            result = subprocess.run([*cmd, str(left), str(right)])
+        except OSError as exc:
+            print(f"{RED}❌ Could not launch {label}: {exc}{RESET}")
+            return False
+        return result.returncode == 0
+
+
+def show_diff_details(
+    left_name: str,
+    left_dir: Path,
+    right_name: str,
+    right_dir: Path,
+    diff_summary: Dict[str, List[str]],
+) -> None:
+    """Show differences side-by-side (like cdiff): VS Code first, else nvim.
+
+    Falls back to the plain-text diff when no editor is available or stdin
+    is not a tty. A file that exists on only one side is diffed against an
+    empty placeholder so its full content is still visible.
+    """
+    modified = diff_summary.get("modified", [])
+    only_left = diff_summary.get("only_left", [])
+    only_right = diff_summary.get("only_right", [])
+
+    if not modified and not only_left and not only_right:
+        print(f"{GREEN}✔ No differences to display.{RESET}")
+        return
+
+    picked = _diff_editor_command()
+    if picked is None or not sys.stdin.isatty():
+        show_diff_text(left_name, left_dir, right_name, right_dir, diff_summary)
+        return
+    label, cmd = picked
+
+    entries: List[Tuple[str, Optional[Path], Optional[Path], str]] = []
+    for name in modified:
+        entries.append((name, left_dir / name, right_dir / name, "changed"))
+    for name in only_left:
+        entries.append((name, left_dir / name, None, f"only on {left_name}"))
+    for name in only_right:
+        entries.append((name, None, right_dir / name, f"only on {right_name}"))
+
+    print(f"\n{BOLD}Side-by-side diff ({label}): left = {left_name} · right = {right_name}{RESET}")
+    print(f"{DIM}A side where the file is missing opens empty. The local side is the "
+          f"real file; the peer/cloud side is a temp snapshot.{RESET}")
+    for index, (name, _left, _right, status) in enumerate(entries, start=1):
+        print(f"  {CYAN}[{index}]{RESET} {name}  {DIM}({status}){RESET}")
+
+    while True:
+        try:
+            choice = input(
+                f"{BOLD}Open diff [1-{len(entries)}/a=all/q=back]: {RESET}"
+            ).strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print("")
+            return
+        if choice in ("", "q", "quit", "back"):
+            return
+        if choice in ("a", "all"):
+            selected = entries
+        elif choice.isdigit() and 1 <= int(choice) <= len(entries):
+            selected = [entries[int(choice) - 1]]
+        else:
+            print(f"{YELLOW}Please enter a number (1-{len(entries)}), 'a' for all, or 'q'.{RESET}")
+            continue
+        for name, left_path, right_path, _status in selected:
+            if not _open_side_by_side(label, cmd, name, left_path, right_path):
+                print(f"{YELLOW}⚠️  {label} failed; showing the text diff instead.{RESET}")
+                show_diff_text(left_name, left_dir, right_name, right_dir, diff_summary)
+                return
 
 
 # ==============================================================================
@@ -1061,34 +1206,36 @@ def sync_peer_p2p(
                 bits.append(f"overwrites {len(modified)} remote file(s)")
             return ", ".join(bits) if bits else "nothing to push"
 
-        print(f"{BOLD}Choose action for {peer}:{RESET}")
-        if can_pull:
-            if modified:
-                desc = f"overwrites {len(modified)} local file(s)"
-                if only_remote:
-                    desc += f", adds {len(only_remote)}"
-            else:
-                desc = f"adds {len(only_remote)} file(s)"
-            print(f"  {CYAN}[l]{RESET} Pull from {peer}  {DIM}({desc}){RESET}")
-        if can_push:
-            print(f"  {CYAN}[p]{RESET} Push to {peer}    {DIM}({_push_desc()}){RESET}")
-        if only_remote:
-            print(f"  {RED}[m]{RESET} Push & mirror {peer}  "
-                  f"{RED}(deletes {len(only_remote)} extra file(s) on {peer}){RESET}")
-        print(f"  {YELLOW}[d]{RESET} Show diff")
-        print(f"  {DIM}[q]{RESET} Cancel")
+        while True:
+            print(f"{BOLD}Choose action for {peer}:{RESET}")
+            if can_pull:
+                if modified:
+                    desc = f"overwrites {len(modified)} local file(s)"
+                    if only_remote:
+                        desc += f", adds {len(only_remote)}"
+                else:
+                    desc = f"adds {len(only_remote)} file(s)"
+                print(f"  {CYAN}[l]{RESET} Pull from {peer}  {DIM}({desc}){RESET}")
+            if can_push:
+                print(f"  {CYAN}[p]{RESET} Push to {peer}    {DIM}({_push_desc()}){RESET}")
+            if only_remote:
+                print(f"  {RED}[m]{RESET} Push & mirror {peer}  "
+                      f"{RED}(deletes {len(only_remote)} extra file(s) on {peer}){RESET}")
+            print(f"  {YELLOW}[d]{RESET} Show diff (side-by-side)")
+            print(f"  {DIM}[q]{RESET} Cancel")
 
-        choices = (["l"] if can_pull else []) + (["p"] if can_push else []) \
-            + (["m"] if only_remote else []) + ["d", "q"]
-        try:
-            choice = input(f"{BOLD}Action [{'/'.join(choices)}]: {RESET}").strip().lower()
-        except (KeyboardInterrupt, EOFError):
-            print("")
-            return True
+            choices = (["l"] if can_pull else []) + (["p"] if can_push else []) \
+                + (["m"] if only_remote else []) + ["d", "q"]
+            try:
+                choice = input(f"{BOLD}Action [{'/'.join(choices)}]: {RESET}").strip().lower()
+            except (KeyboardInterrupt, EOFError):
+                print("")
+                return True
 
-        if choice in ("d", "diff", "details"):
-            show_diff_details(f"local ({host})", paths.ssh_dir, f"peer:{peer}", remote_stage, summary)
-            return True
+            if choice in ("d", "diff", "details"):
+                show_diff_details(f"local ({host})", paths.ssh_dir, f"peer:{peer}", remote_stage, summary)
+                continue
+            break
 
         if choice == "l" and can_pull:
             create_backup(paths, f"pre-sync-{peer}")
@@ -2043,14 +2190,14 @@ def build_parser() -> argparse.ArgumentParser:
     pull.add_argument("-v", "--version", type=int, default=None, help="Cloud snapshot version (1-5)")
     pull.add_argument("-n", "--dry-run", action="store_true", help="Preview changes without writing")
     pull.add_argument("-y", "--yes", action="store_true", help="Apply without confirmation")
-    pull.add_argument("-d", "--diff", action="store_true", help="Show detailed line-by-line diff")
+    pull.add_argument("-d", "--diff", action="store_true", help="Show side-by-side diff (VS Code if available, else nvim)")
     pull.add_argument("--prune", action="store_true",
                       help="Delete local files that are not in the snapshot (off by default)")
 
     sync = subparsers.add_parser("sync", help="P2P mesh sync ~/.ssh with peer devices")
     sync.add_argument("peer", nargs="?", default="", help="Specific peer (e.g. s24) or empty for all")
     sync.add_argument("-n", "--dry-run", action="store_true", help="Preview differences without writing")
-    sync.add_argument("-d", "--diff", action="store_true", help="Show detailed line-by-line diff")
+    sync.add_argument("-d", "--diff", action="store_true", help="Show side-by-side diff (VS Code if available, else nvim)")
     sync.add_argument("-m", "--mirror", action="store_true", help="Push and delete extra files on the peer")
     sync.add_argument("--allow-remote", action="store_true",
                       help="Allow writing to the peer while running with --root")

@@ -11,7 +11,7 @@
     File path or partial name of the chezmoi managed file.
 
 .PARAMETER Editor
-    Diff editor command to use (default: nvim).
+    Diff editor command to use (default: auto — code if available, else nvim).
 
 .PARAMETER Reverse
     If specified, puts repo on the left and system on the right.
@@ -52,7 +52,7 @@ function cdiff {
         Write-Host "  target                File path or name of the chezmoi managed file."
         Write-Host "                        If omitted, an interactive picker (fzf) of modified files is shown.`n"
         Write-Host "Options:" -ForegroundColor Yellow
-        Write-Host "  -e, --editor <cmd>    Diff editor to use (default: nvim)"
+        Write-Host "  -e, --editor <cmd>    Diff editor to use (default: auto — code if available, else nvim)"
         Write-Host "  -r, --reverse         Reverse diff sides (repo on left, live system on right)"
         Write-Host "  -h, --help            Show this help message and exit`n"
         Write-Host "Examples:" -ForegroundColor Yellow
@@ -64,7 +64,7 @@ function cdiff {
         return
     }
 
-    # 1. Determine editor command (strictly nvim by default, or custom with -Editor)
+    # 1. Determine editor command (VS Code first, nvim fallback, or custom with -Editor)
     if ($Editor) {
         $editorParts = $Editor -split '\s+'
         $editorBinary = $editorParts[0]
@@ -74,8 +74,18 @@ function cdiff {
         }
         $selectedEditor = $Editor
     }
-    else {
+    elseif (Get-Command code -ErrorAction SilentlyContinue) {
+        $selectedEditor = "code"
+    }
+    elseif (Get-Command nvim -ErrorAction SilentlyContinue) {
         $selectedEditor = "nvim"
+    }
+    elseif (Get-Command vim -ErrorAction SilentlyContinue) {
+        $selectedEditor = "vim"
+    }
+    else {
+        Write-Error "No diff editor found. Install VS Code or nvim, or pass -Editor <cmd>."
+        return
     }
 
     # 2. If no target specified, inspect chezmoi status
@@ -181,7 +191,7 @@ function cdiff {
     $editorArgs = if ($editorParts.Count -gt 1) { $editorParts[1..($editorParts.Count - 1)] } else { @() }
 
     if ($editorBin -in @("code", "agy", "cursor")) {
-        & $editorBin @editorArgs --diff "$left" "$right"
+        & $editorBin @editorArgs --wait --diff "$left" "$right"
     }
     elseif ($editorBin -in @("nvim", "vim")) {
         & $editorBin @editorArgs -d "$left" "$right"

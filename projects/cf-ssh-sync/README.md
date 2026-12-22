@@ -35,7 +35,7 @@
 # ۱. همگام‌سازی مستقیم Peer-to-Peer
 sm sync              # همگام‌سازی با همه پیرهای فعال (devices.toml)
 sm sync work         # تعاملی: Push / Pull / Mirror / Details
-sm sync work -d      # نمایش خط‌به‌خط تفاوت‌ها
+sm sync work -d      # نمایش side-by-side تفاوت‌ها در VS Code (fallback: nvim)
 sm sync work -m      # Push + حذف فایل‌های مازاد روی پیر
 sm sync work -n      # Dry-run
 

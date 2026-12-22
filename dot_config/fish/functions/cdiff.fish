@@ -30,7 +30,7 @@ function cdiff --description "Visual live-vs-repo side-by-side diff editor for c
         echo "                        If omitted, an interactive picker (fzf) of modified files is shown."
         echo
         echo "$bold""Options:""$reset"
-        echo "  $cyan""-e, --editor <cmd>$reset    Diff editor to use (default: nvim)"
+        echo "  $cyan""-e, --editor <cmd>$reset    Diff editor to use (default: code if available, else nvim)"
         echo "  $cyan""-r, --reverse$reset         Reverse diff sides (repo on left, live system on right)"
         echo "  $cyan""-h, --help$reset            Show this help message and exit"
         echo
@@ -43,8 +43,8 @@ function cdiff --description "Visual live-vs-repo side-by-side diff editor for c
         return 0
     end
 
-    # 1. Determine editor command (strictly nvim by default, or custom with --editor)
-    set -l selected_editor "nvim"
+    # 1. Determine editor command (VS Code first, nvim fallback, or custom with --editor)
+    set -l selected_editor ""
     if set -q _flag_editor
         set -l editor_binary (string split ' ' -- $_flag_editor)[1]
         if not type -q "$editor_binary"
@@ -52,6 +52,15 @@ function cdiff --description "Visual live-vs-repo side-by-side diff editor for c
             return 1
         end
         set selected_editor $_flag_editor
+    else if type -q code
+        set selected_editor "code"
+    else if type -q nvim
+        set selected_editor "nvim"
+    else if type -q vim
+        set selected_editor "vim"
+    else
+        echo "Error: No diff editor found. Install VS Code or nvim, or pass -e <cmd>." >&2
+        return 1
     end
 
     # 2. If no target specified, inspect chezmoi status
