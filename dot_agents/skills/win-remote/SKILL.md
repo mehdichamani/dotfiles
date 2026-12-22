@@ -127,41 +127,54 @@ Do this as soon as you need more than a few hundred KB, `scp`, `rsync`-style
 transfers, port forwarding, or a shell that keeps state. On a 1 Gbit LAN the
 same 128 MiB file took **1.4 s over scp** versus minutes over the base64 channel.
 
-1. Generate a one-shot key here (the private half never leaves Linux):
+1. Default: no key transport at all. With no `-PubKey` and no `session.pub`,
+   the script downloads the repo main public key (`win-sshd-install.pub`),
+   verifies the fingerprint pinned in it, and installs it temporarily
+   (same user `.ssh\authorized_keys` model as the permanent installer).
+   One line from an admin console: `irm https://mehdichamani.github.io/dotfiles/win-ssh-temp.ps1 | iex`
+   (default port **2233** - `win-exec` keeps 2222).
+
+   Only for a borrowed/foreign box (a hard-killed run would leave the main
+   key line behind there), generate a one-shot key here instead (the private
+   half never leaves Linux) and pass it via `-PubKey` or `session.pub`:
 
    ```bash
    ssh-keygen -q -t ed25519 -f /tmp/wa-session -N '' -C wa-session
    cat /tmp/wa-session.pub    # one line, copy it to the Windows box
    ```
 
-2. Put the bundle next to each other on Windows - `win-ssh-temp.ps1`, the public key
-   saved as `session.pub`, and `OpenSSH-Win64.zip` only if the box has no
-   built-in `sshd.exe` (tiny11 / stripped images do not):
+2. Put the bundle next to each other on Windows - `win-ssh-temp.ps1`, an
+   optional one-shot public key saved as `session.pub`, and `OpenSSH-Win64.zip`
+   only if the box has no built-in `sshd.exe` (tiny11 / stripped images do not):
 
    ```powershell
    $d = "$env:USERPROFILE\Desktop\wa"; New-Item -ItemType Directory $d -Force | Out-Null
    iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-ssh-temp.ps1 -OutFile "$d\win-ssh-temp.ps1"
-   # session.pub: paste the single line, no wrapping
+   # session.pub (optional, one-shot key only): paste the single line, no wrapping
    iwr https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-Win64.zip -OutFile "$d\OpenSSH-Win64.zip"
    ```
 
 3. Run it in an **elevated console** and leave the window open:
 
    ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File "$d\win-ssh-temp.ps1" -Port 2222 -LifeMinutes 30
+   powershell -NoProfile -ExecutionPolicy Bypass -File "$d\win-ssh-temp.ps1" -Port 2233 -LifeMinutes 30
    ```
 
-   It prints `READY ip=... port=2222 user=<name>` and the command to use. The
-   user must be an administrator: the key goes into
-   `C:\ProgramData\ssh\administrators_authorized_keys` with the
-   Administrators+SYSTEM-only ACL that admin key auth requires.
+   It prints `READY ip=... port=2233 user=<name>`, the host-key fingerprint
+   and a ready-to-paste one-line `ssh` command (temp session: no stored
+   host entry needed). The user must be an administrator: the
+   key goes into the logged-in user's `.ssh\authorized_keys` with the
+   SYSTEM+user-only ACL (same model as `win-sshd-install`;
+   `administrators_authorized_keys` is never used, and any legacy
+   `wa-session` line there is cleaned on start).
 
 4. Use it:
 
    ```bash
-   ssh -i /tmp/wa-session -p 2222 <user>@<ip>                    # PowerShell prompt
-   scp -i /tmp/wa-session -P 2222 ./big.iso <user>@<ip>:C:/Users/<user>/
-   ssh -i /tmp/wa-session -p 2222 -N -L 3389:127.0.0.1:3389 <user>@<ip>
+   ssh -p 2233 <user>@<ip>                    # repo key (default), PowerShell prompt
+   ssh -i /tmp/wa-session -p 2233 <user>@<ip>   # only with a -PubKey one-shot key
+   scp -P 2233 ./big.iso <user>@<ip>:C:/Users/<user>/
+   ssh -p 2233 -N -L 3389:127.0.0.1:3389 <user>@<ip>
    ```
 
    The OpenSSH default shell is switched to PowerShell automatically (the old
@@ -181,7 +194,7 @@ Notes that cost time if ignored:
   process instead of your session:
 
   ```cmd
-  schtasks /create /tn wa-ssh /tr "powershell -NoProfile -ExecutionPolicy Bypass -File C:\wa\win-ssh-temp.ps1 -Port 2222 -LifeMinutes 30" /sc once /st 00:00 /ru SYSTEM /rl highest /f
+  schtasks /create /tn wa-ssh /tr "powershell -NoProfile -ExecutionPolicy Bypass -File C:\wa\win-ssh-temp.ps1 -Port 2233 -LifeMinutes 30" /sc once /st 00:00 /ru SYSTEM /rl highest /f
   schtasks /run /tn wa-ssh
   del /q C:\ProgramData\win-ssh.log
   type C:\ProgramData\win-ssh.log
@@ -190,12 +203,15 @@ Notes that cost time if ignored:
   schtasks /delete /tn wa-ssh /f
   ```
 
-  It runs as SYSTEM, which is fine: the key still lands in
-  `administrators_authorized_keys`, and the port/username are known from
+  It runs as SYSTEM, which is fine: the key still lands in the target
+  user's `.ssh\authorized_keys`, and the port/username are known from
   `win-exec`, so the `READY` banner is only a convenience.
-- The firewall rule is scoped to `LocalSubnet` on purpose. A client on another
-  VLAN gets "connection timed out during banner exchange" - rerun with
-  `-RemoteAddress 10.0.0.0/8` (or `Any` on a trusted network).
+- The firewall rule defaults to `-RemoteAddress Any` on purpose: behind
+  NAT/port-forwards (dockur/QEMU rigs, VPNs) the source is never the guest's
+  LocalSubnet, and a LocalSubnet-scoped rule silently drops the SYN
+  ("connection timed out during banner exchange"). Key-only auth plus the
+  short lifetime is the boundary; pass `-RemoteAddress LocalSubnet` only
+  on a trusted LAN where the client really is same-subnet.
 - Re-running is safe: a hard-killed run leaves sshd holding the port, a rule
   and a key line behind; the next start purges all three before adding its own.
 - Tenant/short-lived VMs often have a wrong clock; the lifetime timer only
@@ -238,8 +254,8 @@ on a terminating error, -1 when killed by the timeout).
 | second client hangs while the first is idle | fixed by `-Idle`; a silent client is dropped after 120 s |
 | `connection closed` right away | server window was closed; restart it |
 | `iwr` from Linux port:8099 never connects | `ufw` drop, not a Windows problem - `sudo ufw status`, use an allowed port |
-| ssh connects, then "timed out during banner exchange" | the inbound rule is `LocalSubnet` and the client sits in another subnet, or the rule was never created (not elevated) |
-| sshd is listening but `ssh` says `Permission denied (publickey)` | key not in `administrators_authorized_keys`, wrong ACL, or the user is not an administrator |
+| ssh connects, then "timed out during banner exchange" | a leftover LocalSubnet-scoped rule from an older run is dropping the NAT source, or the rule was never created (not elevated) - re-run with default `Any` |
+| sshd is listening but `ssh` says `Permission denied (publickey)` | key not in the user's `.ssh\authorized_keys`, wrong ACL, or the user is not an administrator |
 | `win-ssh-temp` dies when the starting connection closes | it was started inside an SSH session job; start it from the console or via `schtasks` |
 | `win-ssh-temp` says "no built-in sshd.exe ... no OpenSSH-Win64.zip" | put the zip next to the script (stripped images have no OpenSSH) |
 | `scp` slower than expected | check the link (`iperf3`), not the script - 90-100 MB/s is what a 1 Gbit LAN gives |
@@ -249,7 +265,7 @@ on a terminating error, -1 when killed by the timeout).
 Orphaned listener (window gone, port still open):
 
 ```powershell
-Get-NetTCPConnection -LocalPort 2222 -State Listen | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }
+foreach ($p in 2222, 2233) { Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force } }
 ```
 
 ## Cleanup check
@@ -259,7 +275,7 @@ process) skips it. Verify on Windows:
 
 ```powershell
 Get-NetFirewallRule -Group win-exec,wa-ssh -ErrorAction SilentlyContinue | ft DisplayName,Enabled
-Get-Content C:\ProgramData\ssh\administrators_authorized_keys -ErrorAction SilentlyContinue
+Get-Content "$env:USERPROFILE\.ssh\authorized_keys" -ErrorAction SilentlyContinue | Select-String wa-session
 Test-Path C:\ProgramData\wa-ssh, C:\ProgramData\win-ssh.log
 ```
 

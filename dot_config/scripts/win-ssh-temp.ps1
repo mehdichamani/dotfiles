@@ -11,27 +11,44 @@
   What it does:
     1. finds sshd.exe (built-in %SystemRoot%\System32\OpenSSH, or the portable
        OpenSSH-Win64.zip next to this script, extracted to %ProgramData%\wa-ssh)
-    2. installs the session public key into administrators_authorized_keys with
-       the Administrators+SYSTEM-only ACL that admin key auth requires
-    3. opens the inbound port for the local subnet only
+    2. installs the session public key into the logged-in user's
+       .ssh\authorized_keys (same model as win-sshd-install; never the
+       administrators_authorized_keys file), SYSTEM+user-only ACL
+    3. opens the inbound port (any source by default; key-only auth is the
+       boundary - use -RemoteAddress LocalSubnet to restrict it on a LAN)
     4. switches the OpenSSH default shell to PowerShell (saved and restored)
     5. starts sshd on 0.0.0.0:<Port> and prints READY with the IPv4 addresses
     6. after -LifeMinutes: stops sshd, closes the port, removes the key line,
        restores the shell and deletes the extracted binaries
 
   Usage (run it in a normal elevated console, leave the window open):
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\win-ssh-temp.ps1 -Port 2222 -LifeMinutes 30
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\win-ssh-temp.ps1 -Port 2233 -LifeMinutes 30
 
-  Or from memory (no file needed next to it; the key is a parameter):
-    & ([scriptblock]::Create((irm 'https://mehdichamani.github.io/dotfiles/win-ssh-temp.ps1'))) -PubKey 'ssh-ed25519 AAAA... wa-session' -Port 2222 -LifeMinutes 30
+  Or from memory, one line, no parameters (repo key, see below):
+    irm https://mehdichamani.github.io/dotfiles/win-ssh-temp.ps1 | iex
+
+  Or from memory with a one-shot key:
+    & ([scriptblock]::Create((irm 'https://mehdichamani.github.io/dotfiles/win-ssh-temp.ps1'))) -PubKey 'ssh-ed25519 AAAA... wa-session' -Port 2233 -LifeMinutes 30
+
+  Key selection, in order: -PubKey, -PubKeyFile / session.pub next to the
+  script, then the public key committed in this repo (win-sshd-install.pub),
+  downloaded and checked against the fingerprint pin below. The repo key is
+  removed on teardown like any session key - but if the run is killed hard
+  its line stays behind, so on a box you have to hand back afterwards use a
+  one-shot key via -PubKey instead (its private half is discarded with the
+  session, a leftover public line is then harmless).
 
   Options:
-    -Port 2222              inbound TCP port
+    -Port 2233              inbound TCP port (win-exec uses 2222)
     -LifeMinutes 30         auto stop; 0 disables the timer (Ctrl+C still works)
-    -PubKey <line>          the session public key as a single line (iex mode)
-    -PubKeyFile <path>      default: session.pub next to this script
-    -RemoteAddress <cidr>   default LocalSubnet; use Any or 10.0.0.0/8 when the
-                            client is on another subnet (otherwise it is blocked)
+    -PubKey <line>          one-shot session public key as a single line
+    -PubKeyFile <path>      default: session.pub next to this script, if present
+    -PubKeyUrl <url>        where the repo public key is downloaded from
+    -PinnedFingerprint <s>  expected SHA256 fingerprint of the repo key
+                            (default: the pin in this file; '' = skip)
+    -RemoteAddress <cidr>   default Any (works behind NAT/port-forwards,
+                            whose source is never LocalSubnet); use
+                            LocalSubnet on a trusted LAN to restrict it
     -Group wa-ssh           firewall rule group, purged on start and exit
     -KeepCmdShell           do not switch the OpenSSH default shell to PowerShell
 
@@ -51,13 +68,15 @@
 #>
 [CmdletBinding()]
 param(
-  [int]$Port = 2222,
+  [int]$Port = 2233,
   [int]$LifeMinutes = 30,
   [string]$PubKey = '',
   [string]$PubKeyFile,
+  [string]$PubKeyUrl = 'https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.pub',
+  [string]$PinnedFingerprint = 'gfm2TFfCCKduk0HhQ88whLdSW7B7J2f4zPIblm+5D8Q',
   [string]$LogFile,
   [string]$Group = 'wa-ssh',
-  [string]$RemoteAddress = 'LocalSubnet',
+  [string]$RemoteAddress = 'Any',
   [switch]$KeepCmdShell
 )
 
@@ -86,10 +105,23 @@ function Test-KeyLine([string]$line) {
   if ($line -match 'PRIVATE KEY') { return $false }
   return ($line.Trim() -match '^(ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|ssh-rsa)\s+[A-Za-z0-9+/]+={0,2}(\s+.*)?$')
 }
+function Get-KeyFingerprint([string]$line) {
+  $parts = ($line.Trim() -split '\s+')
+  $bytes = [Convert]::FromBase64String($parts[1])
+  $sha   = [Security.Cryptography.SHA256]::Create()
+  try   { $hash = $sha.ComputeHash($bytes) }
+  finally { $sha.Dispose() }
+  return ([Convert]::ToBase64String($hash).TrimEnd('='))
+}
 
 $sessionTag = 'wa-session'
 $dir        = Join-Path $env:ProgramData 'wa-ssh'
-$ak         = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
+$sshDirUser = Join-Path $env:USERPROFILE '.ssh'
+$ak         = Join-Path $sshDirUser 'authorized_keys'
+$legacyAk   = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
+$userSid    = $null
+try { $userSid = (New-Object Security.Principal.NTAccount($env:USERNAME)).Translate([Security.Principal.SecurityIdentifier]).Value } catch { }
+$grantUser  = if ($userSid) { '*{0}:F' -f $userSid } else { '{0}\{1}:F' -f $env:COMPUTERNAME, $env:USERNAME }
 $cfg        = Join-Path $dir 'sshd_config_wa'
 $sshdProc   = $null
 $keyLine    = $null
@@ -192,38 +224,69 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitEmptyPasswords no
 StrictModes no
-AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys
+# no AuthorizedKeysFile override: default user .ssh\authorized_keys,
+# same key model as win-sshd-install (never administrators_authorized_keys)
+AuthorizedKeysFile .ssh/authorized_keys
 Subsystem sftp `"$sftp`"
 LogLevel VERBOSE
 "@
   Set-Content -LiteralPath $cfg -Value $conf -Encoding ASCII
 
   # -------------------------------------------------------- authorized keys --
-  $sshDir = Join-Path $env:ProgramData 'ssh'
-  if (-not (Test-Path $sshDir)) { New-Item -ItemType Directory -Path $sshDir -Force | Out-Null }
+  if (-not (Test-Path $sshDirUser)) { New-Item -ItemType Directory -Path $sshDirUser -Force | Out-Null }
+  & icacls $sshDirUser /inheritance:r /grant $grantUser /grant 'SYSTEM:F' | Out-Null
+  if ($LASTEXITCODE) { throw "icacls on $sshDirUser failed with $LASTEXITCODE" }
   if (-not (Test-Path $ak))     { New-Item -ItemType File -Path $ak -Force | Out-Null }
+  # legacy cleanup: older temp runs put the key in administrators_authorized_keys
+  if (Test-Path $legacyAk) {
+    $legacyLeft = @(Get-Content -LiteralPath $legacyAk -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch 'wa-session' })
+    Set-Content -LiteralPath $legacyAk -Value $legacyLeft -Encoding ASCII
+    Log 'authorized_keys: legacy administrators file cleaned of wa-session lines'
+  }
 
   $raw = $null
+  $keyFromRepo = $false
   if ($PubKey) {
     $raw = $PubKey.Trim()
     Log 'authorized_keys: session key from -PubKey parameter'
-  } else {
-    if (-not (Test-Path $PubKeyFile)) { Log "FATAL public key file missing: $PubKeyFile"; exit 3 }
+  } elseif ($PubKeyFile -and (Test-Path $PubKeyFile)) {
     $raw = (Get-Content -LiteralPath $PubKeyFile -Raw).Trim()
+    Log "authorized_keys: session key from file $PubKeyFile"
+  } else {
+    $keyFromRepo = $true
+    Log "authorized_keys: session key from repo ($PubKeyUrl)"
+    Log 'WARNING this installs the repo main public key temporarily (removed on teardown; a hard-killed run leaves its line behind)'
+    try {
+      $resp = Invoke-WebRequest -UseBasicParsing -Uri $PubKeyUrl
+      $raw  = $resp.Content
+    } catch {
+      Log "FATAL repo key download failed: $($_.Exception.Message) - pass -PubKey/-PubKeyFile, or check DNS/internet and re-run"
+      exit 3
+    }
   }
+  if ($raw -is [byte[]]) { $raw = [Text.Encoding]::UTF8.GetString($raw) }
   if (-not $raw) { Log 'FATAL public key is empty'; exit 3 }
   $candidate = (($raw -replace "`r?`n", ' ') -replace '\s+', ' ').Trim()
   if (-not (Test-KeyLine $candidate)) {
     Log 'FATAL not a valid single-line public key (refusing to install it) - pass one ssh-ed25519/ecdsa/rsa public-key line via -PubKey or session.pub'
     exit 3
   }
-  $keyLine = $candidate + ' ' + $sessionTag
+  if ($keyFromRepo) {
+    $fp = Get-KeyFingerprint $candidate
+    Log "repo key fingerprint: SHA256:$fp"
+    if ($PinnedFingerprint -and $fp -ne $PinnedFingerprint.TrimEnd('=')) {
+      Log 'FATAL repo key fingerprint mismatch against the pin in this script - NOT installing'
+      exit 3
+    }
+  }
+  $keyParts = ($candidate -split '\s+') | Select-Object -First 2
+  $keyLine = ($keyParts -join ' ') + ' ' + $sessionTag
 
   $lines = @()
   if (Test-Path $ak) { $lines = @(Get-Content -LiteralPath $ak | Where-Object { $_ -notmatch 'wa-session' }) }
   $lines += $keyLine
   Set-Content -LiteralPath $ak -Value $lines -Encoding ASCII
-  & icacls $ak /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
+  & icacls $ak /inheritance:r /grant $grantUser /grant 'SYSTEM:F' | Out-Null
   if ($LASTEXITCODE) { throw "icacls failed with $LASTEXITCODE" }
   Log "authorized_keys: session key installed ($ak)"
   $created = $true
@@ -325,14 +388,12 @@ LogLevel VERBOSE
   if (-not $ips -or $ips.Count -eq 0) { $ips = @('unknown') }
 
   Log ("READY ip={0} port={1} user={2} key=wa-session" -f ($ips -join ','), $Port, $env:USERNAME)
-  Log ("connect: ssh -i <session key> -p {0} {1}@{2}" -f $Port, $env:USERNAME, ($ips -join '|'))
+  if ($keyFromRepo) {
+    Log ("connect: ssh -p {0} {1}@{2}" -f $Port, $env:USERNAME, ($ips -join '|'))
+  } else {
+    Log ("connect: ssh -i <session key> -p {0} {1}@{2}" -f $Port, $env:USERNAME, ($ips -join '|'))
+  }
   if ($hostFp) { Log "host key fingerprint: $hostFp" }
-  Log 'ssh_config entry for Linux (Host wintemp):'
-  Log '    HostName ' + $ips[0]
-  Log "    Port $Port"
-  Log "    User $env:USERNAME"
-  Log '    IdentityFile /tmp/wa-session'
-  Log '    StrictHostKeyChecking accept-new'
 
   # ---------------------------------------------------------------- watchdog --
   if ($LifeMinutes -gt 0) {
@@ -370,10 +431,12 @@ finally {
     } catch { Log "firewall cleanup failed: $($_.Exception.Message)" }
 
     try {
-      if (Test-Path $ak) {
-        $left = @(Get-Content -LiteralPath $ak | Where-Object { $_ -notmatch 'wa-session' })
-        Set-Content -LiteralPath $ak -Value ($left -join "`r`n") -Encoding ASCII
-        Log "authorized_keys: session key removed (lines left: $($left.Count))"
+      foreach ($target in @($ak, $legacyAk)) {
+        if (Test-Path $target) {
+          $left = @(Get-Content -LiteralPath $target | Where-Object { $_ -notmatch 'wa-session' })
+          Set-Content -LiteralPath $target -Value ($left -join "`r`n") -Encoding ASCII
+          Log "authorized_keys: session key removed from $target (lines left: $($left.Count))"
+        }
       }
     } catch { Log "authorized_keys cleanup failed: $($_.Exception.Message)" }
 

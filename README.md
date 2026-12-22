@@ -79,9 +79,12 @@ Two single-file PowerShell scripts for any Windows 10/11 box, no install and no 
 - **`win-exec.ps1`** - token-authenticated TCP listener that runs each request in a child
   PowerShell. For the first minute and small work (logs, queries, registry). Random 8-digit token,
   one client at a time, `-Life` for auto-stop and `-Idle` to drop a silent client.
-- **`win-ssh-temp.ps1`** - turns the same box into a **temporary OpenSSH server**: writes the session
-  public key into `administrators_authorized_keys` with the required ACL, opens the port for the
-  local subnet only, switches the default shell to PowerShell, and after `-LifeMinutes` restores
+- **`win-ssh-temp.ps1`** - turns the same box into a **temporary OpenSSH server** on port 2233:
+  writes the session public key (the repo key by default, fingerprint-pinned; a one-shot key via
+  `-PubKey` also works) into the logged-in user's `.ssh\authorized_keys` - the same model as the
+  permanent installer, never `administrators_authorized_keys` - opens the port for the
+  any source by default (`-RemoteAddress LocalSubnet` restricts it on a trusted LAN; key-only auth
+  is the boundary), switches the default shell to PowerShell, and after `-LifeMinutes` restores
   everything (key, firewall rule, shell, extracted binaries). Uses the portable
   `OpenSSH-Win64.zip` on machines without a built-in `sshd.exe` (tiny11 and friends).
 - **`win-sshd-install.ps1`** - the permanent counterpart for a fresh box you cannot reach yet: one short
@@ -223,8 +226,11 @@ chezmoi apply
 - **`win-exec.ps1`** — لیسنر TCP که هر درخواست را به‌صورت یک PowerShell فرزند اجرا می‌کند.
   برای اولین دقیقه و کارهای سبک (لاگ، کوئری، رجیستری). توکن ۸ رقمی تصادفی، یک کلاینت هم‌زمان،
   `-Life` برای خاموش‌شدن خودکار و `-Idle` برای رهاکردن کلاینت ساکت.
-- **`win-ssh-temp.ps1`** — همان کانال را به یک **OpenSSH موقت** تبدیل می‌کند: کلید عمومی سشن را در
-  `administrators_authorized_keys` می‌نویسد، پورت را فقط برای ساب‌نت باز می‌کند، `sshd` را
+- **`win-ssh-temp.ps1`** — همان کانال را به یک **OpenSSH موقت** روی پورت ۲۲۳۳ تبدیل می‌کند: کلید عمومی
+  سشن (به‌صورت پیش‌فرض کلید ریپو با فینگرپرینت پین‌شده؛ کلید یک‌بارمصرف با `-PubKey` هم کار می‌کند) را در
+  `.ssh\authorized_keys` کاربرِ لاگین‌شده می‌نویسد — همان مدل نصب‌کنندهٔ دائمی، هرگز
+  `administrators_authorized_keys` — پورت را به‌صورت پیش‌فرض برای هر سورسی باز می‌کند
+  (با `-RemoteAddress LocalSubnet` روی LAN مورداعتماد محدود می‌شود)، `sshd` را
   بالا می‌آورد و بعد از `-LifeMinutes` همه‌چیز را برمی‌گرداند (کلید، رول فایروال، پوشهٔ باینری‌ها،
   پوستهٔ پیش‌فرض). روی ویندوزهای بدون OpenSSH از باینری پرتابل `OpenSSH-Win64.zip` استفاده می‌کند.
 - **`win-sshd-install.ps1`** — نسخهٔ دائمی برای ویندوز تازه‌ای که هنوز هیچ دسترسی‌ای به آن نداری: یک خط

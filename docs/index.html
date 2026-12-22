@@ -176,34 +176,37 @@
       <div class="toolname">win-ssh-temp.ps1</div>
       <p class="tag">Temporary <b>real SSH</b> — scp, tunnels, interactive shell. Measured <b>91 MB/s up · 102 MB/s down</b> on gigabit LAN. Cleans up after <code>-LifeMinutes</code>.</p>
       <div class="cmd">
-        <div class="cmdhead"><span class="lbl">one line from memory — needs the one-shot public key</span><button class="copy">copy</button></div>
-        <pre>&amp; ([scriptblock]::Create((irm 'https://mehdichamani.github.io/dotfiles/win-ssh-temp.ps1'))) <span class="v">-PubKey 'ssh-ed25519 AAAA... wa-session' -Port 2222 -LifeMinutes 30</span></pre>
+        <div class="cmdhead"><span class="lbl">one line — admin PowerShell window (repo key, fingerprint-pinned)</span><button class="copy">copy</button></div>
+        <pre>irm https://mehdichamani.github.io/dotfiles/win-ssh-temp.ps1 | iex</pre>
       </div>
       <details class="acc">
         <summary>Details — session key, connect, teardown</summary>
         <div class="inner">
           <div class="cmd">
-            <div class="cmdhead"><span class="lbl">1 — on Linux: a one-shot key</span><button class="copy">copy</button></div>
+            <div class="cmdhead"><span class="lbl">1 — optional, on Linux: a one-shot key instead of the repo key</span><button class="copy">copy</button></div>
             <pre>ssh-keygen -q -t ed25519 -f /tmp/wa-session -N <span class="s">''</span> -C wa-session
-cat /tmp/wa-session.pub   <span class="c"># this single line goes to Windows (as -PubKey above, or session.pub below)</span></pre>
+cat /tmp/wa-session.pub   <span class="c"># only needed for the one-shot variant (as -PubKey, or session.pub below)</span></pre>
           </div>
           <div class="cmd">
             <div class="cmdhead"><span class="lbl">2 — on Windows, step by step: script + binary</span><button class="copy">copy</button></div>
             <pre><span class="v">$d</span> = <span class="s">"$env:USERPROFILE\Desktop\wa"</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force
 iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-ssh-temp.ps1 -OutFile <span class="s">"$d\win-ssh-temp.ps1"</span>
 iwr https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-Win64.zip -OutFile <span class="s">"$d\OpenSSH-Win64.zip"</span>
-<span class="c"># save the public key as $d\session.pub (that single line), then run in an admin PowerShell:</span>
-powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$d\win-ssh-temp.ps1"</span> <span class="v">-Port 2222 -LifeMinutes 30</span></pre>
+<span class="c"># optional: save a one-shot public key as $d\session.pub (omit it to use the repo key), then run in an admin PowerShell:</span>
+powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$d\win-ssh-temp.ps1"</span> <span class="v">-Port 2233 -LifeMinutes 30</span></pre>
           </div>
           <div class="cmd">
             <div class="cmdhead"><span class="lbl">3 — connect from Linux</span><button class="copy">copy</button></div>
-            <pre>ssh -i /tmp/wa-session -p 2222 &lt;user&gt;@&lt;ip&gt;
-scp -i /tmp/wa-session -P 2222 ./file &lt;user&gt;@&lt;ip&gt;:C:/Users/&lt;user&gt;/</pre>
+            <pre>ssh -p 2233 &lt;user&gt;@&lt;ip&gt;    <span class="c"># repo key, no password prompt</span>
+ssh -i /tmp/wa-session -p 2233 &lt;user&gt;@&lt;ip&gt;   <span class="c"># only with a one-shot key</span>
+scp -P 2233 ./file &lt;user&gt;@&lt;ip&gt;:C:/Users/&lt;user&gt;/</pre>
           </div>
           <div class="note">
-            When it ends it stops <code>sshd</code>, deletes the firewall rule, removes the key line and restores
+            When it ends it stops <code>sshd</code>, deletes the firewall rule, removes the key line from the
+            user's <code>.ssh\authorized_keys</code> (same model as the permanent installer) and restores
             the default Windows shell. The private key never leaves Linux, and the Windows user must be an
-            Administrator. If the client sits on another subnet: <code>-RemoteAddress 10.0.0.0/8</code>.
+            Administrator. The port accepts any source by default (key-only auth is the boundary, and behind
+            NAT/port-forwards the source is never the local subnet) — restrict it with <code>-RemoteAddress LocalSubnet</code> on a trusted LAN.
           </div>
         </div>
       </details>
@@ -340,34 +343,37 @@ Clear-DnsClientCache</pre>
       <div class="toolname">win-ssh-temp.ps1</div>
       <p class="tag"><b>SSH واقعی</b> موقت — scp، تونل و شل تعاملی. در تست واقعی <b>۹۱MB/s آپلود · ۱۰۲MB/s دانلود</b> روی شبکهٔ گیگابیتی. بعد از <code>-LifeMinutes</code> خودش را پاک می‌کند.</p>
       <div class="cmd">
-        <div class="cmdhead"><span class="lbl">تک‌خطی از حافظه — کلید عمومی یک‌بارمصرف لازم دارد</span><button class="copy">copy</button></div>
-        <pre>&amp; ([scriptblock]::Create((irm 'https://mehdichamani.github.io/dotfiles/win-ssh-temp.ps1'))) <span class="v">-PubKey 'ssh-ed25519 AAAA... wa-session' -Port 2222 -LifeMinutes 30</span></pre>
+        <div class="cmdhead"><span class="lbl">تک‌خطی — پنجرهٔ PowerShell ادمین (کلید ریپو، فینگرپرینت پین‌شده)</span><button class="copy">copy</button></div>
+        <pre>irm https://mehdichamani.github.io/dotfiles/win-ssh-temp.ps1 | iex</pre>
       </div>
       <details class="acc">
         <summary>جزئیات — کلید سشن، اتصال و پاک‌سازی</summary>
         <div class="inner">
           <div class="cmd">
-            <div class="cmdhead"><span class="lbl">۱ — روی لینوکس: کلید یک‌بارمصرف</span><button class="copy">copy</button></div>
+            <div class="cmdhead"><span class="lbl">۱ — اختیاری، روی لینوکس: کلید یک‌بارمصرف به‌جای کلید ریپو</span><button class="copy">copy</button></div>
             <pre>ssh-keygen -q -t ed25519 -f /tmp/wa-session -N <span class="s">''</span> -C wa-session
-cat /tmp/wa-session.pub   <span class="c"># این یک خط روی ویندوز لازم است (بالا به‌صورت -PubKey، یا پایین به‌صورت session.pub)</span></pre>
+cat /tmp/wa-session.pub   <span class="c"># فقط برای حالت یک‌بارمصرف لازم است</span></pre>
           </div>
           <div class="cmd">
             <div class="cmdhead"><span class="lbl">۲ — روی ویندوز قدم‌به‌قدم: اسکریپت + باینری</span><button class="copy">copy</button></div>
             <pre><span class="v">$d</span> = <span class="s">"$env:USERPROFILE\Desktop\wa"</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force
 iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-ssh-temp.ps1 -OutFile <span class="s">"$d\win-ssh-temp.ps1"</span>
 iwr https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-Win64.zip -OutFile <span class="s">"$d\OpenSSH-Win64.zip"</span>
-<span class="c"># کلید عمومی را در $d\session.pub ذخیره کن (همان یک خط)، بعد در PowerShell ادمین اجرا کن:</span>
-powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$d\win-ssh-temp.ps1"</span> <span class="v">-Port 2222 -LifeMinutes 30</span></pre>
+<span class="c"># اختیاری: کلید یک‌بارمصرف را در $d\session.pub ذخیره کن (بدون آن از کلید ریپو استفاده می‌شود)، بعد در PowerShell ادمین اجرا کن:</span>
+powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">"$d\win-ssh-temp.ps1"</span> <span class="v">-Port 2233 -LifeMinutes 30</span></pre>
           </div>
           <div class="cmd">
             <div class="cmdhead"><span class="lbl">۳ — از لینوکس وصل شو</span><button class="copy">copy</button></div>
-            <pre>ssh -i /tmp/wa-session -p 2222 &lt;user&gt;@&lt;ip&gt;
-scp -i /tmp/wa-session -P 2222 ./file &lt;user&gt;@&lt;ip&gt;:C:/Users/&lt;user&gt;/</pre>
+            <pre>ssh -p 2233 &lt;user&gt;@&lt;ip&gt;    <span class="c"># repo key, no password prompt</span>
+ssh -i /tmp/wa-session -p 2233 &lt;user&gt;@&lt;ip&gt;   <span class="c"># only with a one-shot key</span>
+scp -P 2233 ./file &lt;user&gt;@&lt;ip&gt;:C:/Users/&lt;user&gt;/</pre>
           </div>
           <div class="note">
-            در پایان، خودش <code>sshd</code> را می‌خواباند، رول فایروال را حذف می‌کند، خط کلید را پاک می‌کند و
+            در پایان، خودش <code>sshd</code> را می‌خواباند، رول فایروال را حذف می‌کند، خط کلید را از
+            <code>.ssh\authorized_keys</code> کاربر پاک می‌کند (همان مدل نصب‌کنندهٔ دائمی) و
             پوستهٔ پیش‌فرض ویندوز را برمی‌گرداند. کلید خصوصی هیچ‌وقت از لینوکس خارج نمی‌شود و کاربر ویندوز باید
-            Administrator باشد. اگر کلاینت در ساب‌نت دیگری است: <code>-RemoteAddress 10.0.0.0/8</code>.
+            Administrator باشد. پورت به‌صورت پیش‌فرض از هر سورسی قبول می‌کند (مرز امنیتی احراز هویت با کلید است
+            و پشت NAT/فورward سورس هیچ‌وقت ساب‌نت لوکال نیست) — روی LAN مورداعتماد با <code>-RemoteAddress LocalSubnet</code> محدودش کن.
           </div>
         </div>
       </details>
