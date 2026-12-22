@@ -15,7 +15,8 @@ Panel {
 
   property int stepMinutes: 30
   property bool stepInitialized: false
-  property bool tempUpArmed: false
+  property bool tempReinstallArmed: false
+  property bool tempSnapshotArmed: false
   property bool tempDownArmed: false
   property int tick: 0
 
@@ -48,14 +49,25 @@ Panel {
     }
   }
 
-  function armTempUp() {
-    if (!root.tempUpArmed) {
-      root.tempUpArmed = true;
+  function armTempReinstall() {
+    if (!root.tempReinstallArmed) {
+      root.tempReinstallArmed = true;
       tempArmTimer.restart();
     } else {
-      root.tempUpArmed = false;
+      root.tempReinstallArmed = false;
       tempArmTimer.stop();
-      svc.tempUp();
+      svc.tempReinstall();
+    }
+  }
+
+  function armTempSnapshot() {
+    if (!root.tempSnapshotArmed) {
+      root.tempSnapshotArmed = true;
+      tempArmTimer.restart();
+    } else {
+      root.tempSnapshotArmed = false;
+      tempArmTimer.stop();
+      svc.tempSnapshot();
     }
   }
 
@@ -75,7 +87,8 @@ Panel {
     interval: 3000
     repeat: false
     onTriggered: {
-      root.tempUpArmed = false;
+      root.tempReinstallArmed = false;
+      root.tempSnapshotArmed = false;
       root.tempDownArmed = false;
     }
   }
@@ -437,11 +450,17 @@ Panel {
             }
 
             StatusRow { label: "Container"; value: svc.tempContainer }
+            StatusRow {
+              label: "Golden image"
+              value: svc.goldenPresent
+                ? Qt.formatDateTime(new Date(svc.goldenCapturedAt * 1000), "yyyy-MM-dd HH:mm") + (svc.goldenIso !== "" ? " · " + svc.goldenIso : "")
+                : "not captured"
+            }
 
             Text {
               textFormat: Text.PlainText
               width: parent.width
-              text: "Fresh Windows install on every start; disk is wiped on stop. No idle auto-pause — stop it manually."
+              text: "Restores the golden image when one is captured (seconds); otherwise installs fresh from ISO (~6 min). Disk is wiped on stop. No idle auto-pause — stop it manually."
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
@@ -463,10 +482,27 @@ Panel {
               spacing: Style.space(6)
 
               LabeledButton {
-                label: root.tempUpArmed ? "Click again — wipes disk!" : "Start fresh"
-                armed: root.tempUpArmed
+                label: svc.goldenPresent ? "Start from golden" : "Start from ISO"
                 enabled: svc.dockerAvailable && !svc.mainPresent && !svc.tempPresent
-                onClicked: root.armTempUp()
+                onClicked: svc.tempStartGolden()
+              }
+
+              LabeledButton {
+                label: root.tempReinstallArmed ? "Click again — reinstalls (~6 min)!" : "Reinstall OS"
+                armed: root.tempReinstallArmed
+                enabled: svc.dockerAvailable && !svc.mainPresent && !svc.tempPresent
+                onClicked: root.armTempReinstall()
+              }
+            }
+
+            Row {
+              spacing: Style.space(6)
+
+              LabeledButton {
+                label: root.tempSnapshotArmed ? "Click again — stops VM & overwrites golden!" : "Snapshot golden"
+                armed: root.tempSnapshotArmed
+                enabled: svc.dockerAvailable && svc.tempPresent
+                onClicked: root.armTempSnapshot()
               }
 
               LabeledButton {

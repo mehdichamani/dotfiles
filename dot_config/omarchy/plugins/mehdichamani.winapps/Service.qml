@@ -44,6 +44,13 @@ Item {
   readonly property int activeWindows: parseInt((winappsState || {}).active_windows, 10) || 0
   readonly property int sessions: parseInt((winappsState || {}).sessions, 10) || 0
 
+  // Golden image of the disposable VM (written by `setup.fish
+  // temp-snapshot`); meta.json sits next to the machine-local storage.
+  property bool goldenPresent: false
+  property int goldenCapturedAt: 0
+  property string goldenIso: ""
+  property string goldenCopyMode: ""
+
   readonly property string home: Quickshell.env("HOME") || ""
   readonly property string setupFish: home + "/projects/winapps/setup.fish"
   readonly property string daemonSock: home + "/.config/winapps/daemon.sock"
@@ -51,6 +58,7 @@ Item {
   function refresh() {
     if (!stateProc.running) stateProc.running = true;
     if (!inspectProc.running) inspectProc.running = true;
+    if (!goldenProc.running) goldenProc.running = true;
   }
 
   function runCmd(cmd, statusText) {
@@ -108,10 +116,19 @@ Item {
     runCmd("omarchy-launch-floating-terminal-with-presentation \"docker logs -f --tail 100 WinApps\"");
   }
 
-  // --- disposable VM (WinAppsTemp; every start is a fresh install) ---
-  function tempUp() {
+  // --- disposable VM (WinAppsTemp; golden restore by default) ---
+  function tempStartGolden() {
     if (mainPresent) return; // exclusive mode; also enforced by setup.fish
-    runCmd(Util.shellQuote(setupFish) + " temp-up", "Creating fresh disposable VM (installing Windows)…");
+    runCmd(Util.shellQuote(setupFish) + " temp-up", goldenPresent ? "Restoring disposable VM from golden image…" : "No golden image yet — installing Windows from ISO (a few minutes)…");
+  }
+
+  function tempReinstall() {
+    if (mainPresent) return;
+    runCmd(Util.shellQuote(setupFish) + " temp-up --from-iso", "Reinstalling disposable VM from ISO (a few minutes)…");
+  }
+
+  function tempSnapshot() {
+    runCmd(Util.shellQuote(setupFish) + " temp-snapshot --force", "Saving golden image (stops the disposable VM first)…");
   }
 
   function tempDown() { runCmd(Util.shellQuote(setupFish) + " temp-down", "Stopping disposable VM and wiping its disk…"); }
@@ -165,6 +182,36 @@ Item {
         root.mainContainer = parsed.main;
         root.tempContainer = parsed.temp;
         root.dockerAvailable = !parsed.dockerDown;
+      }
+    }
+  }
+
+  // Golden-image metadata written by `setup.fish temp-snapshot`
+  // (machine-local; absent until the first snapshot).
+  Process {
+    id: goldenProc
+    command: ["bash", "-c", "cat \"$HOME/.local/state/winapps/temp-golden/meta.json\" 2>/dev/null || true"]
+    running: false
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var t = String(text || "").trim();
+        var ok = false;
+        if (t) {
+          try {
+            var m = JSON.parse(t);
+            root.goldenCapturedAt = parseInt(m.captured_at, 10) || 0;
+            root.goldenIso = String(m.iso || "");
+            root.goldenCopyMode = String(m.copy_mode || "");
+            ok = root.goldenCapturedAt > 0;
+          } catch (e) { ok = false; }
+        }
+        root.goldenPresent = ok;
+        if (!ok) {
+          root.goldenCapturedAt = 0;
+          root.goldenIso = "";
+          root.goldenCopyMode = "";
+        }
       }
     }
   }

@@ -1,6 +1,6 @@
 # Disposable WinApps: separate Compose project so the permanent WinApps
 # lifecycle (up/down/rdp) never touches this container or its volume.
-# Freshness is enforced by setup.fish: temp-up/temp-down always run with -v.
+# Freshness is enforced by setup.fish: temp-up always wipes the session volume first (then restores the golden image or installs from ISO); temp-down wipes without restoring.
 name: "winapps-temp"
 
 volumes:

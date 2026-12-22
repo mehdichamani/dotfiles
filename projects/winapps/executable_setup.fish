@@ -20,6 +20,10 @@ set TEMP_SECRETS_FILE "$SCRIPT_DIR/temp.env"
 set TEMP_COMPOSE_FILE "$SCRIPT_DIR/compose.temp.yml"
 set TEMP_CONTAINER "WinAppsTemp"
 set TEMP_SHARED_DIR "$HOME/WinAppsTemp-Shared"
+# Golden image of the disposable VM (whole storage volume), captured by
+# temp-snapshot and restored by temp-up. Machine-local data, never in git;
+# override with WINAPPS_TEMP_GOLDEN_DIR in the environment or .env.
+set TEMP_GOLDEN_DIR_DEFAULT "$HOME/.local/state/winapps/temp-golden"
 
 # Load and validate the local .env file
 function load_local_env
@@ -435,8 +439,16 @@ end
 # the volume is first created; an existing volume keeps its current flags.
 function ensure_btrfs_nocow
     # $argv[1]=docker volume name $argv[2]=compose project name (for labels)
+    # $argv[3] (optional) = "skip" to create the volume without NOCOW. Used
+    # when restoring a golden image: Btrfs refuses reflink clones involving
+    # NOCOW extents on either side, and a restored disk gains little from
+    # NOCOW (guest writes go to existing extents either way).
     set -l vol $argv[1]
     set -l project $argv[2]
+    set -l skip_nocow false
+    if test "$argv[3]" = "skip"
+        set skip_nocow true
+    end
     if docker volume inspect "$vol" &>/dev/null
         _log_info "Docker volume $vol already exists; leaving its filesystem flags unchanged (NOCOW applies only to a freshly created empty volume)."
         return 0
@@ -448,6 +460,10 @@ function ensure_btrfs_nocow
         return 0
     end
     set -l mountpoint (docker volume inspect -f '{{.Mountpoint}}' "$vol")
+    if test "$skip_nocow" = "true"
+        _log_info "Volume $vol created empty; leaving it CoW (golden reflink restore)."
+        return 0
+    end
     if test -t 0
         _log_info "New volume $vol created empty. Setting Btrfs NOCOW on $mountpoint (sudo may ask for your password)..."
         if sudo chattr +C "$mountpoint"
@@ -455,6 +471,8 @@ function ensure_btrfs_nocow
         else
             _log_warn "Could not set NOCOW (not Btrfs, or sudo was cancelled); continuing. Manual command: sudo chattr +C $mountpoint"
         end
+    else if docker run --rm --cap-add LINUX_IMMUTABLE -v "$vol:/v" --entrypoint chattr ghcr.io/dockur/windows:latest +C /v &>/dev/null
+        _log_success "Btrfs NOCOW set on $mountpoint (via helper container; no TTY for sudo)."
     else
         _log_warn "New volume $vol was created but NOCOW was not set (no terminal for sudo). Before data is written, run manually: sudo chattr +C $mountpoint"
     end
@@ -510,8 +528,36 @@ end
 # Separate Compose project/volume/ports/secrets. Every temp-up wipes the
 # previous disk volume first, so a bare `docker restart` mid-session keeps the
 # current install (needed for the guest reboot during first install), while
-# the supported lifecycle below always starts fresh. The idle daemon only
-# ever manages the permanent WinApps container.
+# the supported lifecycle below always starts fresh. temp-up restores the
+# golden image captured by temp-snapshot when one exists (seconds; a reflink
+# copy of the whole storage volume, dockur state files included), and only
+# installs from ISO when no valid golden exists or --from-iso is given.
+# temp-down always wipes the session disk; the golden image itself is never
+# touched by temp-up/temp-down. The idle daemon only ever manages the
+# permanent WinApps container.
+
+function temp_golden_dir
+    if test -n "$WINAPPS_TEMP_GOLDEN_DIR"
+        echo "$WINAPPS_TEMP_GOLDEN_DIR"
+    else
+        echo "$TEMP_GOLDEN_DIR_DEFAULT"
+    end
+end
+
+function temp_golden_valid
+    set -l gdir (temp_golden_dir)
+    test -f "$gdir/storage/data.img"; and test -s "$gdir/storage/data.img"; and test -f "$gdir/meta.json"
+end
+
+function _temp_golden_transfer
+    # Copy a whole storage tree between the temp volume and the golden dir
+    # via a one-off container (root inside, reflink without host sudo).
+    # $argv[1]=docker -v spec (source)  $argv[2]=docker -v spec (dest)
+    # $argv[3]=source path in container $argv[4]=dest path in container
+    # Prints the copy mode used (reflink-always|reflink-auto|plain) on stdout.
+    set -l script "cp -a --reflink=always $argv[3]/. $argv[4]/ 2>/dev/null && echo reflink-always || { cp -a --reflink=auto $argv[3]/. $argv[4]/ 2>/dev/null && echo reflink-auto || { cp -a $argv[3]/. $argv[4]/ && echo plain; }; }"
+    docker run --rm --entrypoint sh -v "$argv[1]" -v "$argv[2]" ghcr.io/dockur/windows:latest -c "$script"
+end
 
 function temp_up
     check_secrets_temp
@@ -534,17 +580,59 @@ function temp_up
     ensure_offline_image
     mkdir -p "$TEMP_SHARED_DIR"
 
+    set -l from_iso false
+    for a in $argv
+        if test "$a" = "--from-iso"
+            set from_iso true
+        end
+    end
+    set -l gdir (temp_golden_dir)
+    set -l use_golden false
+    if test "$from_iso" = "true"
+        _log_info "--from-iso given: installing fresh from ISO (golden image ignored)."
+    else if temp_golden_valid
+        set use_golden true
+    else
+        _log_warn "No valid golden image at $gdir/storage — installing fresh from ISO (~6 min). Capture one after a clean install with: ./setup.fish temp-snapshot"
+    end
+
     if test (_container_status $TEMP_CONTAINER) = "paused"
         docker unpause $TEMP_CONTAINER &>/dev/null
     end
-    _log_info "Wiping the previous disposable VM disk and starting a fresh install..."
+    if test "$use_golden" = "true"
+        _log_info "Wiping the previous disposable disk and restoring the golden image..."
+    else
+        _log_info "Wiping the previous disposable VM disk and starting a fresh install..."
+    end
     docker compose -p winapps-temp -f "$TEMP_COMPOSE_FILE" down -v -t 120 --remove-orphans &>/dev/null
     docker volume rm -f winapps-temp_data &>/dev/null
-    ensure_btrfs_nocow winapps-temp_data winapps-temp
+    if test "$use_golden" = "true"
+        # No NOCOW here: Btrfs refuses reflink clones involving NOCOW
+        # extents, and a restored disk gains little from NOCOW anyway.
+        ensure_btrfs_nocow winapps-temp_data winapps-temp skip
+    else
+        ensure_btrfs_nocow winapps-temp_data winapps-temp
+    end
+    if test "$use_golden" = "true"
+        set -l copy_mode (_temp_golden_transfer "$gdir/storage:/src:ro" "winapps-temp_data:/dst" /src /dst)
+        set -l copy_status $status
+        if test $copy_status -ne 0
+            _log_warn "Golden restore failed; recreating an empty disk and falling back to a fresh ISO install."
+            docker volume rm -f winapps-temp_data &>/dev/null
+            ensure_btrfs_nocow winapps-temp_data winapps-temp
+            set use_golden false
+        else
+            _log_success "Golden image restored (copy mode: $copy_mode)."
+        end
+    end
     docker compose -p winapps-temp -f "$TEMP_COMPOSE_FILE" up -d; or return 1
     echo ""
     echo "Disposable VM web console: http://127.0.0.1:8007"
-    echo "   Note: the first boot performs a full Windows install from ISO; this takes a few minutes."
+    if test "$use_golden" = "true"
+        echo "   Restored from the golden image — booting the installed system (no ISO install)."
+    else
+        echo "   Note: the first boot performs a full Windows install from ISO; this takes a few minutes."
+    end
 end
 
 function temp_down
@@ -559,6 +647,113 @@ end
 
 function temp_reset
     temp_up
+end
+
+function temp_snapshot
+    # Capture the current disposable disk as the golden image: the whole
+    # storage volume (data.img plus dockur's windows.ver/.mac/.vars/...),
+    # so temp-up later restores the identical machine in seconds instead of
+    # reinstalling from ISO. The guest is shut down cleanly first (never
+    # wiped). An existing golden is replaced only with --force or an
+    # interactive confirmation. The copy runs in a one-off container
+    # (reflink without host sudo); the raw disk image is verified with
+    # qemu-img info (raw has no internal check) + sha256 pinned in
+    # meta.json for the bar widget.
+    set -l force false
+    for a in $argv
+        if test "$a" = "--force"
+            set force true
+        end
+    end
+    ensure_offline_image
+    set -l gdir (temp_golden_dir)
+    set -l cont_status (_container_status $TEMP_CONTAINER)
+    if test "$cont_status" = "none"
+        if not docker volume inspect winapps-temp_data &>/dev/null
+            _log_error "No disposable disk to snapshot. Run './setup.fish temp-up' first, then capture the golden."
+            return 1
+        end
+    end
+    set -l main_status (_container_status WinApps)
+    if test "$main_status" = "running"; or test "$main_status" = "paused"
+        _log_error "The permanent WinApps is running (exclusive mode) — refusing to snapshot the disposable disk."
+        return 1
+    end
+    if test -f "$gdir/storage/data.img"; and test "$force" = "false"
+        if test -t 0
+            set -l reply ""
+            read -l -P "A golden image already exists at $gdir. Replace it? [y/N] " reply
+            if not string match -qi -- 'y*' "$reply"
+                _log_info "Snapshot cancelled."
+                return 1
+            end
+        else
+            _log_error "A golden image already exists at $gdir. Re-run with --force to replace it."
+            return 1
+        end
+    end
+    if test "$cont_status" = "paused"
+        docker unpause $TEMP_CONTAINER &>/dev/null
+        set cont_status (_container_status $TEMP_CONTAINER)
+    end
+    if test "$cont_status" = "running"
+        _log_info "Shutting the disposable VM down cleanly (disk is kept, not wiped)..."
+        docker compose -p winapps-temp -f "$TEMP_COMPOSE_FILE" stop -t 120; or return 1
+    end
+    set -l img_id (docker inspect -f '{{.Image}}' $TEMP_CONTAINER 2>/dev/null)
+    if test -z "$img_id"
+        set img_id (docker compose -p winapps-temp -f "$TEMP_COMPOSE_FILE" config --images 2>/dev/null | head -n 1)
+    end
+    if test -z "$img_id"
+        set img_id unknown
+    end
+    if test -e "$gdir/storage"
+        docker run --rm -v "$gdir":/dst --entrypoint rm ghcr.io/dockur/windows:latest -rf /dst/storage &>/dev/null
+    end
+    mkdir -p "$gdir/storage"
+    _log_info "Copying the disposable storage volume to $gdir/storage (reflink when possible)..."
+    set -l t0 (date +%s)
+    set -l copy_mode (_temp_golden_transfer "winapps-temp_data:/src:ro" "$gdir:/dst" /src /dst/storage)
+    set -l copy_status $status
+    set -l t1 (date +%s)
+    if test $copy_status -ne 0
+        _log_error "Golden copy failed (see output above). The disposable disk itself is untouched."
+        return 1
+    end
+    # data.img is a raw image: qemu-img check does not apply (no internal
+    # checksums). Verify it at least parses, sanity-check the size, and pin
+    # the sha256 in meta.json; the restore boot test is the real proof.
+    set -l img_format (qemu-img info --output=json "$gdir/storage/data.img" 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin).get("format", ""))' 2>/dev/null)
+    set -l img_bytes (stat -c %s "$gdir/storage/data.img")
+    if test -z "$img_format"; or test $img_bytes -lt 1073741824
+        _log_error "Image verification FAILED on $gdir/storage/data.img (format='$img_format', bytes=$img_bytes) — golden NOT recorded. The disposable disk itself is untouched."
+        return 1
+    end
+    set -l check_result ok
+    set -l sha (sha256sum "$gdir/storage/data.img" | awk '{print $1}')
+    set -l storage_bytes (du -sb "$gdir/storage" | awk '{print $1}')
+    set -l epoch (date +%s)
+    set -l epoch_iso (date -Iseconds)
+    set -l iso_name (basename "$TEMP_ISO_PATH")
+    python3 -c '
+import json, sys
+meta = {
+    "captured_at": int(sys.argv[1]),
+    "captured_at_iso": sys.argv[2],
+    "iso": sys.argv[3],
+    "image": sys.argv[4],
+    "data_img_sha256": sys.argv[5],
+    "storage_bytes": int(sys.argv[6]),
+    "copy_mode": sys.argv[7],
+    "image_check": sys.argv[8],
+    "image_format": sys.argv[10],
+}
+with open(sys.argv[9], "w") as fh:
+    json.dump(meta, fh, indent=2)
+' "$epoch" "$epoch_iso" "$iso_name" "$img_id" "$sha" "$storage_bytes" "$copy_mode" "$check_result" "$gdir/meta.json" "$img_format"; or return 1
+    docker run --rm -v "$gdir":/dst --entrypoint chmod ghcr.io/dockur/windows:latest -R a-w /dst/storage &>/dev/null
+    _log_success "Golden image captured in "(math $t1 - $t0)"s (copy mode: $copy_mode; format: $img_format, verified)."
+    _log_info "Stored at $gdir — temp-up now restores it in seconds; temp-up --from-iso still reinstalls from ISO."
 end
 
 function temp_status
@@ -953,11 +1148,13 @@ switch "$action"
     case "rdp"
         vm_rdp
     case "temp-up" "temp-start"
-        temp_up
+        temp_up $argv[2..-1]
     case "temp-down" "temp-stop"
         temp_down
     case "temp-reset" "temp-recreate"
         temp_reset
+    case "temp-snapshot"
+        temp_snapshot $argv[2..-1]
     case "temp-status"
         temp_status
     case "temp-logs"
@@ -996,9 +1193,10 @@ switch "$action"
         echo "  ./setup.fish logs               View container logs"
         echo "  ./setup.fish web                Open the web console in the browser (http://localhost:8006)"
         echo "  ./setup.fish rdp                Connect directly to the full desktop via FreeRDP"
-        echo "  ./setup.fish temp-up            Disposable VM (WinAppsTemp): wipe the previous disk and install fresh from the temp ISO"
+        echo "  ./setup.fish temp-up            Disposable VM (WinAppsTemp): restore the golden image when captured (seconds), else install fresh from the temp ISO (~6 min); --from-iso forces an ISO install"
         echo "  ./setup.fish temp-down          Stop the disposable VM and wipe its disk completely"
-        echo "  ./setup.fish temp-reset         Same as temp-up (every temp-up is always fresh)"
+        echo "  ./setup.fish temp-reset         Same as temp-up (golden restore when available, else fresh ISO install)"
+        echo "  ./setup.fish temp-snapshot      Save the current disposable disk as the golden image (cleanly stops the VM first; --force replaces an existing golden)"
         echo "  ./setup.fish temp-rdp           RDP connection to the disposable VM (port 3390)"
         echo "  ./setup.fish temp-web           Disposable VM web console (http://localhost:8007)"
         echo "  ./setup.fish temp-status        Disposable container and volume status"
