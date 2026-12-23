@@ -58,6 +58,9 @@ o.bind("SUPER + R", "Remmina", { launch = "remmina" })
 -- Calculator (CTRL + numpad minus)
 o.bind("CTRL + KP_Subtract", "Calculator", "omacalc")
 
+-- Montop system monitor (CTRL + SHIFT + Escape)
+o.bind("CTRL + SHIFT + ESCAPE", "Montop", { launch = "montop open" })
+
 -- Todoist New Task Popup (SUPER + SHIFT + R)
 hl.unbind("SUPER + SHIFT + R")
 o.bind("SUPER + SHIFT + R", "New Task", os.getenv("HOME") .. "/.config/omarchy/plugins/mehdichamani.tasks/tasks_backend.py prompt")
