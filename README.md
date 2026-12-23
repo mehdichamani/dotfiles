@@ -30,7 +30,7 @@ A cross-platform dotfiles CLI implemented in native **Fish shell** (`dot_config/
   cm sync work         # Sync specifically with peer 'work'
   cm apply             # Apply changes to live system
   cm apply deep        # Apply changes and auto-reload desktop (Hyprland & Bar)
-  cm patch status      # Check system patch status (e.g. omarchy icon-font)
+  cm patch status      # Check system patch status (e.g. plymouth branding)
   cm diff / cm status  # Direct chezmoi diff/status inspection
   ```
 
@@ -177,7 +177,7 @@ chezmoi apply
   cm sync work         # همگام‌سازی اختصاصی با دستگاه work
   cm apply             # اعمال دات‌فایل‌ها به سیستم
   cm apply deep        # اعمال دات‌فایل‌ها و ری‌استارت خودکار دسکتاپ (Hyprland & Bar)
-  cm patch status      # بررسی وضعیت پچ‌های سیستمی (مانند فونت آیکون اومارکی)
+  cm patch status      # بررسی وضعیت پچ‌های سیستمی (مانند plymouth branding)
   cm diff / cm status  # بررسی مستقیم وضعیت و تغییرات با chezmoi
   ```
 

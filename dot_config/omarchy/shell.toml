@@ -2,9 +2,8 @@
 # This file is loaded by Quickshell (Color.qml / Style.qml) on top of the active theme.
 
 [bar]
-size-horizontal = 32
-background-alpha = 0.80
-icon-font = 18
-icon-size = 18
-icon-canvas = 20
-icon-slot = 30
+size-horizontal = 30   # ضخامت نوار (حالت افقی)
+icon-font = 20         # سایز آیکون‌های فونت/Nerd Font ویجت‌های نوار
+icon-size = 20         # سایز آیکون‌های تصویری/SVG و آیکون‌های tray
+icon-canvas = 30       # سقف سایز آیکون تصویری (icon-size از این بیشتر نشود)
+icon-slot = 30         # عرض/جای‌گاه هر آیکون در نوار و هر آیتم tray

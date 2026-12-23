@@ -4,7 +4,7 @@
     "layout": {
       "center": [
         {
-          "id": "mehdichamani.shamsi-clock"
+          "id": "unreal.shamsi-clock"
         }
       ],
       "centerBegin": [
@@ -78,28 +78,28 @@
           "id": "omarchy.keyboard-layout"
         },
         {
-          "id": "mehdichamani.docker"
+          "id": "unreal.docker"
         },
         {
-          "id": "mehdichamani.winapps"
+          "id": "unreal.winapps"
         },
         {
-          "id": "mehdichamani.git-status"
+          "id": "unreal.git-status"
         },
         {
-          "id": "mehdichamani.syncthing"
+          "id": "unreal.syncthing"
         },
         {
-          "id": "mehdichamani.btrfs-backup"
+          "id": "unreal.btrfs-backup"
         },
         {
-          "id": "mehdichamani.drive-eject"
+          "id": "unreal.drive-eject"
         },
         {
           "id": "omarchy.tailscale"
         },
         {
-          "id": "mehdichamani.wireguard"
+          "id": "unreal.wireguard"
         },
         {
           "id": "unreal.agentshelper"
