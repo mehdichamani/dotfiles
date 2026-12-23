@@ -24,6 +24,8 @@ Item {
   property bool fingerprintAuthenticating: false
   property bool passwordPamConfigured: false
   property bool fingerprintConfigured: false
+  property bool phoneConfigured: false
+  property bool authenticatingPhone: false
   property int fingerprintUnreachedStreak: 0
   property bool fingerprintAttemptReachedDevice: false
   property bool fingerprintAttemptFastError: false
@@ -70,7 +72,7 @@ Item {
   function currentlyLocked() {
     return lockRequested || sessionLock.locked || sessionLock.secure
   }
-  readonly property bool authenticating: authenticatingPassword || fingerprintAuthenticating
+  readonly property bool authenticating: authenticatingPassword || fingerprintAuthenticating || authenticatingPhone
   // A prompt clears the unavailable notice before the attempt finishes.
   readonly property bool fingerprintUnavailable: FingerprintModel.isUnavailable(fingerprintProbeStreak) || (fingerprintConfigured && (!fingerprintAttemptReachedDevice || fingerprintAttemptFastError) && FingerprintModel.isUnavailable(fingerprintUnreachedStreak))
 
@@ -197,6 +199,7 @@ Item {
     failedAttempts = 0
     authenticatingPassword = false
     fingerprintAuthenticating = false
+    authenticatingPhone = false
     fingerprintUnreachedStreak = 0
     fingerprintAttemptFastError = false
     fingerprintAttemptPromptedAtMs = 0
@@ -212,6 +215,7 @@ Item {
     fingerprintResumeTimer.stop()
     if (passwordPam.active) passwordPam.abort()
     if (fingerprintPam.active) fingerprintPam.abort()
+    if (phonePam.active) phonePam.abort()
   }
 
   function beginLock() {
@@ -357,6 +361,11 @@ Item {
     var password = String(value || "")
     if (!lockRequested || authenticatingPassword || password.length === 0) return
 
+    if (authenticatingPhone) {
+      if (phonePam.active) phonePam.abort()
+      authenticatingPhone = false
+    }
+
     runWake()
     pendingPassword = password
     failureMessage = ""
@@ -384,6 +393,35 @@ Item {
     failedAttempts += 1
     failureMessage = I18n.t("lock.authenticationFailed").arg(I18n.formatNumber(failedAttempts))
     runWake()
+  }
+
+  function startPhoneUnlock() {
+    if (!lockRequested || !phoneConfigured || authenticatingPhone || authenticatingPassword) return
+    if (phonePam.active || passwordPam.active) return
+
+    runWake()
+    failureMessage = ""
+    authenticatingPhone = true
+    logEvent("phone-requested")
+    if (!phonePam.start()) {
+      authenticatingPhone = false
+      failureMessage = "Phone unlock failed"
+      logEvent("phone-start-failed")
+    }
+  }
+
+  function handlePhoneFinished(result) {
+    if (!authenticatingPhone) return
+    authenticatingPhone = false
+    if (!lockRequested) return
+    if (result === PamResult.Success) {
+      logEvent("phone-success")
+      finishUnlock()
+    } else {
+      failureMessage = "Phone unlock failed"
+      logEvent("phone-failed")
+      runWake()
+    }
   }
 
   function startFingerprint() {
@@ -514,6 +552,8 @@ Item {
         fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
         fingerprintUnavailable: root.fingerprintUnavailable
         authenticatingPassword: root.authenticatingPassword
+        phoneConfigured: root.phoneConfigured
+        authenticatingPhone: root.authenticatingPhone
         failureMessage: root.failureMessage
         failedAttempts: root.failedAttempts
         inputEnabled: root.lockRequested
@@ -521,6 +561,7 @@ Item {
         passwordText: root.enteredPassword
         onPasswordTextEdited: function(password) { root.enteredPassword = password }
         onSubmitPassword: function(password) { root.submitPassword(password) }
+        onPhoneUnlockRequested: root.startPhoneUnlock()
         onClearFailureRequested: root.failureMessage = ""
         onWakeRequested: root.runWake()
       }
@@ -550,6 +591,8 @@ Item {
       fingerprintConfigured: root.fingerprintConfigured || root.fingerprintUnavailable
       fingerprintUnavailable: root.fingerprintUnavailable
       authenticatingPassword: false
+      phoneConfigured: root.phoneConfigured
+      authenticatingPhone: false
       failureMessage: ""
       failedAttempts: 0
       inputEnabled: false
@@ -601,6 +644,20 @@ Item {
 
     onError: function(error) {
       root.settleFingerprintAttempt(true)
+    }
+  }
+
+  PamContext {
+    id: phonePam
+    config: "unreal-lock-phone"
+    user: root.userName
+
+    onCompleted: function(result) {
+      root.handlePhoneFinished(result)
+    }
+
+    onError: function(error) {
+      root.handlePhoneFinished(PamResult.Error)
     }
   }
 
@@ -845,12 +902,27 @@ Item {
     else armBlankTimer()
   }
 
+  onAuthenticatingPhoneChanged: {
+    if (!lockRequested) return
+    if (authenticatingPhone) idleBlankTimer.stop()
+    else armBlankTimer()
+  }
+
   FileView {
     path: "/etc/pam.d/omarchy-lock-password"
     watchChanges: true
     printErrors: false
     onLoaded: root.passwordPamConfigured = true
     onLoadFailed: root.passwordPamConfigured = false
+    onFileChanged: reload()
+  }
+
+  FileView {
+    path: "/etc/pam.d/unreal-lock-phone"
+    watchChanges: true
+    printErrors: false
+    onLoaded: root.phoneConfigured = true
+    onLoadFailed: root.phoneConfigured = false
     onFileChanged: reload()
   }
 
@@ -898,6 +970,7 @@ Item {
         passwordPam: root.passwordPamConfigured,
         fingerprint: root.fingerprintConfigured,
         fingerprintUnavailable: root.fingerprintUnavailable,
+        phone: root.phoneConfigured,
         authenticating: root.authenticating,
         lastEvent: root.lastEvent,
         lastEventAt: root.lastEventAt

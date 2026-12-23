@@ -14,6 +14,8 @@ Item {
   property bool fingerprintConfigured: false
   property bool fingerprintUnavailable: false
   property bool authenticatingPassword: false
+  property bool phoneConfigured: false
+  property bool authenticatingPhone: false
   property string failureMessage: ""
   property int failedAttempts: 0
   property bool inputEnabled: true
@@ -47,7 +49,8 @@ Item {
   readonly property int passwordDotLetterSpacing: Math.round(Style.font.heading * 0.19)
   // Space to keep clear on each side of the field for the fingerprint icon
   // (icon width plus a gap) so the centered dots never run under it.
-  readonly property real fingerprintReserve: fingerprintConfigured ? Math.round(fingerprintIcon.implicitWidth + 12) : 0
+  readonly property bool authIconVisible: fingerprintConfigured || phoneConfigured
+  readonly property real authReserve: authIconVisible ? Math.round(fingerprintIcon.implicitWidth + 12) : 0
   // Shrink the dots to fit once the password outgrows the field, so every
   // keystroke stays visible — otherwise long passwords clip with no feedback.
   readonly property real passwordDotScale: dotMetrics.advanceWidth > 0
@@ -66,6 +69,7 @@ Item {
   readonly property bool video: Util.isVideoPath(root.backgroundPath)
 
   signal submitPassword(string password)
+  signal phoneUnlockRequested()
   signal passwordTextEdited(string password)
   signal clearFailureRequested()
   signal wakeRequested()
@@ -349,9 +353,9 @@ Item {
         // dots stay symmetric and never slide under the icon as they grow.
         // The eye on the right is reserved the same way, on both sides, so the
         // dots stay centered between the two icons.
-        anchors.rightMargin: inputField.borderRight + 18 + root.fingerprintReserve + root.revealReserve
+        anchors.rightMargin: inputField.borderRight + 18 + root.authReserve + root.revealReserve
         anchors.bottomMargin: inputField.borderBottom
-        anchors.leftMargin: inputField.borderLeft + 18 + root.fingerprintReserve + root.revealReserve
+        anchors.leftMargin: inputField.borderLeft + 18 + root.authReserve + root.revealReserve
         verticalAlignment: TextInput.AlignVCenter
         horizontalAlignment: TextInput.AlignHCenter
         activeFocusOnPress: true
@@ -392,6 +396,7 @@ Item {
           root.hideReveal()
           root.passwordTextEdited("")
           if (submitted.length > 0) root.submitPassword(submitted)
+          else if (root.phoneConfigured && root.inputEnabled && !root.authenticatingPhone && !root.authenticatingPassword) root.phoneUnlockRequested()
         }
 
         Keys.onPressed: function(event) {
@@ -405,6 +410,15 @@ Item {
           // free for the splash's layouts.
           if (event.key === Qt.Key_Tab && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier | Qt.ShiftModifier))) {
             if (!event.isAutoRepeat) root.toggleReveal()
+            event.accepted = true
+            return
+          }
+          // F1 starts the phone fingerprint prompt, the keyboard twin of
+          // tapping the fingerprint glyph.
+          if (event.key === Qt.Key_F1 && root.phoneConfigured && !(event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))) {
+            if (!event.isAutoRepeat && root.inputEnabled && !root.authenticatingPhone && !root.authenticatingPassword) {
+              root.phoneUnlockRequested()
+            }
             event.accepted = true
             return
           }
@@ -448,12 +462,12 @@ Item {
       Text {
         textFormat: Text.PlainText
         anchors.fill: passwordInput
-        text: root.authenticatingPassword ? Commons.I18n.t("lock.checking") : (root.failureMessage.length > 0 ? root.failureMessage : root.placeholderText)
+        text: root.authenticatingPhone ? "Unlock phone, then confirm…" : (root.authenticatingPassword ? Commons.I18n.t("lock.checking") : (root.failureMessage.length > 0 ? root.failureMessage : root.placeholderText))
         visible: passwordInput.text.length === 0
-        color: root.authenticatingPassword ? Commons.Color.lock.text : (root.failureMessage.length > 0 ? Commons.Color.lock.textError : Commons.Color.lock.placeholder)
+        color: (root.authenticatingPassword || root.authenticatingPhone) ? Commons.Color.lock.text : (root.failureMessage.length > 0 ? Commons.Color.lock.textError : Commons.Color.lock.placeholder)
         font.family: Style.font.family
         font.pixelSize: root.fieldFontSize
-        font.italic: !root.authenticatingPassword && root.failureMessage.length > 0
+        font.italic: !root.authenticatingPassword && !root.authenticatingPhone && root.failureMessage.length > 0
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
         elide: Text.ElideRight
@@ -471,13 +485,23 @@ Item {
         anchors.right: parent.right
         anchors.rightMargin: inputField.borderRight + 18
         anchors.verticalCenter: parent.verticalCenter
-        visible: root.fingerprintConfigured
-        text: root.fingerprintUnavailable ? "󰺱" : "󰈷"
-        color: root.fingerprintUnavailable ? Commons.Color.lock.textError : Commons.Color.lock.placeholder
+        visible: root.authIconVisible
+        text: (root.fingerprintUnavailable && !root.phoneConfigured) ? "󰺱" : "󰈷"
+        color: root.authenticatingPhone ? Commons.Color.lock.text : ((root.fingerprintUnavailable && !root.phoneConfigured) ? Commons.Color.lock.textError : ((fingerprintIconArea.containsMouse && root.phoneConfigured) ? Commons.Color.lock.text : Commons.Color.lock.placeholder))
         font.family: Style.font.family
         font.pixelSize: Math.round(root.fieldFontSize * 1.1)
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
+
+        MouseArea {
+          id: fingerprintIconArea
+          anchors.fill: parent
+          anchors.margins: -10
+          hoverEnabled: true
+          enabled: root.phoneConfigured && root.inputEnabled && !root.authenticatingPhone && !root.authenticatingPassword
+          cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+          onClicked: root.phoneUnlockRequested()
+        }
       }
 
       // Show-password toggle, pinned inside the field's right edge (left of the
@@ -490,7 +514,7 @@ Item {
         objectName: "revealPasswordToggle"
         textFormat: Text.PlainText
         anchors.right: parent.right
-        anchors.rightMargin: inputField.borderRight + 18 + root.fingerprintReserve
+        anchors.rightMargin: inputField.borderRight + 18 + root.authReserve
         anchors.verticalCenter: parent.verticalCenter
         visible: passwordInput.text.length > 0 || root.revealPassword
         // Crossed while the password is masked, open while it is shown — the
@@ -523,7 +547,7 @@ Item {
       anchors.top: inputField.bottom
       anchors.topMargin: 18
       anchors.horizontalCenter: inputField.horizontalCenter
-      visible: root.fingerprintConfigured && root.fingerprintUnavailable
+      visible: root.fingerprintConfigured && root.fingerprintUnavailable && !root.phoneConfigured
       text: Commons.I18n.t("lock.fingerprintUnavailable")
       color: Commons.Color.lock.textError
       font.family: Style.font.family
@@ -577,42 +601,83 @@ Item {
   // alone leaves no trace of it and a lock screen gives no other chance to
   // learn it.
   Row {
-    id: revealHint
-    objectName: "revealPasswordHint"
+    id: bottomHints
     anchors.horizontalCenter: parent.horizontalCenter
     anchors.bottom: parent.bottom
     anchors.bottomMargin: Style.space(26)
-    spacing: Style.space(8)
+    spacing: Style.space(22)
 
     readonly property int hintHeight: Style.font.caption + Style.space(8)
 
-    Rectangle {
-      width: revealKeyText.implicitWidth + Style.space(12)
-      height: revealHint.hintHeight
-      radius: Style.space(4)
-      color: "transparent"
-      border.width: 1
-      border.color: Commons.Color.lock.placeholder
+    Row {
+      id: phoneHint
+      objectName: "phoneUnlockHint"
+      visible: root.phoneConfigured
+      spacing: Style.space(8)
+
+      Rectangle {
+        width: phoneKeyText.implicitWidth + Style.space(12)
+        height: bottomHints.hintHeight
+        radius: Style.space(4)
+        color: "transparent"
+        border.width: 1
+        border.color: Commons.Color.lock.placeholder
+
+        Text {
+          id: phoneKeyText
+          anchors.centerIn: parent
+          textFormat: Text.PlainText
+          text: "F1"
+          color: Commons.Color.lock.placeholder
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+      }
 
       Text {
-        id: revealKeyText
-        anchors.centerIn: parent
         textFormat: Text.PlainText
-        text: "Alt + F8"
+        height: bottomHints.hintHeight
+        verticalAlignment: Text.AlignVCenter
+        text: "phone fingerprint"
         color: Commons.Color.lock.placeholder
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
       }
     }
 
-    Text {
-      textFormat: Text.PlainText
-      height: revealHint.hintHeight
-      verticalAlignment: Text.AlignVCenter
-      text: "hold both to reveal"
-      color: Commons.Color.lock.placeholder
-      font.family: Style.font.family
-      font.pixelSize: Style.font.caption
+    Row {
+      id: revealHint
+      objectName: "revealPasswordHint"
+      spacing: Style.space(8)
+
+      Rectangle {
+        width: revealKeyText.implicitWidth + Style.space(12)
+        height: bottomHints.hintHeight
+        radius: Style.space(4)
+        color: "transparent"
+        border.width: 1
+        border.color: Commons.Color.lock.placeholder
+
+        Text {
+          id: revealKeyText
+          anchors.centerIn: parent
+          textFormat: Text.PlainText
+          text: "Alt + F8"
+          color: Commons.Color.lock.placeholder
+          font.family: Style.font.family
+          font.pixelSize: Style.font.caption
+        }
+      }
+
+      Text {
+        textFormat: Text.PlainText
+        height: bottomHints.hintHeight
+        verticalAlignment: Text.AlignVCenter
+        text: "hold both to reveal"
+        color: Commons.Color.lock.placeholder
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+      }
     }
   }
 }
