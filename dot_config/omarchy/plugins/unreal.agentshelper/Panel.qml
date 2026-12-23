@@ -57,6 +57,22 @@ Panel {
     return Commons.I18n.formatNumber(n, 0)
   }
 
+  function fmtAmount(value) {
+    var n = Number(value)
+    if (!isFinite(n)) return ""
+    var rounded = Math.round(n)
+    if (Math.abs(n - rounded) < 0.05) return Commons.I18n.formatNumber(rounded, 0)
+    return Commons.I18n.formatNumber(n, 1)
+  }
+
+  function amountText(w) {
+    if (!w || w.usedAmount === null || w.limitAmount === null) return ""
+    var limit = Number(w.limitAmount)
+    if (!(limit > 0) || !isFinite(limit)) return ""
+    var unit = w.unit ? " " + w.unit : ""
+    return root.fmtAmount(w.usedAmount) + " / " + root.fmtAmount(limit) + unit
+  }
+
   function fmtDuration(ms) {
     if (!(ms > 0)) return strings.t("now")
     var mins = Math.floor(ms / 60000)
@@ -89,9 +105,6 @@ Panel {
     var timeLeftPct = (spanMs > 0 && resetMs >= 0) ? root.clamp(resetMs / spanMs * 100, 0, 100) : -1
     var surplus = timeLeftPct >= 0 ? remaining - timeLeftPct : 0
     var daysLeft = resetMs > 0 ? resetMs / 86400000 : 0
-    var hoursLeft = resetMs > 0 ? resetMs / 3600000 : 0
-    var burnPerDay = (daysLeft > 0 && remaining > 0) ? remaining / daysLeft : 0
-    var burnPerHour = (hoursLeft > 0 && remaining > 0) ? remaining / hoursLeft : 0
     var pace = "unknown"
     if (timeLeftPct >= 0) {
       if (remaining <= 12 || surplus <= -15) pace = "low"
@@ -118,11 +131,11 @@ Panel {
       timeLeftPct: timeLeftPct,
       surplus: surplus,
       daysLeft: daysLeft,
-      hoursLeft: hoursLeft,
-      burnPerDay: burnPerDay,
-      burnPerHour: burnPerHour,
       pace: pace,
-      risk: risk
+      risk: risk,
+      usedAmount: (raw.usedAmount === undefined || raw.usedAmount === null) ? null : Number(raw.usedAmount),
+      limitAmount: (raw.limitAmount === undefined || raw.limitAmount === null) ? null : Number(raw.limitAmount),
+      unit: String(raw.unit || "")
     }
   }
 
@@ -184,11 +197,7 @@ Panel {
 
   function guidanceText(w) {
     if (!w) return ""
-    if (w.pace === "use") {
-      if (w.daysLeft >= 1) return strings.t("guidance.useDay").arg(root.fmtPct(w.burnPerDay))
-      if (w.hoursLeft >= 1) return strings.t("guidance.useHour").arg(root.fmtPct(w.burnPerHour))
-      return strings.t("guidance.useNow")
-    }
+    if (w.pace === "use") return ""
     if (w.pace === "low") return strings.t("guidance.low")
     if (w.pace === "on") return strings.t("guidance.on")
     if (w.resetMs > 0) return strings.t("guidance.resetIn").arg(root.fmtDuration(w.resetMs))
@@ -211,7 +220,6 @@ Panel {
       }
       var line = row.name + " · " + root.titleText(w.title) + ": " + strings.t("remaining").arg(root.fmtPct(w.remaining))
       if (w.resetMs > 0) line += " · " + strings.t("resetsIn").arg(root.fmtDuration(w.resetMs))
-      if (w.pace === "use") line += " · " + root.guidanceText(w)
       lines.push(line)
     }
     return lines.join("\n").replace(/[<>]/g, "")
@@ -219,6 +227,7 @@ Panel {
 
   function windowTooltip(row, w) {
     var lines = [row.name + " · " + root.titleText(w.title)]
+    if (root.amountText(w) !== "") lines.push(strings.t("window.usageLine").arg(root.amountText(w)))
     lines.push(strings.t("window.remainingLine").arg(root.fmtPct(w.remaining)))
     lines.push(strings.t("window.usedLine").arg(root.fmtPct(w.used)))
     if (w.timeLeftPct >= 0) lines.push(strings.t("window.timeLeftLine").arg(root.fmtPct(w.timeLeftPct)))
@@ -377,8 +386,10 @@ Panel {
     readonly property var wdata: win ? win : ({})
     readonly property color tint: root.paceColor(wdata.pace)
     readonly property string guidance: root.guidanceText(winBlock.wdata)
-    readonly property bool showGuidance: winBlock.guidance !== ""
-      && (winBlock.wdata.pace !== "ok" || winBlock.wdata.resetMs > 0)
+    readonly property string amount: root.amountText(winBlock.wdata)
+    readonly property bool showGuidance: (winBlock.guidance !== ""
+      && (winBlock.wdata.pace !== "ok" || winBlock.wdata.resetMs > 0))
+      || winBlock.wdata.resetMs > 0
     Layout.fillWidth: true
     spacing: 0
 
@@ -405,7 +416,7 @@ Panel {
       Item { Layout.fillWidth: true }
       Text {
         textFormat: Text.PlainText
-        text: strings.t("remaining").arg(root.fmtPct(winBlock.wdata.remaining))
+        text: (winBlock.amount !== "" ? winBlock.amount + " · " : "") + strings.t("remaining").arg(root.fmtPct(winBlock.wdata.remaining))
         color: winBlock.tint
         font.family: root.fontFamily
         font.pixelSize: Style.font.bodySmall
@@ -462,6 +473,7 @@ Panel {
 
       Text {
         Layout.fillWidth: true
+        visible: winBlock.guidance !== ""
         textFormat: Text.PlainText
         text: winBlock.guidance
         color: winBlock.tint
@@ -553,7 +565,7 @@ Panel {
           // Header
           RowLayout {
             Layout.fillWidth: true
-            spacing: Style.space(6)
+            spacing: Style.space(2)
 
             Text {
               text: "\uEE9C"
@@ -564,30 +576,27 @@ Panel {
               Layout.alignment: Qt.AlignVCenter
             }
 
-            ColumnLayout {
-              Layout.fillWidth: true
-              spacing: 1
+            Text {
+              textFormat: Text.PlainText
+              text: strings.t("title")
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              font.bold: true
+              Layout.alignment: Qt.AlignVCenter
+            }
 
-              Text {
-                Layout.fillWidth: true
-                textFormat: Text.PlainText
-                text: strings.t("title")
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.title
-                font.bold: true
-                elide: Text.ElideRight
-              }
-              Text {
-                Layout.fillWidth: true
-                textFormat: Text.PlainText
-                text: root.isRefreshing ? strings.t("refreshing")
-                  : (root.usage && root.usage.updated ? strings.t("updated").arg(String(root.usage.updated)) : strings.t("subtitle"))
-                color: root.dim
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                elide: Text.ElideRight
-              }
+            Text {
+              Layout.fillWidth: true
+              textFormat: Text.PlainText
+              text: (root.isRefreshing ? strings.t("refreshing")
+                : (root.usage && root.usage.updated ? strings.t("updated").arg(String(root.usage.updated)) : strings.t("subtitle")))
+                + " · " + strings.t("legend")
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
+              Layout.alignment: Qt.AlignVCenter
             }
 
             PanelActionButton {
@@ -597,16 +606,6 @@ Panel {
               fontFamily: root.fontFamily
               onClicked: root.refresh(true)
             }
-          }
-
-          Text {
-            Layout.fillWidth: true
-            textFormat: Text.PlainText
-            text: strings.t("legend")
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-            wrapMode: Text.WordWrap
           }
 
           // Error banner

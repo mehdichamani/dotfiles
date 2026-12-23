@@ -19,6 +19,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -26,6 +27,10 @@ STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / 
 USAGE_DIR = STATE_HOME / "omarchy" / "agents" / "usage"
 CACHE_DIR = Path.home() / ".cache" / "omarchy"
 LOCK_FILE = CACHE_DIR / "agentshelper.lock"
+COPILOT_QUOTA_CACHE = CACHE_DIR / "agentshelper-copilot-quota.json"
+COPILOT_QUOTA_URL = "https://api.github.com/copilot_internal/user"
+COPILOT_QUOTA_TTL = 120
+COPILOT_QUOTA_TIMEOUT = 4.0
 
 REFRESH_AFTER = 120  # seconds before limits are re-fetched
 UPDATE_TIMEOUT = 30
@@ -230,14 +235,146 @@ def run_update(ids, force):
         kill_group(proc)
 
 
-def normalize(records, now):
+def github_quota_token():
+    for name in ("COPILOT_QUOTA_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
+        token = os.environ.get(name, "").strip()
+        if token:
+            return token
+    gh = shutil.which("gh")
+    if not gh:
+        return ""
+    try:
+        proc = subprocess.run(
+            [gh, "auth", "token", "--hostname", "github.com"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def nonnegative_number(value):
+    number = finite_number(value, -1.0)
+    return number if number >= 0 else -1.0
+
+
+def copilot_snapshot_windows(payload, now):
+    if not isinstance(payload, dict):
+        return []
+    snapshots = payload.get("quota_snapshots")
+    if not isinstance(snapshots, dict):
+        return []
+    snapshot = snapshots.get("chat")
+    if not isinstance(snapshot, dict) or snapshot.get("has_quota") is False:
+        return []
+    entitlement = nonnegative_number(snapshot.get("entitlement"))
+    if entitlement <= 0:
+        return []
+    used = nonnegative_number(snapshot.get("credits_used"))
+    if used < 0:
+        remaining = nonnegative_number(snapshot.get("remaining"))
+        if remaining < 0:
+            remaining = nonnegative_number(snapshot.get("quota_remaining"))
+        if remaining >= 0:
+            used = max(0.0, entitlement - remaining)
+    if used < 0:
+        percent_remaining = nonnegative_number(snapshot.get("percent_remaining"))
+        if percent_remaining >= 0:
+            used = entitlement * max(0.0, 100.0 - percent_remaining) / 100.0
+    if used < 0:
+        return []
+    used = min(used, entitlement)
+    reset_raw = payload.get("quota_reset_date_utc") or payload.get("quota_reset_date") or ""
+    reset_dt = parse_reset(str(reset_raw))
+    reset_out = reset_dt.isoformat().replace("+00:00", "Z") if reset_dt is not None and reset_dt > now else ""
+    return [{
+        "title": "Plan",
+        "label": "Monthly",
+        "usedPercent": round(used / entitlement * 100.0, 2),
+        "remainingPercent": round(max(0.0, 1.0 - used / entitlement) * 100.0, 2),
+        "resetAt": reset_out,
+        "spanMs": 30 * 24 * 3600 * 1000,
+        "usedAmount": round(used, 2),
+        "limitAmount": round(entitlement, 2),
+        "unit": "AIC",
+    }]
+
+
+def read_copilot_cache():
+    try:
+        if COPILOT_QUOTA_CACHE.stat().st_size > 64 * 1024:
+            return {}
+        data = json.loads(COPILOT_QUOTA_CACHE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def copilot_plan_tier(payload):
+    if not isinstance(payload, dict):
+        return ""
+    sku = str(payload.get("access_type_sku") or "").strip().lower()
+    plan = str(payload.get("copilot_plan") or "").strip().lower()
+    if "free" in sku or plan == "free":
+        return "Free"
+    if "business" in sku or plan == "business":
+        return "Business"
+    if "enterprise" in sku or plan == "enterprise":
+        return "Enterprise"
+    if "pro" in sku or plan in ("individual_pro", "pro", "pro+"):
+        return "Pro"
+    return ""
+
+
+def copilot_quota_windows(now, force=False):
+    now_ms = int(now.timestamp() * 1000)
+    cached = read_copilot_cache()
+    cached_windows = cached.get("windows") if isinstance(cached.get("windows"), list) else []
+    cached_tier = str(cached.get("tier") or "")
+    cached_at = int(finite_number(cached.get("fetchedAt"), 0))
+    if not force and cached_windows and now_ms - cached_at < COPILOT_QUOTA_TTL * 1000:
+        return cached_windows, cached_at, cached_tier
+    token = github_quota_token()
+    if not token:
+        return cached_windows, cached_at, cached_tier
+    request = urllib.request.Request(
+        COPILOT_QUOTA_URL,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "User-Agent": "omarchy-agentshelper",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=COPILOT_QUOTA_TIMEOUT) as response:
+            payload = json.loads(response.read(2_000_000).decode("utf-8"))
+    except Exception:
+        return cached_windows, cached_at, cached_tier
+    windows = copilot_snapshot_windows(payload, now)
+    tier = copilot_plan_tier(payload)
+    if not windows:
+        return cached_windows, cached_at, cached_tier
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = COPILOT_QUOTA_CACHE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"fetchedAt": now_ms, "tier": tier, "windows": windows}), encoding="utf-8")
+        tmp.replace(COPILOT_QUOTA_CACHE)
+    except OSError:
+        pass
+    return windows, now_ms, tier
+
+
+def normalize(records, now, force=False):
     now_ms = int(now.timestamp() * 1000)
     agents = []
     for agent_id in sorted(records):
         record = records[agent_id]
         raw_limits = record.get("limits")
         if not isinstance(raw_limits, list):
-            continue
+            raw_limits = []
         windows = []
         for entry in raw_limits[:MAX_LIMITS]:
             if not isinstance(entry, dict):
@@ -262,6 +399,12 @@ def normalize(records, now):
                 "resetAt": reset_out,
                 "spanMs": span_ms,
             })
+        extra_fetched = 0
+        extra_tier = ""
+        if agent_id == "copilot":
+            extra_windows, extra_fetched, extra_tier = copilot_quota_windows(now, force)
+            if not windows and extra_windows:
+                windows = extra_windows
         if not windows:
             if agent_id not in NO_LIMIT_AGENTS:
                 continue
@@ -271,14 +414,19 @@ def normalize(records, now):
                 and finite_number(record.get("todayTotalTokens"), 0) <= 0
             ):
                 continue
-        limits_fetched = finite_number(record.get("limitsFetchedAt"), 0)
+        limits_fetched = max(finite_number(record.get("limitsFetchedAt"), 0), extra_fetched)
         stale = record.get("limitsStale") is True
         if limits_fetched > 0 and now_ms - limits_fetched > 30 * 60 * 1000:
             stale = True
+        tier = sanitize(record.get("tierLabel") or "", 24)
+        if agent_id == "copilot":
+            tier = sanitize(extra_tier, 24)
+        elif agent_id == "agy":
+            tier = ""
         agents.append({
             "id": agent_id,
             "name": sanitize(record.get("name") or agent_id, 60),
-            "tier": sanitize(record.get("tierLabel") or "", 24),
+            "tier": tier,
             "account": sanitize(record.get("accountName") or "", 64),
             "note": sanitize(record.get("usageStatusText") or "", 160),
             "stale": stale,
@@ -307,7 +455,7 @@ def main():
                 except OSError:
                     pass
             records = read_records()
-    print(json.dumps(normalize(records, datetime.now(timezone.utc))))
+    print(json.dumps(normalize(records, datetime.now(timezone.utc), force)))
 
 
 if __name__ == "__main__":
