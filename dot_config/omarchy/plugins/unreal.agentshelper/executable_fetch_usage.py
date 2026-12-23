@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""Collect remaining AI-agent quotas for Agents Helper.
+
+Reads the canonical Omarchy usage records written by
+`omarchy-agent-usage-update` (~/.local/state/omarchy/agents/usage/*.json) and
+refreshes their limits when they are stale. Prints one normalized JSON object
+the QML panel can render: every agent that has quota windows, plus supported
+agents without a quota window, with the remaining percentage (the records
+store the used fraction), reset time and window span so the panel can compare
+quota left with time left.
+"""
+import fcntl
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+USAGE_DIR = STATE_HOME / "omarchy" / "agents" / "usage"
+CACHE_DIR = Path.home() / ".cache" / "omarchy"
+LOCK_FILE = CACHE_DIR / "agentshelper.lock"
+
+REFRESH_AFTER = 120  # seconds before limits are re-fetched
+UPDATE_TIMEOUT = 30
+MAX_RECORD_BYTES = 512 * 1024
+MAX_LIMITS = 12
+MAX_TEXT = 120
+PRIMARY_AGENTS = ("agy", "codex", "grok", "copilot", "opencode")
+NO_LIMIT_AGENTS = {"copilot", "opencode"}
+
+
+def sanitize(value, limit=MAX_TEXT):
+    text = "" if value is None else str(value)
+    text = text.replace("<", "").replace(">", "").strip()
+    return text[:limit]
+
+
+def finite_number(value, default=0.0):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def parse_reset(value):
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            return datetime.fromisoformat(text[:-1] + "+00:00")
+        parsed = datetime.fromisoformat(text)
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+
+
+def span_from_text(text):
+    if not text:
+        return 0
+    if "context" in text:
+        return 0
+    if "month" in text or "30-day" in text or "30 day" in text:
+        return 30 * 24 * 3600 * 1000
+    if "week" in text or "7-day" in text or "seven" in text:
+        return 7 * 24 * 3600 * 1000
+    match = re.search(r"(\d+)\s*-?\s*h(?:our)?s?\b", text)
+    if match:
+        return int(match.group(1)) * 3600 * 1000
+    match = re.search(r"(\d+)\s*-?\s*min(?:ute)?s?\b", text)
+    if match:
+        return int(match.group(1)) * 60 * 1000
+    if "day" in text or "daily" in text:
+        return 24 * 3600 * 1000
+    if "five hour" in text or "5 hour" in text or "session" in text or "5-hour" in text:
+        return 5 * 3600 * 1000
+    return 0
+
+
+def span_ms_for(entry):
+    label = sanitize(entry.get("label") or "", 200).lower()
+    title = sanitize(entry.get("title") or "", 200).lower()
+    for text in (label, title):
+        span = span_from_text(text)
+        if span:
+            return span
+    return 0
+
+
+def display_title(entry, span):
+    title = sanitize(entry.get("title") or "")
+    if title:
+        return title
+    label = sanitize(entry.get("label") or "")
+    text = label.lower()
+    if span >= 20 * 24 * 3600 * 1000 or "month" in text:
+        return "30-day" if "30" in text or span >= 20 * 24 * 3600 * 1000 else "Monthly"
+    if "week" in text or span == 7 * 24 * 3600 * 1000:
+        return "Weekly"
+    if "day" in text:
+        return "Daily"
+    if "session" in text or span == 5 * 3600 * 1000:
+        return "Session"
+    if span >= 3600 * 1000:
+        hours = span / (3600 * 1000)
+        return f"{int(round(hours))}h window"
+    if span >= 60 * 1000:
+        return f"{int(round(span / 60000))}m window"
+    return label or "Limit"
+
+
+def read_records():
+    records = {}
+    if not USAGE_DIR.is_dir():
+        return records
+    try:
+        paths = sorted(USAGE_DIR.glob("*.json"))[:60]
+    except OSError:
+        return records
+    for path in paths:
+        try:
+            if path.stat().st_size > MAX_RECORD_BYTES:
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        agent_id = sanitize(data.get("id") or path.stem, 40).lower()
+        agent_id = re.sub(r"[^a-z0-9_-]", "", agent_id)
+        if not agent_id:
+            continue
+        data["_id"] = agent_id
+        records[agent_id] = data
+    return records
+
+
+def tracker_available(agent_id):
+    if shutil.which(agent_id):
+        return True
+    if agent_id == "agy":
+        return Path.home().joinpath(".local/share/mise/installs/agy/latest/agy").exists()
+    return False
+
+
+def tracked_ids(records):
+    ids = set()
+    for agent_id, record in records.items():
+        limits = record.get("limits")
+        if record.get("ready") is True or (isinstance(limits, list) and len(limits) > 0):
+            ids.add(agent_id)
+    for agent_id in PRIMARY_AGENTS:
+        if agent_id in records or tracker_available(agent_id):
+            ids.add(agent_id)
+    return sorted(ids)
+
+
+def needs_refresh(records, ids, now_ms):
+    latest = 0
+    for agent_id in ids:
+        record = records.get(agent_id)
+        if not record:
+            return True
+        fetched = finite_number(record.get("limitsFetchedAt"), 0)
+        latest = max(latest, fetched)
+    return latest <= 0 or (now_ms - latest) > REFRESH_AFTER * 1000
+
+
+def acquire_lock():
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        handle = open(LOCK_FILE, "w")
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return handle
+    except OSError:
+        return None
+
+
+def kill_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        proc.communicate(timeout=3)
+    except Exception:
+        pass
+
+
+def run_update(ids, force):
+    updater = shutil.which("omarchy-agent-usage-update") or "/usr/share/omarchy/bin/omarchy-agent-usage-update"
+    if not Path(updater).exists():
+        return
+    env = os.environ.copy()
+    env["OMARCHY_PATH"] = env.get("OMARCHY_PATH") or "/usr/share/omarchy"
+    extra = [
+        str(Path.home() / ".local" / "share" / "mise" / "shims"),
+        str(Path.home() / ".local" / "state" / "omarchy" / "agent-accounts" / "bin"),
+        "/usr/share/omarchy/bin",
+    ]
+    env["PATH"] = os.pathsep.join([env.get("PATH", "")] + [p for p in extra if p not in env.get("PATH", "")])
+    cmd = [updater, "--limits-only"]
+    if force:
+        cmd.append("--force")
+    cmd.extend(ids)
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+    except OSError:
+        return
+    try:
+        proc.wait(timeout=UPDATE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        kill_group(proc)
+
+
+def normalize(records, now):
+    now_ms = int(now.timestamp() * 1000)
+    agents = []
+    for agent_id in sorted(records):
+        record = records[agent_id]
+        raw_limits = record.get("limits")
+        if not isinstance(raw_limits, list):
+            continue
+        windows = []
+        for entry in raw_limits[:MAX_LIMITS]:
+            if not isinstance(entry, dict):
+                continue
+            used = finite_number(entry.get("percent"), -1.0)
+            if used < 0:
+                continue
+            used = min(1.0, max(0.0, used))
+            reset_raw = entry.get("resetsAt") if isinstance(entry.get("resetsAt"), str) else ""
+            reset_dt = parse_reset(reset_raw)
+            if reset_dt is not None and reset_dt <= now:
+                used = 0.0
+                reset_out = ""
+            else:
+                reset_out = reset_raw.strip() if reset_dt is not None else ""
+            span_ms = span_ms_for(entry)
+            windows.append({
+                "title": display_title(entry, span_ms),
+                "label": sanitize(entry.get("label") or ""),
+                "usedPercent": round(used * 100.0, 2),
+                "remainingPercent": round((1.0 - used) * 100.0, 2),
+                "resetAt": reset_out,
+                "spanMs": span_ms,
+            })
+        if not windows:
+            if agent_id not in NO_LIMIT_AGENTS:
+                continue
+            if (
+                record.get("ready") is not True
+                and finite_number(record.get("todayPrompts"), 0) <= 0
+                and finite_number(record.get("todayTotalTokens"), 0) <= 0
+            ):
+                continue
+        limits_fetched = finite_number(record.get("limitsFetchedAt"), 0)
+        stale = record.get("limitsStale") is True
+        if limits_fetched > 0 and now_ms - limits_fetched > 30 * 60 * 1000:
+            stale = True
+        agents.append({
+            "id": agent_id,
+            "name": sanitize(record.get("name") or agent_id, 60),
+            "tier": sanitize(record.get("tierLabel") or "", 24),
+            "account": sanitize(record.get("accountName") or "", 64),
+            "note": sanitize(record.get("usageStatusText") or "", 160),
+            "stale": stale,
+            "fetchedAt": int(limits_fetched),
+            "todayPrompts": int(max(0, finite_number(record.get("todayPrompts"), 0))),
+            "todayTokens": int(max(0, finite_number(record.get("todayTotalTokens"), 0))),
+            "windows": windows,
+        })
+    return {"ok": True, "timestamp": int(now.timestamp()), "updated": time.strftime("%H:%M"), "agents": agents}
+
+
+def main():
+    force = "--force" in sys.argv
+    now = datetime.now(timezone.utc)
+    records = read_records()
+    ids = tracked_ids(records)
+    if force or needs_refresh(records, ids, int(now.timestamp() * 1000)):
+        lock = acquire_lock()
+        if lock is not None:
+            try:
+                run_update(ids, force)
+            finally:
+                lock.close()
+                try:
+                    LOCK_FILE.unlink()
+                except OSError:
+                    pass
+            records = read_records()
+    print(json.dumps(normalize(records, datetime.now(timezone.utc))))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:  # noqa: BLE001 - always hand QML a JSON answer
+        print(json.dumps({"ok": False, "error": str(exc)[:200], "agents": []}))

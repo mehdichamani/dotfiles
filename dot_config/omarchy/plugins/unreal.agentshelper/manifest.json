@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "unreal.agentshelper",
+  "name": "Agents Helper",
+  "version": "1.0.0",
+  "author": "unreal",
+  "description": "Free agent quota helper: remaining limits and how much to use before they reset",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Agents Helper",
+    "description": "Remaining quotas for AI agents with a use-it-before-reset pace guide",
+    "category": "AI",
+    "aliases": [
+      "agents",
+      "quota",
+      "usage"
+    ],
+    "allowMultiple": false
+  }
+}

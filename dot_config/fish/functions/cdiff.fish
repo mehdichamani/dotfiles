@@ -67,6 +67,10 @@ function cdiff --description "Visual live-vs-repo side-by-side diff editor for c
     set -l target $argv[1]
     if test -z "$target"
         set -l status_lines (chezmoi status)
+        if test $status -ne 0
+            echo "Error: 'chezmoi status' failed; fix the error above first." >&2
+            return 1
+        end
         if test -z "$status_lines"
             echo "$green""✓ No differences between live system and chezmoi repo.""$reset"
             return 0

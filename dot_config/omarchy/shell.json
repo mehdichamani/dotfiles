@@ -1,6 +1,6 @@
 {
   "bar": {
-    "background": "opaque",
+    "background": "glassy",
     "layout": {
       "center": [
         {
@@ -14,7 +14,6 @@
       ],
       "centerEnd": [
         {
-          "id": "omarchy.elsewhen",
           "cities": [
             {
               "name": "Tehran",
@@ -36,10 +35,14 @@
               "name": "London",
               "zone": "Europe/London"
             }
-          ]
+          ],
+          "id": "omarchy.elsewhen"
         },
         {
           "id": "omarchy.weather"
+        },
+        {
+          "id": "omarchy.media"
         },
         {
           "id": "omarchy.system-update"
@@ -50,23 +53,26 @@
           "id": "omarchy.menu"
         },
         {
-          "id": "tornikegomareli.spaces",
-          "showIcons": true,
-          "showApps": "all",
-          "perMonitor": true,
-          "persistentWorkspaces": 0,
-          "hideEmpty": true,
-          "pillBackground": true,
           "dimUnfocused": true,
           "focusedTitle": true,
-          "titleLength": 32,
+          "hideEmpty": true,
           "iconStyle": "color",
-          "labelStyle": "number"
+          "id": "tornikegomareli.spaces",
+          "labelStyle": "number",
+          "perMonitor": true,
+          "persistentWorkspaces": 0,
+          "pillBackground": true,
+          "showApps": "all",
+          "showIcons": true,
+          "titleLength": 32
         }
       ],
       "right": [
         {
           "id": "omarchy.tray"
+        },
+        {
+          "id": "omarchy.camera"
         },
         {
           "id": "omarchy.keyboard-layout"
@@ -90,16 +96,13 @@
           "id": "mehdichamani.drive-eject"
         },
         {
-          "id": "mehdichamani.tasks"
-        },
-        {
-          "id": "mehdichamani.antigravity"
-        },
-        {
           "id": "omarchy.tailscale"
         },
         {
           "id": "mehdichamani.wireguard"
+        },
+        {
+          "id": "unreal.agentshelper"
         },
         {
           "id": "omarchy.agents"
@@ -108,7 +111,10 @@
           "id": "omarchy.bluetooth"
         },
         {
-          "id": "mehdichamani.network"
+          "id": "unreal.network"
+        },
+        {
+          "id": "omarchy.mv7plus"
         },
         {
           "id": "omarchy.audio"
@@ -118,26 +124,32 @@
         },
         {
           "id": "omarchy.power"
-        },
-        {
-          "id": "omatunes"
         }
       ],
       "tray": []
     },
     "position": "top"
   },
+  "cloneSourceRestores": [
+    "unreal.lock"
+  ],
+  "disabledPlugins": [
+    "omarchy.lock"
+  ],
   "dock": {
+    "background": "auto",
     "pinned": [
-      "org.gnome.Nautilus",
-      "chromium",
-      "foot",
+      "folio",
+      "omarchy-browser",
+      "omarchy-terminal",
+      "omarchy-agent",
       "omacalc",
       "omawrite",
-      "X",
-      "YouTube"
+      "cliamp",
+      "Game Vibes"
     ],
-    "position": "bottom"
+    "position": "bottom",
+    "visibility": "first-app"
   },
   "idle": {
     "lock": 1800,
@@ -151,11 +163,5 @@
       "id": "unreal.lock"
     }
   ],
-  "version": 1,
-  "disabledPlugins": [
-    "omarchy.lock"
-  ],
-  "cloneSourceRestores": [
-    "unreal.lock"
-  ]
+  "version": 1
 }

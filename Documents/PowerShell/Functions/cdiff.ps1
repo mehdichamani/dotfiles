@@ -91,6 +91,10 @@ function cdiff {
     # 2. If no target specified, inspect chezmoi status
     if ([string]::IsNullOrWhiteSpace($Target)) {
         $statusLines = chezmoi status
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "'chezmoi status' failed; fix the error above first."
+            return
+        }
         if (-not $statusLines) {
             Write-Host "✓ No differences between live system and chezmoi repo." -ForegroundColor Green
             return
