@@ -108,7 +108,34 @@ case "$profile" in
     *)    hosts=(192.168.0.101 192.168.100.101 192.168.1.101 172.20.0.101 10.50.0.101 100.102.24.24) ;;
 esac
 
+# Find a reachable endpoint with a quick parallel TCP probe. Trying SSH routes
+# one by one cost ~2s per dead network before reaching a live one.
+probe_dir="$(/usr/bin/mktemp -d 2>/dev/null || true)"
+[[ -n "$probe_dir" ]] || exit 1
 for ip in "${hosts[@]}"; do
+    (
+        if /usr/bin/timeout 1 /usr/bin/bash -c "exec 3<>/dev/tcp/$ip/$PHONE_PORT" >/dev/null 2>&1; then
+            : > "$probe_dir/$ip" 2>/dev/null || true
+        fi
+    ) &
+done
+
+reachable=()
+tries=0
+while [[ $tries -lt 22 ]]; do
+    for ip in "${hosts[@]}"; do
+        if [[ -e "$probe_dir/$ip" ]]; then
+            reachable+=("$ip")
+        fi
+    done
+    [[ ${#reachable[@]} -gt 0 ]] && break
+    /usr/bin/sleep 0.05 2>/dev/null || /usr/bin/sleep 1
+    tries=$((tries + 1))
+done
+/usr/bin/rm -rf "$probe_dir" 2>/dev/null || true
+[[ ${#reachable[@]} -gt 0 ]] || exit 1
+
+for ip in "${reachable[@]}"; do
     /usr/bin/timeout "$SSH_TIMEOUT" /usr/bin/ssh -F /dev/null -T \
         -o BatchMode=yes \
         -o IdentitiesOnly=yes \
