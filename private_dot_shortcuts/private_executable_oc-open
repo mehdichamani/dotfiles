@@ -1,0 +1,8 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Termux:Widget foreground shortcut (~/.shortcuts/): ensure the OpenCode
+# server is running and open its local web UI. `oc` is a fish function, so
+# go through a login fish (same as ~/.config/scripts/omarchy-opencode-web.sh).
+# NOTE: this must NOT be a background task (~/.shortcuts/tasks/): Android
+# blocks starting the browser activity from the background (BAL), and
+# termux-open-url only works while the Termux terminal is in the foreground.
+exec /data/data/com.termux/files/usr/bin/fish -l -c 'oc open'
