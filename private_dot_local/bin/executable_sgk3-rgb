@@ -52,9 +52,9 @@ TIMEOUT = 0.5
 # Letter keys take the layout color; all other keys stay white.
 HYPR_KEYBOARD = "sonix-usb-device"
 LAYOUT_COLORS = {
-    "persian": (0, 255, 255),   # cyan
-    "farsi": (0, 255, 255),
-    "english": (128, 0, 255),   # purple
+    "persian": (255, 165, 0),   # orange
+    "farsi": (255, 165, 0),
+    "english": (0, 255, 255),   # cyan
 }
 OTHER_KEY_COLOR = (255, 255, 255)
 
@@ -706,7 +706,7 @@ def main(argv=None):
 
     p = sub.add_parser(
         "watch-layout",
-        help="follow Hyprland keyboard layout: Persian=cyan, English=purple, rest white",
+        help="follow Hyprland keyboard layout: Persian=orange, English=cyan, whole keyboard",
     )
     p.add_argument("--keyboard", default=HYPR_KEYBOARD,
                    help=f"Hyprland keyboard device name (default: {HYPR_KEYBOARD})")
@@ -874,8 +874,8 @@ def selftest() -> int:
     assert len(set(KEY_TO_LED.values())) == 104
     assert max(KEY_TO_LED.values()) == 124 < LEDS
     assert COLOR_BYTES % COLOR_PACKET == 0 == COLOR_BYTES % 3
-    assert color_for_layout("Persian (Windows)") == (0, 255, 255)
-    assert color_for_layout("English (US)") == (128, 0, 255)
+    assert color_for_layout("Persian (Windows)") == (255, 165, 0)
+    assert color_for_layout("English (US)") == (0, 255, 255)
     assert color_for_layout("German") is None
     assert len(LETTER_LEDS) == 34
     table = layout_color_table((0, 255, 255))
