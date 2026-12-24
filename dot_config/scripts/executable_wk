@@ -31,6 +31,7 @@ UNLOCK_PORT="${UNLOCK_PORT:-22456}"
 # Tailscale SSH inside the initramfs (mkinitcpio-tailscale --ssh) listens on 22.
 TS_SSH_PORT="${TS_SSH_PORT:-22}"
 PROBE_TIMEOUT="${PROBE_TIMEOUT:-0.8}"
+BANNER_TIMEOUT="${BANNER_TIMEOUT:-2}"
 # Safety caps only: the script reacts the moment an endpoint answers.
 WAKE_TIMEOUT="${WAKE_TIMEOUT:-120}"   # after a WoL dispatch (BIOS + netconf + tinyssh)
 READY_TIMEOUT="${READY_TIMEOUT:-15}"  # target was not sleeping; it should answer quickly
@@ -115,6 +116,10 @@ if [[ "$TARGET" == "home" ]]; then
     TS_NODE_INITRD="HomeOmarchy-initrd"
     TS_OS_IP_FALLBACK="100.74.60.10"
     TS_INITRD_IP_FALLBACK="100.72.15.120"
+    # Wake peer on the tailnet (devices.x28.tailscale_ip in ~/.ssh/devices.toml).
+    # Its SSH banner is the routing probe on systems without a tailscale CLI
+    # (e.g. Android, where the Tailscale app provides VPN routing at OS level).
+    X28_TS_IP="${X28_TS_IP:-100.91.196.36}"
     TS_CONFIGURED=true
 elif [[ "$TARGET" == "work" ]]; then
     TARGET_LABEL="Work PC"
@@ -142,6 +147,7 @@ elif [[ "$TARGET" == "work" ]]; then
     TS_NODE_INITRD="WorkOmarchy-initrd"
     TS_OS_IP_FALLBACK="100.90.140.22"
     TS_INITRD_IP_FALLBACK="100.105.161.58"
+    X28_TS_IP=""
     TS_CONFIGURED=true
 else
     TARGET_LABEL="Windows it2"
@@ -171,6 +177,7 @@ else
     TS_NODE_INITRD=""
     TS_OS_IP_FALLBACK=""
     TS_INITRD_IP_FALLBACK=""
+    X28_TS_IP=""
     TS_CONFIGURED=false
 fi
 
@@ -180,6 +187,10 @@ fi
 #   Tailscale SSH on port 22; the booted OS uses the regular node name and
 #   OpenSSH on UNLOCK_PORT. Offline peers still carry their IP in status JSON,
 #   so the endpoint can be probed even before the target wakes up.
+#   On systems without a tailscale CLI (e.g. Android/Termux, where the
+#   Tailscale app provides VPN routing at OS level) there is no binary to
+#   query: the fallback IPs are used and routing availability is decided by
+#   banner probes (see tailscale_routing_up), never by looking for a binary.
 # ------------------------------------------------------------------------------
 TS_ENABLED=false
 TS_CONFIGURED="${TS_CONFIGURED:-false}"
@@ -403,6 +414,29 @@ banner_stage() {
     esac
 }
 
+# True iff host:port answers with a real SSH banner line ("SSH-...").
+# A bare TCP connect is NOT sufficient evidence of a live peer: on Android
+# the Tailscale app's local VPN stack accepts connections even when the
+# peer is powered off, then never speaks. Only an actual banner proves a
+# live SSH server, so liveness probes over the tailnet must check for one.
+probe_ssh_banner() {
+    local host="$1" port="$2"
+    [[ -n "$host" ]] || return 1
+    python3 - "$host" "$port" "$BANNER_TIMEOUT" <<'PY' 2>/dev/null
+import socket
+import sys
+
+host, port, timeout = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+try:
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        data = sock.recv(64)
+except OSError:
+    sys.exit(1)
+sys.exit(0 if data.startswith(b"SSH-") else 1)
+PY
+}
+
 on_lan() {
     local prefix="$1"
     # Primary: netlink-based address listing (Linux / desktops).
@@ -482,20 +516,33 @@ send_keyfile() {
     fi
 }
 
-# Tailscale initrd probe: any TCP listener on the -initrd node's SSH port is
-# the early-boot unlock prompt (the host OS does not enable Tailscale SSH).
+# Tailscale initrd probe: a real SSH banner on the -initrd node's SSH port
+# means the early-boot unlock prompt is ready (the host OS does not enable
+# Tailscale SSH). A bare TCP connect is not enough -- see probe_ssh_banner.
 tailscale_initrd_ready() {
     [[ -n "$TS_INITRD_IP" ]] || return 1
-    [[ -n "$(probe_tcp_port "$TS_SSH_PORT" "$TS_INITRD_IP")" ]]
+    probe_ssh_banner "$TS_INITRD_IP" "$TS_SSH_PORT"
 }
 
 tailscale_os_ready() {
     [[ -n "$TS_OS_IP" ]] || return 1
-    [[ -n "$(probe_tcp_port "$UNLOCK_PORT" "$TS_OS_IP")" ]]
+    probe_ssh_banner "$TS_OS_IP" "$UNLOCK_PORT"
 }
 
 tailscale_any_ready() {
     tailscale_initrd_ready || tailscale_os_ready
+}
+
+# Is tailnet routing usable from here, even if the target itself is off?
+#   Desktop with a tailscale CLI: backend Running (TS_ENABLED) is enough.
+#   No CLI (Android app VPN, Termux): never look for a binary -- routing is
+#   up iff the wake peer (x28) answers with a real SSH banner on its
+#   tailnet address. This keeps the wake-via-x28 path reachable while the
+#   home PC is powered off.
+tailscale_routing_up() {
+    [[ "${TS_CONFIGURED:-false}" == true ]] || return 1
+    [[ "$TS_ENABLED" == true ]] && return 0
+    [[ -n "${X28_TS_IP:-}" ]] && probe_ssh_banner "$X28_TS_IP" 22
 }
 
 # ==============================================================================
@@ -550,7 +597,12 @@ home_flow() {
 
     local home_lan_ok=false
     if ping_ok "$HOME_MODEM_LAN_IP"; then
-        if on_target_lan || [[ -n "$(probe_tcp "$LAN_IP")" ]]; then
+        # Same-subnet or routed home LAN both count. The modem SSH check
+        # covers the routed case (e.g. phone on a 192.168.100.x home network
+        # reaching the 192.168.0.x modem LAN) while the target is powered
+        # off: authenticating to our own modem as root is strong evidence
+        # this is the home network, unlike a bare ping to a foreign .1.
+        if on_target_lan || [[ -n "$(probe_tcp "$LAN_IP")" ]] || ssh_ok "$HOME_MODEM_LAN_HOST"; then
             home_lan_ok=true
         fi
     fi
@@ -559,10 +611,10 @@ home_flow() {
         mode="lan"
     elif ping_ok "$HOME_WG_GW"; then
         mode="wg-jump"
-    elif [[ "$TS_ENABLED" == true ]] || tailscale_any_ready; then
+    elif tailscale_routing_up || tailscale_any_ready; then
         mode="tailscale"
     else
-        die "Home LAN modem (${HOME_MODEM_LAN_IP}), WireGuard (${HOME_WG_GW}), and Tailscale endpoints are unreachable from here."
+        die "Home LAN modem (${HOME_MODEM_LAN_IP}), WireGuard (${HOME_WG_GW}), and Tailscale endpoints are unreachable from here. On mobile, join the home network or turn on a VPN app (Tailscale/WireGuard) first."
     fi
 
     if [[ "$mode" == "wg-jump" ]] && ! ssh_ok "$HOME_MODEM_WG_HOST"; then
