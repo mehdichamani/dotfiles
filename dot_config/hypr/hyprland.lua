@@ -29,3 +29,16 @@ require("default.hypr.toggles")
 
 -- Added by hyprmoncfg: its generated monitor rules load last, so nothing before this can override the applied layout.
 do local path = os.getenv("HOME") .. "/.config/hypr/hyprmoncfg-monitors.lua"; local file = io.open(path, "r"); if file then file:close(); dofile(path) end end
+
+-- Sharkoon SGK3 RGB follows the active keyboard layout (Persian cyan, English purple).
+-- Only start the watcher on the `home` machine, where the keyboard is attached.
+do
+  local f = io.open(os.getenv("HOME") .. "/.config/name", "r")
+  if f then
+    local device = f:read("*a"):gsub("%s+", "")
+    f:close()
+    if device == "home" then
+      o.exec_on_start(os.getenv("HOME") .. "/.local/bin/sgk3-rgb -q watch-layout")
+    end
+  end
+end

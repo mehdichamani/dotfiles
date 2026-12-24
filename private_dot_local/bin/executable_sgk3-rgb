@@ -1,0 +1,902 @@
+#!/usr/bin/env python3
+"""Control the RGB lighting of a Sharkoon SKILLER SGK3 (SONiX/EVision, 0c45:8513) on Linux.
+
+Protocol reverse engineered by the OpenRGB / OpenEVision / Perihub projects:
+  * USB interface 1, vendor HID collection usage page 0xff1c, report ID 0x04
+  * 64-byte HID reports: [04] [checksum lo hi] [cmd] [size] [offset lo hi] [00] [data...]
+  * checksum = 16-bit sum of bytes 3..63
+
+Commands:
+  01 begin config change      02 end config change
+  05 read config memory       06 write config memory
+  10 read per-key colors      11 write per-key colors
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import select
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+VID = 0x0C45
+PID = 0x8513
+
+REPORT_ID = 0x04
+REPORT_LEN = 64
+DATA_MAX = 56
+COLOR_PACKET = 54  # 18 LEDs, keeps every RGB triplet inside one report
+
+CMD_BEGIN = 0x01
+CMD_END = 0x02
+CMD_CAPABILITIES = 0x03
+CMD_READ_CONFIG = 0x05
+CMD_WRITE_CONFIG = 0x06
+CMD_READ_COLORS = 0x10
+CMD_WRITE_COLORS = 0x11
+
+LEDS = 126
+LED_COLUMNS = 21
+LED_ROWS = LEDS // LED_COLUMNS
+COLOR_BYTES = LEDS * 3
+
+TIMEOUT = 0.5
+
+# Keyboard RGB follows the active Hyprland keyboard layout.
+# Letter keys take the layout color; all other keys stay white.
+HYPR_KEYBOARD = "sonix-usb-device"
+LAYOUT_COLORS = {
+    "persian": (0, 255, 255),   # cyan
+    "farsi": (0, 255, 255),
+    "english": (128, 0, 255),   # purple
+}
+OTHER_KEY_COLOR = (255, 255, 255)
+
+MODES = {
+    1: "wave_short",
+    2: "wave_long",
+    3: "color_wheel",
+    4: "spectrum_cycle",
+    5: "breathing",
+    6: "static",
+    7: "reactive",
+    8: "reactive_ripple",
+    9: "reactive_line",
+    10: "starlight_fast",
+    11: "blooming",
+    12: "rainbow_wave_vertical",
+    13: "hurricane",
+    14: "accumulate",
+    15: "starlight_slow",
+    16: "visor",
+    17: "surmount",
+    18: "rainbow_wave_circle",
+    20: "custom",
+}
+MODE_NAMES = {name: num for num, name in MODES.items()}
+
+# Physical key -> LED index (3 bytes per LED, row*21+col) from SGK3-LED-API's ANSI key table.
+KEY_TO_LED = {
+    "esc": 0,
+    **{f"f{i}": i for i in range(1, 13)},
+    "prtscr": 14,
+    "scroll": 15,
+    "pause": 16,
+    "grave": 21,
+    "1": 22, "2": 23, "3": 24, "4": 25, "5": 26,
+    "6": 27, "7": 28, "8": 29, "9": 30, "0": 31,
+    "minus": 32,
+    "equal": 33,
+    "backspace": 34,
+    "insert": 35,
+    "home": 36,
+    "pgup": 37,
+    "numlock": 38,
+    "numslash": 39,
+    "numstar": 40,
+    "numminus": 41,
+    "tab": 42,
+    "q": 43, "w": 44, "e": 45, "r": 46, "t": 47,
+    "y": 48, "u": 49, "i": 50, "o": 51, "p": 52,
+    "lbracket": 53,
+    "rbracket": 54,
+    "backslash": 55,
+    "delete": 56,
+    "end": 57,
+    "pgdn": 58,
+    "num7": 59, "num8": 60, "num9": 61,
+    "numplus": 62,
+    "caps": 63,
+    "a": 64, "s": 65, "d": 66, "f": 67, "g": 68,
+    "h": 69, "j": 70, "k": 71, "l": 72,
+    "semicolon": 73,
+    "quote": 74,
+    "enter": 76,
+    "num4": 80, "num5": 81, "num6": 82,
+    "lshift": 84,
+    "z": 86, "x": 87, "c": 88, "v": 89, "b": 90,
+    "n": 91, "m": 92,
+    "comma": 93,
+    "period": 94,
+    "slash": 95,
+    "rshift": 97,
+    "up": 99,
+    "num1": 101, "num2": 102, "num3": 103,
+    "numenter": 104,
+    "lctrl": 105,
+    "win": 106,
+    "lalt": 107,
+    "space": 108,
+    "ralt": 109,
+    "fn": 110,
+    "menu": 111,
+    "rctrl": 113,
+    "left": 119,
+    "down": 120,
+    "right": 121,
+    "num0": 123,
+    "numdel": 124,
+}
+
+KEY_ALIASES = {
+    "escape": "esc", "printscreen": "prtscr", "print": "prtscr",
+    "scrolllock": "scroll", "~": "grave", "`": "grave", "tilde": "grave",
+    "-": "minus", "_": "minus", "=": "equal", "+": "equal",
+    ",": "comma", ".": "period", "/": "slash", ";": "semicolon",
+    "'": "quote", "[": "lbracket", "]": "rbracket", "\\": "backslash",
+    "win_key": "win", "super": "win", "cmd": "win",
+    "ctrl": "lctrl", "control": "lctrl", "shift": "lshift",
+    "alt": "lalt", "spacebar": "space", "pg_up": "pgup", "pg_dn": "pgdn",
+    "del": "delete", "ins": "insert", "num_enter": "numenter",
+    "num_plus": "numplus", "num_minus": "numminus", "num_del": "numdel",
+}
+
+LETTER_LEDS = frozenset(
+    [KEY_TO_LED[chr(c)] for c in range(ord("a"), ord("z") + 1)]
+    + [KEY_TO_LED[k] for k in ("lbracket", "rbracket", "backslash", "semicolon",
+                               "quote", "comma", "period", "slash")]
+)
+
+
+class ProtocolError(RuntimeError):
+    pass
+
+
+def parse_hex_color(text: str) -> tuple[int, int, int]:
+    s = text.strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(c * 2 for c in s)
+    if len(s) != 6:
+        raise ValueError(f"invalid color {text!r}, use RRGGBB")
+    try:
+        return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+    except ValueError:
+        raise ValueError(f"invalid color {text!r}, use RRGGBB")
+
+
+def fmt_color(rgb: tuple[int, int, int]) -> str:
+    return f"{rgb[0]:02x}{rgb[1]:02x}{rgb[2]:02x}"
+
+
+def build_request(cmd: int, offset: int = 0, size: int = 0, data: bytes = b"") -> bytes:
+    if len(data) > DATA_MAX:
+        raise ValueError("data too long for one report")
+    buf = bytearray(REPORT_LEN)
+    buf[0] = REPORT_ID
+    buf[3] = cmd
+    buf[4] = len(data) if data else (size & 0xFF)
+    buf[5] = offset & 0xFF
+    buf[6] = (offset >> 8) & 0xFF
+    buf[8:8 + len(data)] = data
+    checksum = sum(buf[3:]) & 0xFFFF
+    buf[1] = checksum & 0xFF
+    buf[2] = (checksum >> 8) & 0xFF
+    return bytes(buf)
+
+
+def find_device() -> str:
+    """Find the hidraw node of the vendor collection (interface 1, usage page ff1c)."""
+    candidates = []
+    for entry in sorted(Path("/sys/class/hidraw").glob("hidraw*")):
+        uevent = entry / "device" / "uevent"
+        hid_id = phys = ""
+        try:
+            for line in uevent.read_text().splitlines():
+                if line.startswith("HID_ID="):
+                    hid_id = line.split("=", 1)[1]
+                elif line.startswith("HID_PHYS="):
+                    phys = line.split("=", 1)[1]
+        except OSError:
+            continue
+        parts = hid_id.split(":")
+        if len(parts) != 3:
+            continue
+        try:
+            vid, pid = int(parts[1], 16), int(parts[2], 16)
+        except ValueError:
+            continue
+        if (vid, pid) != (VID, PID):
+            continue
+        # interface 1 carries the vendor collection; also confirm with the report descriptor
+        desc = b""
+        try:
+            desc = (entry / "device" / "report_descriptor").read_bytes()
+        except OSError:
+            pass
+        is_vendor = b"\x06\x1c\xff\x09\x92" in desc or "/input1" in phys
+        if is_vendor:
+            candidates.append(f"/dev/{entry.name}")
+    if not candidates:
+        raise FileNotFoundError(
+            "Sharkoon SGK3 vendor hidraw interface (0c45:8513, interface 1) not found"
+        )
+    return candidates[0]
+
+
+class SGK3:
+    def __init__(self, dev_path: str | None = None, timeout: float = TIMEOUT):
+        self.dev_path = dev_path or find_device()
+        self.timeout = timeout
+        self.fd = os.open(self.dev_path, os.O_RDWR | os.O_NONBLOCK)
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _drain(self):
+        while True:
+            r, _, _ = select.select([self.fd], [], [], 0)
+            if not r:
+                return
+            try:
+                os.read(self.fd, REPORT_LEN * 4)
+            except BlockingIOError:
+                return
+            except OSError:
+                return
+
+    def _write_report(self, packet: bytes):
+        if len(packet) != REPORT_LEN:
+            raise ValueError("report must be 64 bytes")
+        _, w, _ = select.select([], [self.fd], [], self.timeout)
+        if not w:
+            raise ProtocolError("hidraw device not writable (timeout)")
+        try:
+            n = os.write(self.fd, packet)
+        except BlockingIOError:
+            raise ProtocolError("hidraw write blocked")
+        if n != REPORT_LEN:
+            raise ProtocolError(f"short hidraw write ({n} bytes)")
+
+    def exchange(self, packet: bytes, expect_reply: bool = True, timeout: float | None = None):
+        timeout = self.timeout if timeout is None else timeout
+        self._drain()
+        self._write_report(packet)
+        if not expect_reply:
+            return None
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProtocolError("timeout waiting for keyboard answer")
+            r, _, _ = select.select([self.fd], [], [], remaining)
+            if not r:
+                raise ProtocolError("timeout waiting for keyboard answer")
+            try:
+                reply = os.read(self.fd, REPORT_LEN)
+            except BlockingIOError:
+                continue
+            if len(reply) != REPORT_LEN:
+                continue
+            # answers to our request share report id, command and offset
+            if reply[0] != REPORT_ID or reply[3] != packet[3] or reply[5:7] != packet[5:7]:
+                continue
+            if reply[7] not in (0x00, 0x01):
+                # SGK3 firmware answers 0x01 on success; other EVision builds use 0x00.
+                raise ProtocolError(
+                    f"command 0x{packet[3]:02x} at 0x{packet[5] | (packet[6] << 8):04x} "
+                    f"failed with status 0x{reply[7]:02x}"
+                )
+            size = reply[4]
+            return bytes(reply[8:8 + size])
+
+    def request(self, cmd: int, offset: int = 0, size: int = 0, data: bytes = b"", expect_reply: bool = True):
+        return self.exchange(build_request(cmd, offset, size, data), expect_reply=expect_reply)
+
+    # ---- config memory (lighting header, key table, etc.) ----
+
+    def read_config(self, offset: int, length: int) -> bytes:
+        out = bytearray()
+        while len(out) < length:
+            want = min(length - len(out), DATA_MAX)
+            answer = self.request(CMD_READ_CONFIG, offset + len(out), size=want)
+            if not answer:
+                raise ProtocolError(f"empty answer reading {want} bytes at 0x{offset + len(out):04x}")
+            if len(answer) > want:
+                raise ProtocolError(f"answer too long reading config: {len(answer)} > {want}")
+            out += answer
+        return bytes(out)
+
+    def write_config(self, offset: int, data: bytes, begin_end: bool = False):
+        if len(data) > DATA_MAX:
+            raise ValueError("config write > 56 bytes")
+        if begin_end:
+            self.request(CMD_BEGIN)
+        try:
+            ans = self.request(CMD_WRITE_CONFIG, offset, data=data)
+            if ans is None:
+                return
+        finally:
+            if begin_end:
+                self.request(CMD_END)
+
+    # ---- lighting header ----
+
+    def get_header(self) -> dict:
+        raw = self.read_config(0, 8)
+        return {
+            "raw": raw.hex(),
+            "mode": raw[0],
+            "mode_name": MODES.get(raw[0], f"unknown({raw[0]})"),
+            "brightness": raw[1],
+            "speed": raw[2],
+            "direction": raw[3],
+            "random": raw[4],
+            "color": [raw[5], raw[6], raw[7]],
+            "color_hex": fmt_color((raw[5], raw[6], raw[7])),
+        }
+
+    def set_header(self, mode=6, brightness=4, speed=3, direction=0, random=0,
+                   color=(255, 255, 255), begin_end: bool = False):
+        r, g, b = color
+        data = bytes([mode & 0xFF, brightness & 0xFF, speed & 0xFF, direction & 0xFF,
+                      random & 0xFF, r & 0xFF, g & 0xFF, b & 0xFF])
+        self.write_config(0, data, begin_end=begin_end)
+
+    def set_brightness(self, level: int, begin_end: bool = False):
+        if not 0 <= level <= 5:
+            raise ValueError("brightness must be 0..5")
+        self.write_config(1, bytes([level]), begin_end=begin_end)
+
+    # ---- per-key colors (126 LEDs, 3 bytes each) ----
+
+    def read_colors(self, offset: int = 0, length: int = COLOR_BYTES) -> bytes:
+        out = bytearray()
+        while len(out) < length:
+            want = min(length - len(out), COLOR_PACKET)
+            at = offset + len(out)
+            answer = self.request(CMD_READ_COLORS, at, size=want)
+            if not answer:
+                raise ProtocolError(f"empty answer reading colors at 0x{at:04x}")
+            if len(answer) > want:
+                raise ProtocolError(f"answer too long reading colors: {len(answer)} > {want}")
+            out += answer
+        return bytes(out)
+
+    def write_colors(self, data: bytes, offset: int = 0, begin_end: bool = False):
+        if len(data) % 3:
+            raise ValueError("color data must be a multiple of 3 bytes")
+        if len(data) > COLOR_BYTES:
+            raise ValueError("color data too long")
+        if begin_end:
+            self.request(CMD_BEGIN)
+        try:
+            for at in range(0, len(data), COLOR_PACKET):
+                chunk = data[at:at + COLOR_PACKET]
+                self.request(CMD_WRITE_COLORS, offset + at, data=chunk)
+        finally:
+            if begin_end:
+                self.request(CMD_END)
+
+    def read_key_table(self) -> bytes:
+        return self.read_config(0xC0, 128 * 3)
+
+    def raw(self, hexbytes: str, expect_reply: bool = True):
+        data = bytes.fromhex(hexbytes.replace(" ", ""))
+        if len(data) != REPORT_LEN:
+            raise ValueError("raw packet must be 64 bytes")
+        return self.exchange(data, expect_reply=expect_reply)
+
+
+# ---------------------------------------------------------------------------
+# state / backup
+# ---------------------------------------------------------------------------
+
+def state_dir() -> Path:
+    d = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "sgk3-rgb"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def backup(dev: SGK3, label: str = "backup") -> Path:
+    data = {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"), "device": dev.dev_path}
+    errors = {}
+    try:
+        data["config"] = dev.read_config(0, 0x700).hex()
+    except Exception as exc:  # noqa: BLE001
+        errors["config"] = str(exc)
+    try:
+        data["colors"] = dev.read_colors().hex()
+    except Exception as exc:  # noqa: BLE001
+        errors["colors"] = str(exc)
+    if errors:
+        data["errors"] = errors
+    path = state_dir() / f"{label}-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    path.write_text(json.dumps(data))
+    # keep an "original" copy on first run
+    orig = state_dir() / "original.json"
+    if not orig.exists() and "colors" in data and "config" in data:
+        orig.write_text(json.dumps(data))
+    return path
+
+
+def load_colors(dev: SGK3, path: str | None) -> bytearray:
+    if path:
+        raw = Path(path).read_bytes()
+        if len(raw) == COLOR_BYTES:
+            return bytearray(raw)
+        data = json.loads(raw)
+        raw = bytes.fromhex(data["colors"])
+    else:
+        raw = dev.read_colors()
+    if len(raw) != COLOR_BYTES:
+        raise ProtocolError(f"expected {COLOR_BYTES} color bytes, got {len(raw)}")
+    return bytearray(raw)
+
+
+def resolve_key(name: str) -> int:
+    n = name.strip().lower()
+    n = KEY_ALIASES.get(n, n)
+    if n in KEY_TO_LED:
+        return KEY_TO_LED[n]
+    raise KeyError(f"unknown key {name!r}; known: {', '.join(sorted(KEY_TO_LED))}")
+
+
+# ---------------------------------------------------------------------------
+# Hyprland layout watcher
+# ---------------------------------------------------------------------------
+
+def color_for_layout(layout: str | None) -> tuple[int, int, int] | None:
+    text = (layout or "").strip().lower()
+    for name, rgb in LAYOUT_COLORS.items():
+        if name in text:
+            return rgb
+    return None
+
+
+def hypr_event_socket() -> Path | None:
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "hypr"
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if sig:
+        p = runtime / sig / ".socket2.sock"
+        if p.exists():
+            return p
+    try:
+        paths = list(runtime.glob("*/.socket2.sock"))
+    except OSError:
+        paths = []
+    if not paths:
+        return None
+    return max(paths, key=lambda p: p.stat().st_mtime)
+
+
+def hypr_keyboard_layout(keyboard: str, event_socket: Path | None = None) -> str | None:
+    env = os.environ.copy()
+    if event_socket is not None:
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = event_socket.parent.name
+    out = subprocess.check_output(
+        ["hyprctl", "devices", "-j"], text=True, timeout=2, env=env,
+        stderr=subprocess.DEVNULL,
+    )
+    for kb in json.loads(out).get("keyboards", []):
+        if kb.get("name") == keyboard:
+            return kb.get("active_keymap")
+    return None
+
+
+def layout_color_table(letter_color: tuple[int, int, int]) -> bytes:
+    """Full 126-LED table: letter keys in letter_color, other keys white."""
+    buf = bytearray(COLOR_BYTES)
+    letter = bytes(letter_color)
+    other = bytes(OTHER_KEY_COLOR)
+    for led in set(KEY_TO_LED.values()):
+        rgb = letter if led in LETTER_LEDS else other
+        buf[led * 3:led * 3 + 3] = rgb
+    return bytes(buf)
+
+
+def changed_color_chunks(target: bytes, current: bytes | None = None):
+    """Yield (offset, bytes) for changed LED runs, split into packets of at most 54 bytes."""
+    if len(target) != COLOR_BYTES:
+        raise ValueError("target color table must be 126 RGB entries")
+    if current is None or len(current) != COLOR_BYTES:
+        for at in range(0, COLOR_BYTES, COLOR_PACKET):
+            yield at, target[at:at + COLOR_PACKET]
+        return
+    i = 0
+    while i < COLOR_BYTES:
+        if target[i:i + 3] == current[i:i + 3]:
+            i += 3
+            continue
+        start = at = i
+        while i < COLOR_BYTES and target[i:i + 3] != current[i:i + 3]:
+            i += 3
+        while at < i:
+            end = min(at + COLOR_PACKET, i)
+            yield at, target[at:end]
+            at = end
+
+
+def apply_layout_color(color: tuple[int, int, int], dev_path: str | None, timeout: float):
+    with SGK3(dev_path, timeout) as dev:
+        header = dev.get_header()
+        # Uniform static colour for the whole keyboard: changing the lighting mode
+        # makes the firmware run its fast circular centre-out transition.
+        dev.set_header(
+            mode=6, brightness=header["brightness"], speed=3,
+            direction=0, random=0, color=color,
+        )
+
+
+def watch_layout(args) -> int:
+    """Listen to Hyprland's event socket and recolor the keyboard per layout."""
+    lock_path = state_dir() / "watch-layout.lock"
+    lock_file = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if not args.quiet:
+            print("watch-layout is already running", file=sys.stderr)
+        return 0
+    lock_file.write(f"{os.getpid()}\n")
+    lock_file.flush()
+
+    target = args.keyboard
+
+    def apply(color, reason):
+        try:
+            apply_layout_color(color, args.dev, args.timeout)
+            if not args.quiet:
+                print(f"layout {reason} -> #{fmt_color(color)}", flush=True)
+        except Exception as exc:  # device may be unplugged; keep listening
+            if not args.quiet:
+                print(f"layout {reason}: RGB write failed: {exc}", file=sys.stderr, flush=True)
+
+    while True:
+        sock_path = hypr_event_socket()
+        if sock_path is None:
+            time.sleep(0.5)
+            continue
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.connect(str(sock_path))
+        except OSError:
+            sock.close()
+            time.sleep(0.5)
+            continue
+
+        # Set the initial color from the current layout of the physical keyboard.
+        try:
+            layout = hypr_keyboard_layout(target, sock_path)
+        except Exception as exc:  # hyprctl may not be ready yet or session changed
+            layout = None
+            if not args.quiet:
+                print(f"layout: initial read failed: {exc}", file=sys.stderr, flush=True)
+        if layout:
+            color = color_for_layout(layout)
+            if color is not None:
+                apply(color, f"initial ({layout})")
+            elif not args.quiet:
+                print(f"layout: no color for {layout!r}", file=sys.stderr, flush=True)
+
+        try:
+            buf = b""
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                buf += data
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("activelayout>>"):
+                        continue
+                    payload = line.split(">>", 1)[1]
+                    keyboard, sep, layout = payload.partition(",")
+                    if sep and keyboard != target:
+                        continue
+                    color = color_for_layout(layout)
+                    if color is not None:
+                        apply(color, f"{keyboard}={layout}")
+        except OSError:
+            pass
+        finally:
+            sock.close()
+        # Hyprland restarted or exited; wait for the next event socket.
+        time.sleep(0.3)
+
+
+def key_colors_to_bytes(mapping: dict[str, tuple[int, int, int]]) -> bytes:
+    buf = bytearray(COLOR_BYTES)
+    for name, rgb in mapping.items():
+        led = resolve_key(name)
+        buf[led * 3:led * 3 + 3] = bytes(rgb)
+    return bytes(buf)
+
+
+def print_header(h: dict):
+    print(f"mode        : {h['mode']} ({h['mode_name']})")
+    print(f"brightness  : {h['brightness']}")
+    print(f"speed       : {h['speed']}")
+    print(f"direction   : {h['direction']}")
+    print(f"random color: {h['random']}")
+    print(f"color       : #{h['color_hex']}  rgb={tuple(h['color'])}")
+    print(f"raw         : {h['raw']}")
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Sharkoon SKILLER SGK3 RGB control")
+    ap.add_argument("--dev", help="hidraw path (default: auto-detect vendor interface)")
+    ap.add_argument("--timeout", type=float, default=TIMEOUT)
+    ap.add_argument("--wrap", action="store_true", help="wrap writes in begin/end markers")
+    ap.add_argument("-q", "--quiet", action="store_true", help="suppress output (for event hooks)")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("status", help="read and print the lighting header")
+    p.add_argument("--colors", action="store_true", help="also read and summarize colors")
+    p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("backup", help="save current config + colors to the state dir")
+
+    p = sub.add_parser("solid", help="set a solid color (static mode)")
+    p.add_argument("color")
+    p.add_argument("--brightness", type=int, default=None)
+    p.add_argument("--speed", type=int, default=3)
+    p.add_argument("--direction", type=int, default=0)
+    p.add_argument("--random", type=int, default=0)
+    p.add_argument("--mode", default="static")
+
+    p = sub.add_parser("effect", help="select a lighting mode")
+    p.add_argument("mode", help="mode number or name (static, breathing, wave_short, custom, ...)")
+    p.add_argument("--color", default=None)
+    p.add_argument("--brightness", type=int, default=None)
+    p.add_argument("--speed", type=int, default=3)
+    p.add_argument("--direction", type=int, default=0)
+    p.add_argument("--random", type=int, default=0)
+
+    p = sub.add_parser("brightness", help="set brightness level 0..5")
+    p.add_argument("level", type=int)
+
+    p = sub.add_parser("key", help="set one key's color (switches to custom mode)")
+    p.add_argument("key")
+    p.add_argument("color")
+    p.add_argument("--brightness", type=int, default=None)
+    p.add_argument("--from", dest="from_file", default=None, help="load color table from file/backup instead of reading")
+    p.add_argument("--persist", action="store_true", help="write full 126-LED color table to flash")
+
+    p = sub.add_parser("paint", help="paint many keys from JSON {key: RRGGBB, ...} (custom mode)")
+    p.add_argument("json_file")
+    p.add_argument("--merge", action="store_true", help="keep current colors of keys not in the JSON")
+    p.add_argument("--brightness", type=int, default=None)
+
+    p = sub.add_parser("restore", help="restore header and colors from backup JSON")
+    p.add_argument("backup_file")
+
+    p = sub.add_parser("dump", help="dump config memory, key table and colors to files")
+    p.add_argument("outdir")
+
+    p = sub.add_parser("selftest", help="offline protocol self-test (no hardware)")
+
+    p = sub.add_parser(
+        "watch-layout",
+        help="follow Hyprland keyboard layout: Persian=cyan, English=purple, rest white",
+    )
+    p.add_argument("--keyboard", default=HYPR_KEYBOARD,
+                   help=f"Hyprland keyboard device name (default: {HYPR_KEYBOARD})")
+
+    args = ap.parse_args(argv)
+
+    if args.cmd == "selftest":
+        return selftest()
+    if args.cmd == "watch-layout":
+        return watch_layout(args)
+
+    with SGK3(args.dev, args.timeout) as dev:
+        if args.cmd == "status":
+            h = dev.get_header()
+            if args.json:
+                out = dict(h)
+                if args.colors:
+                    cols = dev.read_colors()
+                    out["colors"] = cols.hex()
+                print(json.dumps(out, indent=2))
+            else:
+                print_header(h)
+            if args.colors and not args.json:
+                cols = dev.read_colors()
+                nonzero = [(i, fmt_color(tuple(cols[i * 3:i * 3 + 3])))
+                           for i in range(LEDS) if cols[i * 3:i * 3 + 3] != b"\x00\x00\x00"]
+                print(f"LED colors  : {len(nonzero)} / {LEDS} non-black")
+                for i, c in nonzero[:30]:
+                    print(f"  led {i:3d}: #{c}")
+                if len(nonzero) > 30:
+                    print(f"  ... {len(nonzero) - 30} more")
+            return 0
+
+        if args.cmd == "backup":
+            path = backup(dev)
+            print(path)
+            return 0
+
+        if args.cmd == "dump":
+            out = Path(args.outdir)
+            out.mkdir(parents=True, exist_ok=True)
+            (out / "config-head.bin").write_bytes(dev.read_config(0, 0x200))
+            (out / "key-table.bin").write_bytes(dev.read_key_table())
+            try:
+                (out / "colors.bin").write_bytes(dev.read_colors())
+            except Exception as exc:  # noqa: BLE001
+                print(f"colors read failed: {exc}", file=sys.stderr)
+            print(f"dumped to {out}")
+            return 0
+
+        if args.cmd == "solid":
+            color = parse_hex_color(args.color)
+            br = args.brightness
+            if br is None:
+                br = dev.get_header()["brightness"]
+            if str(args.mode).isdigit() or args.mode in MODE_NAMES:
+                mode = int(args.mode) if str(args.mode).isdigit() else MODE_NAMES[args.mode]
+            else:
+                raise SystemExit(f"unknown mode {args.mode!r}")
+            dev.set_header(mode=mode, brightness=br, speed=args.speed,
+                           direction=args.direction, random=args.random,
+                           color=color, begin_end=args.wrap)
+            print(f"set mode={MODES.get(mode, mode)} brightness={br} color=#{fmt_color(color)}")
+            return 0
+
+        if args.cmd == "effect":
+            m = args.mode
+            mode = int(m) if str(m).isdigit() else MODE_NAMES.get(str(m).lower())
+            if mode is None:
+                raise SystemExit(f"unknown mode {m!r}; modes: {', '.join(f'{n}:{s}' for n, s in MODES.items())}")
+            h = dev.get_header()
+            color = parse_hex_color(args.color) if args.color else tuple(h["color"])
+            br = args.brightness if args.brightness is not None else h["brightness"]
+            dev.set_header(mode=mode, brightness=br, speed=args.speed,
+                           direction=args.direction, random=args.random,
+                           color=color, begin_end=args.wrap)
+            print(f"set mode={mode} ({MODES.get(mode)}) brightness={br} color=#{fmt_color(color)}")
+            return 0
+
+        if args.cmd == "brightness":
+            dev.set_brightness(args.level, begin_end=args.wrap)
+            print(f"brightness={args.level}")
+            return 0
+
+        if args.cmd == "key":
+            color = parse_hex_color(args.color)
+            led = resolve_key(args.key)
+            cols = load_colors(dev, args.from_file)
+            old = bytes(cols[led * 3:led * 3 + 3])
+            cols[led * 3:led * 3 + 3] = bytes(color)
+            if args.persist:
+                dev.write_colors(bytes(cols), begin_end=args.wrap)
+            else:
+                # only write the 54-byte packet containing this LED
+                start = (led // 18) * 18 * 3
+                dev.write_colors(bytes(cols[start:start + COLOR_PACKET]), offset=start,
+                                 begin_end=args.wrap)
+            h = dev.get_header()
+            br = args.brightness if args.brightness is not None else h["brightness"]
+            dev.set_header(mode=20, brightness=br, speed=3, direction=0, random=0,
+                           color=(0, 0, 0), begin_end=args.wrap)
+            print(f"key {args.key} (led {led}) #{old.hex()} -> #{fmt_color(color)}; mode=custom brightness={br}")
+            return 0
+
+        if args.cmd == "paint":
+            data = json.loads(Path(args.json_file).read_text())
+            mapping = {}
+            for k, v in data.items():
+                if k.startswith("_"):
+                    continue
+                if isinstance(v, str):
+                    mapping[k] = parse_hex_color(v)
+                elif isinstance(v, list) and len(v) == 3:
+                    mapping[k] = tuple(int(x) for x in v)
+            if args.merge:
+                buf = bytearray(dev.read_colors())
+                for name, rgb in mapping.items():
+                    led = resolve_key(name)
+                    buf[led * 3:led * 3 + 3] = bytes(rgb)
+                colors = bytes(buf)
+            else:
+                colors = key_colors_to_bytes(mapping)
+            dev.write_colors(colors, begin_end=args.wrap)
+            h = dev.get_header()
+            br = args.brightness if args.brightness is not None else h["brightness"]
+            dev.set_header(mode=20, brightness=br, speed=3, direction=0, random=0,
+                           color=(0, 0, 0), begin_end=args.wrap)
+            if not args.quiet:
+                print(f"painted {len(mapping)} keys; mode=custom brightness={br}")
+            return 0
+
+        if args.cmd == "restore":
+            data = json.loads(Path(args.backup_file).read_text())
+            if "colors" in data and data["colors"]:
+                dev.write_colors(bytes.fromhex(data["colors"]), begin_end=args.wrap)
+            head = data.get("config") or data.get("config_head")
+            if head:
+                head = bytes.fromhex(head)
+                # restore lighting header only (first 8 bytes; offset 0)
+                dev.write_config(0, head[:8], begin_end=args.wrap)
+            print("restored header and colors from", args.backup_file)
+            # read back what changed
+            print_header(dev.get_header())
+            return 0
+
+    return 0
+
+
+def selftest() -> int:
+    p = build_request(CMD_BEGIN)
+    assert p[:4] == bytes([0x04, 0x01, 0x00, 0x01]), p[:4].hex()
+    assert build_request(CMD_END)[:4] == bytes([0x04, 0x02, 0x00, 0x02])
+    # brightness 4 (example from SGK3-LED-API): 04 0c 00 06 01 01 00 00 04
+    b = build_request(CMD_WRITE_CONFIG, 1, data=bytes([4]))
+    assert b[0] == 4 and b[1:4] == bytes([0x0C, 0x00, 0x06]), b[:8].hex()
+    assert b[4:9] == bytes([0x01, 0x01, 0x00, 0x00, 0x04]), b[:12].hex()
+    # static green header
+    h = build_request(CMD_WRITE_CONFIG, 0, data=bytes([6, 4, 3, 0, 0, 0, 255, 0]))
+    assert h[3] == 0x06 and h[4] == 8 and h[8:14] == bytes([6, 4, 3, 0, 0, 0])
+    # color packet for LED 0 (Esc): cmd 11, 54 bytes, offset 0
+    c = build_request(CMD_WRITE_COLORS, 0, data=bytes(54))
+    assert c[3] == 0x11 and c[4] == 54 and c[5:7] == b"\x00\x00"
+    assert sum(c[3:]) & 0xFFFF == c[1] | (c[2] << 8)
+    assert len(KEY_TO_LED) == 104
+    assert len(set(KEY_TO_LED.values())) == 104
+    assert max(KEY_TO_LED.values()) == 124 < LEDS
+    assert COLOR_BYTES % COLOR_PACKET == 0 == COLOR_BYTES % 3
+    assert color_for_layout("Persian (Windows)") == (0, 255, 255)
+    assert color_for_layout("English (US)") == (128, 0, 255)
+    assert color_for_layout("German") is None
+    assert len(LETTER_LEDS) == 34
+    table = layout_color_table((0, 255, 255))
+    assert len(table) == COLOR_BYTES
+    for led in set(KEY_TO_LED.values()):
+        rgb = tuple(table[led * 3:led * 3 + 3])
+        expected = (0, 255, 255) if led in LETTER_LEDS else (255, 255, 255)
+        assert rgb == expected, (led, rgb, expected)
+    assert table[13 * 3:13 * 3 + 3] == b"\x00\x00\x00"  # unused matrix slot
+    cyan = layout_color_table((0, 255, 255))
+    purple = layout_color_table((128, 0, 255))
+    diffs = [(at, len(data)) for at, data in changed_color_chunks(purple, cyan)]
+    assert diffs == [(129, 39), (192, 33), (258, 30)], diffs
+    assert list(changed_color_chunks(cyan, cyan)) == []
+    print("selftest OK")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (ProtocolError, FileNotFoundError, PermissionError, ValueError, KeyError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
