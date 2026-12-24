@@ -115,6 +115,7 @@ if [[ "$TARGET" == "home" ]]; then
     TS_NODE_INITRD="HomeOmarchy-initrd"
     TS_OS_IP_FALLBACK="100.74.60.10"
     TS_INITRD_IP_FALLBACK="100.72.15.120"
+    TS_CONFIGURED=true
 elif [[ "$TARGET" == "work" ]]; then
     TARGET_LABEL="Work PC"
     TARGET_MAC="10:e7:c6:33:cb:5c"
@@ -141,6 +142,7 @@ elif [[ "$TARGET" == "work" ]]; then
     TS_NODE_INITRD="WorkOmarchy-initrd"
     TS_OS_IP_FALLBACK="100.90.140.22"
     TS_INITRD_IP_FALLBACK="100.105.161.58"
+    TS_CONFIGURED=true
 else
     TARGET_LABEL="Windows it2"
     TARGET_MAC="18:60:24:ec:08:c7"
@@ -169,6 +171,7 @@ else
     TS_NODE_INITRD=""
     TS_OS_IP_FALLBACK=""
     TS_INITRD_IP_FALLBACK=""
+    TS_CONFIGURED=false
 fi
 
 # ------------------------------------------------------------------------------
@@ -179,6 +182,7 @@ fi
 #   so the endpoint can be probed even before the target wakes up.
 # ------------------------------------------------------------------------------
 TS_ENABLED=false
+TS_CONFIGURED="${TS_CONFIGURED:-false}"
 TS_OS_IP=""
 TS_INITRD_IP=""
 
@@ -481,13 +485,17 @@ send_keyfile() {
 # Tailscale initrd probe: any TCP listener on the -initrd node's SSH port is
 # the early-boot unlock prompt (the host OS does not enable Tailscale SSH).
 tailscale_initrd_ready() {
-    [[ "$TS_ENABLED" == true && -n "$TS_INITRD_IP" ]] || return 1
+    [[ -n "$TS_INITRD_IP" ]] || return 1
     [[ -n "$(probe_tcp_port "$TS_SSH_PORT" "$TS_INITRD_IP")" ]]
 }
 
 tailscale_os_ready() {
-    [[ "$TS_ENABLED" == true && -n "$TS_OS_IP" ]] || return 1
+    [[ -n "$TS_OS_IP" ]] || return 1
     [[ -n "$(probe_tcp_port "$UNLOCK_PORT" "$TS_OS_IP")" ]]
+}
+
+tailscale_any_ready() {
+    tailscale_initrd_ready || tailscale_os_ready
 }
 
 # ==============================================================================
@@ -540,22 +548,21 @@ home_flow() {
     local mode rc stage key_file
     local waited limit elapsed
 
-    if on_target_lan; then
-        if ping_ok "$HOME_MODEM_LAN_IP"; then
-            mode="lan"
-        elif ping_ok "$HOME_WG_GW"; then
-            mode="wg-jump"
-        elif [[ "$TS_ENABLED" == true ]]; then
-            mode="tailscale"
-        else
-            die "Home modem not found on the LAN (${HOME_MODEM_LAN_IP}), WireGuard is not connected (${HOME_WG_GW}), and Tailscale is unavailable."
+    local home_lan_ok=false
+    if ping_ok "$HOME_MODEM_LAN_IP"; then
+        if on_target_lan || [[ -n "$(probe_tcp "$LAN_IP")" ]]; then
+            home_lan_ok=true
         fi
+    fi
+
+    if $home_lan_ok; then
+        mode="lan"
     elif ping_ok "$HOME_WG_GW"; then
         mode="wg-jump"
-    elif [[ "$TS_ENABLED" == true ]]; then
+    elif [[ "$TS_ENABLED" == true ]] || tailscale_any_ready; then
         mode="tailscale"
     else
-        die "Home WireGuard is not connected (${HOME_WG_GW} does not respond) and Tailscale is unavailable. Bring up wg-home or tailscaled first."
+        die "Home LAN modem (${HOME_MODEM_LAN_IP}), WireGuard (${HOME_WG_GW}), and Tailscale endpoints are unreachable from here."
     fi
 
     if [[ "$mode" == "wg-jump" ]] && ! ssh_ok "$HOME_MODEM_WG_HOST"; then
@@ -971,10 +978,8 @@ work_flow() {
         log_info "Tailscale SSH to ${TS_NODE_INITRD} (${TS_INITRD_IP}:${TS_SSH_PORT}) failed, or the key was rejected."
     elif [[ "$mode" == "remote" ]]; then
         log_info "Remote work unlock needs a port-forward for port ${UNLOCK_PORT} on the WAN, a VPN, or Tailscale."
-        if [[ "$TS_ENABLED" == true ]]; then
+        if [[ -n "$TS_INITRD_IP" ]]; then
             log_info "Tailscale initrd endpoint: ${TS_NODE_INITRD} (${TS_INITRD_IP}:${TS_SSH_PORT})."
-        else
-            log_info "Start tailscaled to use the Tailscale initrd path."
         fi
     fi
     exit "$rc"
