@@ -221,7 +221,7 @@ complete -c cm -f -n '__fish_seen_subcommand_from apply' -a 'deep' -d 'Apply and
 complete -c cm -f -n '__fish_seen_subcommand_from apply' -a 'none' -d 'Apply dotfiles without reloading desktop components'
 
 # Subcommand: patch
-complete -c cm -f -n '__fish_seen_subcommand_from patch' -a '1' -d 'Patch 1: plymouth-branding'
+complete -c cm -f -n '__fish_seen_subcommand_from patch' -a '1' -d 'Patch 1: splash-branding'
 complete -c cm -f -n '__fish_seen_subcommand_from patch' -a '2' -d 'Patch 2: playwright-browser'
 complete -c cm -f -n '__fish_seen_subcommand_from patch' -a '3' -d 'Patch 3: montop'
 complete -c cm -f -n '__fish_seen_subcommand_from patch' -a '4' -d 'Patch 4: phone-fingerprint (lock + sudo)'
