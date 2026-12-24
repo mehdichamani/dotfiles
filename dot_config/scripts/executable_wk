@@ -3,18 +3,24 @@
 # Smart Wake-on-LAN & Early-Boot Unlock Orchestrator (wk)
 #
 # home
-#   LAN      -> L2 WoL + unlock through `home-unlock`
-#   remote   -> WireGuard -> WoL via x28 -> jump -> unlock through `home-unlock-wg`
+#   LAN       -> L2 WoL + unlock through `home-unlock` (TinySSH, port 22456)
+#   WG        -> WireGuard -> WoL via x28 -> jump -> unlock through `home-unlock-wg`
+#   Tailscale -> WoL via x28 over tailnet (best effort) -> unlock the initrd
+#                Tailscale SSH endpoint (port 22)
 # work
-#   LAN      -> L2 WoL + MikroTik routers -> unlock through `work-unlock`
-#   remote   -> MikroTik WAN routers -> WAN probe -> unlock via port-forward
-# it2 (Windows 11 Pro روی 192.168.1.90، no initramfs unlock)
+#   LAN       -> L2 WoL + MikroTik routers -> unlock through `work-unlock`
+#   WAN       -> MikroTik WAN routers -> WAN probe -> unlock via port-forward
+#   Tailscale -> unlock the initrd Tailscale SSH endpoint (port 22), or detect
+#                the booted OS on its tailnet address (port 22456)
+# it2 (Windows 11 Pro at 192.168.1.90, no initramfs unlock)
 #   HOST SCOPE: it2 is a separate Windows host, not the Linux work PC - wk work != wk it2.
-#   LAN      -> L2 WoL + mastermind router -> wait for port 22
-#   remote   -> mastermind WAN router only (no SSH probe across the WAN)
+#   LAN       -> L2 WoL + mastermind router -> wait for port 22
+#   remote    -> mastermind WAN router only (no SSH probe across the WAN)
 #
-# Stage detection is banner-based: an open port 22456 is not enough, because
-# the initramfs (tinyssh) and the booted OS (OpenSSH) share it.
+# Stage detection is banner-based on port 22456: an open port is not enough,
+# because the initramfs (tinyssh) and the booted OS (OpenSSH) share it.
+# The initramfs Tailscale SSH endpoint uses a separate tailnet identity on
+# port 22, so any answer there means the early-boot unlock prompt is ready.
 #
 # Supports: home | work | it2
 # ==============================================================================
@@ -22,6 +28,8 @@
 set -uo pipefail
 
 UNLOCK_PORT="${UNLOCK_PORT:-22456}"
+# Tailscale SSH inside the initramfs (mkinitcpio-tailscale --ssh) listens on 22.
+TS_SSH_PORT="${TS_SSH_PORT:-22}"
 PROBE_TIMEOUT="${PROBE_TIMEOUT:-0.8}"
 # Safety caps only: the script reacts the moment an endpoint answers.
 WAKE_TIMEOUT="${WAKE_TIMEOUT:-120}"   # after a WoL dispatch (BIOS + netconf + tinyssh)
@@ -41,6 +49,8 @@ AUTO_UNLOCK=true
 
 usage() {
     echo -e "${BOLD}${CYAN}Usage:${RESET} wk ${YELLOW}<home | work | it2>${RESET} ${GRAY}[--auto | -a | --manual | -m]${RESET}"
+    echo -e "  ${GRAY}home/work: LAN/WAN wake + LUKS unlock, with Tailscale initrd fallback${RESET}"
+    echo -e "  ${GRAY}it2:       Windows host wake + wait for SSH${RESET}"
 }
 
 for arg in "$@"; do
@@ -50,6 +60,10 @@ for arg in "$@"; do
             ;;
         -a|--auto|--desktop)
             AUTO_UNLOCK=true
+            ;;
+        -h|--help)
+            usage
+            exit 0
             ;;
         home|work|it2)
             TARGET="$arg"
@@ -95,6 +109,12 @@ if [[ "$TARGET" == "home" ]]; then
     HOME_MODEM_WG_HOST="x28-wg"
     HOME_MODEM_WG_IP="10.50.0.102"
     UNLOCK_HOST_WG="home-unlock-wg"
+
+    # Tailscale identities for this target (initrd node + booted OS node).
+    TS_NODE_OS="HomeOmarchy"
+    TS_NODE_INITRD="HomeOmarchy-initrd"
+    TS_OS_IP_FALLBACK="100.74.60.10"
+    TS_INITRD_IP_FALLBACK="100.72.15.120"
 elif [[ "$TARGET" == "work" ]]; then
     TARGET_LABEL="Work PC"
     TARGET_MAC="10:e7:c6:33:cb:5c"
@@ -116,6 +136,11 @@ elif [[ "$TARGET" == "work" ]]; then
     HOME_MODEM_WG_HOST=""
     HOME_MODEM_WG_IP=""
     UNLOCK_HOST_WG=""
+
+    TS_NODE_OS="WorkOmarchy"
+    TS_NODE_INITRD="WorkOmarchy-initrd"
+    TS_OS_IP_FALLBACK="100.90.140.22"
+    TS_INITRD_IP_FALLBACK="100.105.161.58"
 else
     TARGET_LABEL="Windows it2"
     TARGET_MAC="18:60:24:ec:08:c7"
@@ -139,7 +164,76 @@ else
     HOME_MODEM_WG_HOST=""
     HOME_MODEM_WG_IP=""
     UNLOCK_HOST_WG=""
+
+    TS_NODE_OS=""
+    TS_NODE_INITRD=""
+    TS_OS_IP_FALLBACK=""
+    TS_INITRD_IP_FALLBACK=""
 fi
+
+# ------------------------------------------------------------------------------
+# Tailscale path resolution
+#   The initrd registers its own node ("<HostName>-initrd") and listens with
+#   Tailscale SSH on port 22; the booted OS uses the regular node name and
+#   OpenSSH on UNLOCK_PORT. Offline peers still carry their IP in status JSON,
+#   so the endpoint can be probed even before the target wakes up.
+# ------------------------------------------------------------------------------
+TS_ENABLED=false
+TS_OS_IP=""
+TS_INITRD_IP=""
+
+resolve_tailscale_paths() {
+    TS_ENABLED=false
+    TS_OS_IP="${TS_OS_IP_FALLBACK:-}"
+    TS_INITRD_IP="${TS_INITRD_IP_FALLBACK:-}"
+    [[ -z "${TS_NODE_OS:-}" && -z "${TS_NODE_INITRD:-}" ]] && return 0
+    command -v tailscale >/dev/null 2>&1 || return 0
+    command -v python3 >/dev/null 2>&1 || return 0
+
+    local status_json parsed
+    status_json="$(tailscale status --json 2>/dev/null)" || true
+    [[ -z "$status_json" ]] && return 0
+    parsed="$(TS_STATUS_JSON="$status_json" python3 - "${TS_NODE_OS:-}" "${TS_NODE_INITRD:-}" <<'PY' 2>/dev/null
+import json
+import os
+import sys
+
+os_name, initrd_name = sys.argv[1].lower(), sys.argv[2].lower()
+try:
+    data = json.loads(os.environ.get("TS_STATUS_JSON", ""))
+except Exception:
+    raise SystemExit(0)
+
+running = str(data.get("BackendState", "")) == "Running"
+nodes = [data.get("Self") or {}] + list((data.get("Peer") or {}).values())
+
+
+def ip_for(name):
+    if not name:
+        return ""
+    for node in nodes:
+        if str(node.get("HostName", "")).lower() != name:
+            continue
+        for addr in node.get("TailscaleIPs") or []:
+            if ":" not in str(addr):
+                return str(addr)
+    return ""
+
+
+print("	".join(["true" if running else "false", ip_for(os_name), ip_for(initrd_name)]))
+PY
+)" || true
+
+    if [[ -n "$parsed" ]]; then
+        local running dyn_os dyn_initrd
+        IFS=$'\t' read -r running dyn_os dyn_initrd <<< "$parsed"
+        [[ "$running" == "true" ]] && TS_ENABLED=true
+        [[ -n "$dyn_os" ]] && TS_OS_IP="$dyn_os"
+        [[ -n "$dyn_initrd" ]] && TS_INITRD_IP="$dyn_initrd"
+    fi
+}
+
+resolve_tailscale_paths
 
 # ==============================================================================
 # Logging
@@ -335,13 +429,15 @@ on_target_lan() {
 }
 
 unlock_via_ip() {
-    ssh -T -p "$UNLOCK_PORT" \
+    local ip="$1"
+    local port="${2:-$UNLOCK_PORT}"
+    ssh -T -p "$port" \
         -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile=/dev/null \
         -o LogLevel=ERROR \
         -o ConnectTimeout=5 \
         -o BatchMode=yes \
-        "root@$1"
+        "root@$ip"
 }
 
 unlock_via_host() {
@@ -358,8 +454,9 @@ unlock_via_host() {
 connect_interactive() {
     local host="${1:-}"
     local ip="${2:-}"
+    local port="${3:-$UNLOCK_PORT}"
     if [[ -n "$ip" ]]; then
-        exec ssh -p "$UNLOCK_PORT" \
+        exec ssh -p "$port" \
             -o StrictHostKeyChecking=no \
             -o UserKnownHostsFile=/dev/null \
             -o LogLevel=ERROR \
@@ -373,11 +470,24 @@ send_keyfile() {
     local host="$1"
     local ip="${2:-}"
     local key_file="$3"
+    local port="${4:-$UNLOCK_PORT}"
     if [[ -n "$ip" ]]; then
-        { tr -d '\r\n' < "$key_file"; printf '\n2\n'; } | unlock_via_ip "$ip"
+        { tr -d '\r\n' < "$key_file"; printf '\n2\n'; } | unlock_via_ip "$ip" "$port"
     else
         { tr -d '\r\n' < "$key_file"; printf '\n2\n'; } | unlock_via_host "$host"
     fi
+}
+
+# Tailscale initrd probe: any TCP listener on the -initrd node's SSH port is
+# the early-boot unlock prompt (the host OS does not enable Tailscale SSH).
+tailscale_initrd_ready() {
+    [[ "$TS_ENABLED" == true && -n "$TS_INITRD_IP" ]] || return 1
+    [[ -n "$(probe_tcp_port "$TS_SSH_PORT" "$TS_INITRD_IP")" ]]
+}
+
+tailscale_os_ready() {
+    [[ "$TS_ENABLED" == true && -n "$TS_OS_IP" ]] || return 1
+    [[ -n "$(probe_tcp_port "$UNLOCK_PORT" "$TS_OS_IP")" ]]
 }
 
 # ==============================================================================
@@ -410,11 +520,19 @@ home_detect() {
             OS)    H_STATE="ONLINE";       H_IP="$LAN_IP" ;;
             *)     H_STATE="AMBIGUOUS";    H_IP="$LAN_IP" ;;
         esac
-    else
+    elif [[ "$mode" == "wg-jump" ]]; then
         case "$(banner_stage "$UNLOCK_HOST_WG")" in
             EARLY) H_STATE="UNLOCK_READY"; H_IP="$LAN_IP" ;;
             OS)    H_STATE="ONLINE";       H_IP="$LAN_IP" ;;
         esac
+    else
+        if tailscale_initrd_ready; then
+            H_STATE="UNLOCK_READY"
+            H_IP="$TS_INITRD_IP"
+        elif tailscale_os_ready; then
+            H_STATE="ONLINE"
+            H_IP="$TS_OS_IP"
+        fi
     fi
 }
 
@@ -427,24 +545,34 @@ home_flow() {
             mode="lan"
         elif ping_ok "$HOME_WG_GW"; then
             mode="wg-jump"
+        elif [[ "$TS_ENABLED" == true ]]; then
+            mode="tailscale"
         else
-            die "Home modem not found on the LAN (${HOME_MODEM_LAN_IP}) and WireGuard is not connected (${HOME_WG_GW})."
+            die "Home modem not found on the LAN (${HOME_MODEM_LAN_IP}), WireGuard is not connected (${HOME_WG_GW}), and Tailscale is unavailable."
         fi
     elif ping_ok "$HOME_WG_GW"; then
         mode="wg-jump"
+    elif [[ "$TS_ENABLED" == true ]]; then
+        mode="tailscale"
     else
-        die "Home WireGuard is not connected (${HOME_WG_GW} does not respond). Bring up wg-home first."
+        die "Home WireGuard is not connected (${HOME_WG_GW} does not respond) and Tailscale is unavailable. Bring up wg-home or tailscaled first."
     fi
 
     if [[ "$mode" == "wg-jump" ]] && ! ssh_ok "$HOME_MODEM_WG_HOST"; then
         die "Home modem is unreachable over WireGuard (${HOME_MODEM_WG_HOST} / ${HOME_MODEM_WG_IP})."
     fi
 
-    if [[ "$mode" == "lan" ]]; then
-        log_info "Path: home LAN (modem ${HOME_MODEM_LAN_IP} reachable)"
-    else
-        log_info "Path: WireGuard -> ${HOME_MODEM_WG_HOST} -> jump to tinyssh"
-    fi
+    case "$mode" in
+        lan)
+            log_info "Path: home LAN (modem ${HOME_MODEM_LAN_IP} reachable)"
+            ;;
+        wg-jump)
+            log_info "Path: WireGuard -> ${HOME_MODEM_WG_HOST} -> jump to tinyssh"
+            ;;
+        tailscale)
+            log_info "Path: Tailscale -> ${TS_NODE_INITRD} (${TS_INITRD_IP}:${TS_SSH_PORT})"
+            ;;
+    esac
 
     echo -ne "${GRAY}[*] Checking ${TARGET_LABEL} state... ${RESET}"
     home_detect "$mode"
@@ -457,7 +585,11 @@ home_flow() {
             ;;
         UNLOCK_READY)
             echo -e "${YELLOW}${BOLD}EARLY-BOOT${RESET} ${GRAY}(${H_IP})${RESET}"
-            log_ok "System is in early-boot (tinyssh)."
+            if [[ "$mode" == "tailscale" ]]; then
+                log_ok "System is in early-boot (Tailscale SSH)."
+            else
+                log_ok "System is in early-boot (tinyssh)."
+            fi
             ;;
         AMBIGUOUS)
             echo -e "${YELLOW}${BOLD}REACHABLE${RESET} ${GRAY}(${H_IP})${RESET}"
@@ -479,19 +611,31 @@ home_flow() {
             send_local_broadcast_magic_packet "$TARGET_MAC" "$BROADCAST_IP"
             ssh_run "$HOME_MODEM_LAN_HOST" /usr/bin/wake >/dev/null 2>&1 \
                 || log_warn "Wake command via ${HOME_MODEM_LAN_HOST} failed; local broadcast was sent."
-        else
+            log_ok "WoL sent."
+        elif [[ "$mode" == "wg-jump" ]]; then
             log_step "wake via ${HOME_MODEM_WG_HOST}"
             ssh_run "$HOME_MODEM_WG_HOST" /usr/bin/wake >/dev/null 2>&1 \
                 || die "Failed to send WoL through the modem (${HOME_MODEM_WG_HOST})."
+            log_ok "WoL sent."
+        else
+            log_step "wake via x28 over Tailscale"
+            if run_s "x28" "wake" >/dev/null 2>&1; then
+                log_ok "WoL sent via x28."
+            else
+                log_warn "Could not send WoL via x28 over Tailscale; waiting in case the PC is already at the unlock prompt."
+            fi
         fi
-        log_ok "WoL sent."
     fi
 
     # --- wait ---------------------------------------------------------------
     if [[ "$H_STATE" != "OFFLINE" ]]; then
         H_STATE="UNLOCK_READY"
     else
-        echo -e "\n${BOLD}[2/2] Waiting for the unlock endpoint (port ${UNLOCK_PORT})...${RESET}"
+        local wait_desc="port ${UNLOCK_PORT}"
+        if [[ "$mode" == "tailscale" ]]; then
+            wait_desc="Tailscale SSH ${TS_INITRD_IP}:${TS_SSH_PORT}"
+        fi
+        echo -e "\n${BOLD}[2/2] Waiting for the unlock endpoint (${wait_desc})...${RESET}"
         local spinner=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
         local start
         start=$(date +%s)
@@ -524,6 +668,8 @@ home_flow() {
             log_err "System did not reach the unlock stage within ${limit}s."
             if [[ "$mode" == "wg-jump" ]]; then
                 log_info "Modem was reachable; verify the WoL packet was actually sent and the PC boots."
+            elif [[ "$mode" == "tailscale" ]]; then
+                log_info "Tailscale endpoint did not answer; check the initrd node (${TS_NODE_INITRD}) and WoL via x28."
             fi
             exit 1
         fi
@@ -538,8 +684,10 @@ home_flow() {
         [[ "$choice" =~ ^[Nn]$ ]] && exit 0
         if [[ "$mode" == "lan" ]]; then
             connect_interactive "$UNLOCK_HOST"
-        else
+        elif [[ "$mode" == "wg-jump" ]]; then
             connect_interactive "$UNLOCK_HOST_WG"
+        else
+            connect_interactive "" "$TS_INITRD_IP" "$TS_SSH_PORT"
         fi
         exit $?
     fi
@@ -552,8 +700,10 @@ home_flow() {
         log_info "Falling back to manual password login."
         if [[ "$mode" == "lan" ]]; then
             connect_interactive "$UNLOCK_HOST"
-        else
+        elif [[ "$mode" == "wg-jump" ]]; then
             connect_interactive "$UNLOCK_HOST_WG"
+        else
+            connect_interactive "" "$TS_INITRD_IP" "$TS_SSH_PORT"
         fi
         exit $?
     fi
@@ -561,8 +711,10 @@ home_flow() {
     echo -e "${CYAN}🔓 Sending keyfile and booting to desktop (mode 2)...${RESET}"
     if [[ "$mode" == "lan" ]]; then
         send_keyfile "$UNLOCK_HOST" "" "$key_file"
-    else
+    elif [[ "$mode" == "wg-jump" ]]; then
         send_keyfile "$UNLOCK_HOST_WG" "" "$key_file"
+    else
+        send_keyfile "" "$TS_INITRD_IP" "$key_file" "$TS_SSH_PORT"
     fi
     rc=$?
 
@@ -571,7 +723,9 @@ home_flow() {
         exit 0
     fi
 
-    if [[ "$mode" == "lan" ]]; then
+    if [[ "$mode" == "tailscale" ]]; then
+        stage="tailscale"
+    elif [[ "$mode" == "lan" ]]; then
         stage="$(banner_stage "$UNLOCK_HOST")"
     else
         stage="$(banner_stage "$UNLOCK_HOST_WG")"
@@ -586,6 +740,9 @@ home_flow() {
     log_err "Unlock failed (exit ${rc})."
     if [[ "$mode" == "wg-jump" ]]; then
         log_info "The jump path to tinyssh failed, or the key was rejected."
+    elif [[ "$mode" == "tailscale" ]]; then
+        log_info "Tailscale SSH to ${TS_NODE_INITRD} (${TS_INITRD_IP}:${TS_SSH_PORT}) failed, or the key was rejected."
+        log_info "Check that tailscale is up on this machine and the initrd node is registered."
     fi
     exit "$rc"
 }
@@ -596,6 +753,7 @@ home_flow() {
 
 W_STATE="OFFLINE"
 W_IP=""
+W_PATH=""
 
 work_detect() {
     local mode="$1"
@@ -607,6 +765,22 @@ work_detect() {
 
     W_STATE="OFFLINE"
     W_IP=""
+    W_PATH=""
+
+    # Tailscale paths come first: they work from anywhere and the initrd node
+    # is an unambiguous early-boot unlock endpoint.
+    if tailscale_initrd_ready; then
+        W_STATE="TS_READY"
+        W_IP="$TS_INITRD_IP"
+        W_PATH="tailscale"
+        return 0
+    fi
+    if tailscale_os_ready; then
+        W_STATE="ONLINE"
+        W_IP="$TS_OS_IP"
+        W_PATH="tailscale"
+        return 0
+    fi
 
     if (( ${#candidates[@]} == 0 )); then
         return 0
@@ -630,6 +804,11 @@ work_detect() {
         if [[ -n "${reachable[$ip]:-}" ]]; then
             W_STATE="REACHABLE"
             W_IP="$ip"
+            if [[ "$mode" == "lan" && "$ip" == "$LAN_IP" ]]; then
+                W_PATH="lan"
+            else
+                W_PATH="wan"
+            fi
             return 0
         fi
     done
@@ -655,6 +834,10 @@ work_flow() {
             log_ok "System is up and the OS has booted."
             log_info "To connect: s work"
             exit 0
+            ;;
+        TS_READY)
+            echo -e "${YELLOW}${BOLD}EARLY-BOOT${RESET} ${GRAY}(${W_IP})${RESET}"
+            log_ok "System is in early-boot (Tailscale SSH)."
             ;;
         REACHABLE)
             echo -e "${YELLOW}${BOLD}REACHABLE${RESET} ${GRAY}(${W_IP})${RESET}"
@@ -696,7 +879,8 @@ work_flow() {
 
     # --- wait ---------------------------------------------------------------
     if [[ "$W_STATE" == "OFFLINE" ]]; then
-        echo -e "\n${BOLD}[2/2] Waiting for the unlock endpoint (port ${UNLOCK_PORT})...${RESET}"
+        local wait_desc="port ${UNLOCK_PORT} or Tailscale SSH ${TS_INITRD_IP}:${TS_SSH_PORT}"
+        echo -e "\n${BOLD}[2/2] Waiting for the unlock endpoint (${wait_desc})...${RESET}"
         local spinner=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
         local start
         start=$(date +%s)
@@ -716,7 +900,7 @@ work_flow() {
                     log_info "To connect: s work"
                     exit 0
                     ;;
-                REACHABLE)
+                REACHABLE|TS_READY)
                     echo ""
                     break
                     ;;
@@ -728,7 +912,7 @@ work_flow() {
             echo ""
             log_err "System did not become reachable within ${limit}s."
             if [[ "$mode" == "remote" ]]; then
-                log_info "Remote work unlock needs a port-forward for port ${UNLOCK_PORT} on the WAN, or a VPN."
+                log_info "Remote work unlock needs a port-forward for port ${UNLOCK_PORT} on the WAN, a VPN, or Tailscale."
             fi
             exit 1
         fi
@@ -741,7 +925,9 @@ work_flow() {
         local choice
         read -r -p "$(echo -e "${BOLD}${CYAN}Connect to the unlock prompt? [Y/n]: ${RESET}")" choice
         [[ "$choice" =~ ^[Nn]$ ]] && exit 0
-        if [[ "$mode" == "lan" ]]; then
+        if [[ "$W_STATE" == "TS_READY" ]]; then
+            connect_interactive "" "$W_IP" "$TS_SSH_PORT"
+        elif [[ "$mode" == "lan" ]]; then
             connect_interactive "$UNLOCK_HOST"
         else
             connect_interactive "" "$W_IP"
@@ -755,7 +941,9 @@ work_flow() {
     if [[ ! -f "$key_file" ]]; then
         log_warn "Keyfile not found: ${key_file}"
         log_info "Falling back to manual password login."
-        if [[ "$mode" == "lan" ]]; then
+        if [[ "$W_STATE" == "TS_READY" ]]; then
+            connect_interactive "" "$W_IP" "$TS_SSH_PORT"
+        elif [[ "$mode" == "lan" ]]; then
             connect_interactive "$UNLOCK_HOST"
         else
             connect_interactive "" "$W_IP"
@@ -764,7 +952,9 @@ work_flow() {
     fi
 
     echo -e "${CYAN}🔓 Sending keyfile and booting to desktop (mode 2)...${RESET}"
-    if [[ "$mode" == "lan" ]]; then
+    if [[ "$W_STATE" == "TS_READY" ]]; then
+        send_keyfile "" "$W_IP" "$key_file" "$TS_SSH_PORT"
+    elif [[ "$mode" == "lan" ]]; then
         send_keyfile "$UNLOCK_HOST" "" "$key_file"
     else
         send_keyfile "" "$W_IP" "$key_file"
@@ -777,9 +967,15 @@ work_flow() {
     fi
 
     log_err "Unlock failed (exit ${rc})."
-    if [[ "$mode" == "remote" ]]; then
-        log_info "Remote work unlock needs a port-forward for port ${UNLOCK_PORT} on the WAN, or a VPN."
-        log_info "Tailscale was removed from wk; use the manual SSH hosts for the TS path."
+    if [[ "$W_STATE" == "TS_READY" ]]; then
+        log_info "Tailscale SSH to ${TS_NODE_INITRD} (${TS_INITRD_IP}:${TS_SSH_PORT}) failed, or the key was rejected."
+    elif [[ "$mode" == "remote" ]]; then
+        log_info "Remote work unlock needs a port-forward for port ${UNLOCK_PORT} on the WAN, a VPN, or Tailscale."
+        if [[ "$TS_ENABLED" == true ]]; then
+            log_info "Tailscale initrd endpoint: ${TS_NODE_INITRD} (${TS_INITRD_IP}:${TS_SSH_PORT})."
+        else
+            log_info "Start tailscaled to use the Tailscale initrd path."
+        fi
     fi
     exit "$rc"
 }

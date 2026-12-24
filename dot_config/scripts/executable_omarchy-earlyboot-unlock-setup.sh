@@ -23,6 +23,7 @@ HOOKS_CONF="/etc/mkinitcpio.conf.d/remote-unlock.conf"
 MODULES_CONF="/etc/mkinitcpio.conf.d/remote-unlock-driver.conf"
 LIMINE_CONF="/etc/limine-entry-tool.d/remote-unlock.conf"
 AUTOLOGIN_SERVICE="/etc/systemd/system/remote-unlock-no-autologin.service"
+NO_AUTOLOGIN_HELPER="/usr/lib/omarchy-earlyboot/no-autologin"
 HOOK_REMOTE_UNLOCK_INSTALL="/etc/initcpio/install/remote-unlock"
 HOOK_REMOTE_UNLOCK_RUN="/etc/initcpio/hooks/remote-unlock"
 HOOK_NETCONF_RUN="/etc/initcpio/hooks/netconf"
@@ -34,7 +35,7 @@ SSH_PORT="22456"
 # Check root privileges
 check_root() {
     if [ "$EUID" -ne 0 ]; then
-        printf "${RED}[✗] این اسکریپت باید با دسترسی روت (sudo) اجرا شود.${NC}\n"
+        printf "${RED}[✗] This script must be run as root (sudo).${NC}\n"
         exit 1
     fi
 }
@@ -135,6 +136,36 @@ detect_profile() {
     esac
 }
 
+# Resolve the Tailscale IPv4 of the *-initrd node for the lock screen hint/QR.
+detect_tailscale_initrd_ip() {
+    local detected=""
+    if command -v tailscale >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+        detected="$(tailscale status --json 2>/dev/null | python3 -c '
+import json, sys
+want = sys.argv[1].lower()
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(0)
+nodes = [data.get("Self") or {}] + list((data.get("Peer") or {}).values())
+for node in nodes:
+    if str(node.get("HostName", "")).lower() != want:
+        continue
+    for ip in node.get("TailscaleIPs") or []:
+        if ":" not in str(ip):
+            print(ip)
+            raise SystemExit(0)
+' "${HOSTNAME}-initrd" 2>/dev/null || true)"
+    fi
+    if [ -z "$detected" ]; then
+        case "${PROFILE:-}" in
+            home) detected="100.72.15.120" ;;
+            work) detected="100.105.161.58" ;;
+        esac
+    fi
+    TS_INITRD_IP="${TS_INITRD_IP:-$detected}"
+}
+
 show_banner() {
     clear 2>/dev/null || true
     local ip_info="DHCP (Auto IP & DNS)"
@@ -157,13 +188,16 @@ EOF
     printf "${WHITE}▸ Ethernet Driver:   ${YELLOW}%s${NC}\n" "${DRIVER_MODULE}"
     printf "${WHITE}▸ IP Assignment:     ${YELLOW}%s${NC}\n" "${ip_info}"
     printf "${WHITE}▸ TinySSH Port:      ${YELLOW}%s${NC}\n" "${SSH_PORT}"
+    if [ -n "${TS_INITRD_IP:-}" ]; then
+        printf "${WHITE}▸ Tailscale initrd:  ${YELLOW}%s (${HOSTNAME}-initrd)${NC}\n" "${TS_INITRD_IP}"
+    fi
     printf "================================================================\n\n"
 }
 
 # Install packages
 install_dependencies() {
     local mode="$1"
-    printf "${CYAN}▷ در حال بررسی بسته‌های پیش‌نیاز...${NC}\n"
+    printf "${CYAN}▷ Checking required packages...${NC}\n"
 
     local pkgs=(mkinitcpio-netconf mkinitcpio-utils)
     if [ "$mode" = "lan" ] || [ "$mode" = "hybrid" ]; then
@@ -178,37 +212,37 @@ install_dependencies() {
     done
 
     if [ ${#missing[@]} -gt 0 ]; then
-        printf "${YELLOW}▷ نصب بسته‌های مورد نیاز با pacman: ${missing[*]}${NC}\n"
+        printf "${YELLOW}▷ Installing missing packages with pacman: ${missing[*]}${NC}\n"
         pacman -S --needed --noconfirm "${missing[@]}"
     fi
 
     if [ "$mode" = "tailscale" ] || [ "$mode" = "hybrid" ]; then
         if ! pacman -Q mkinitcpio-tailscale >/dev/null 2>&1; then
-            printf "${YELLOW}▷ بسته mkinitcpio-tailscale یافت نشد. در حال نصب با yay...${NC}\n"
+            printf "${YELLOW}▷ Package mkinitcpio-tailscale not found. Installing via yay...${NC}\n"
             local real_user="${SUDO_USER:-$USER}"
             su - "${real_user}" -c "yay -S --noconfirm mkinitcpio-tailscale" || {
-                printf "${RED}[✗] نصب mkinitcpio-tailscale با خطا مواجه شد. لطفاً دستی اجرا کنید: yay -S mkinitcpio-tailscale${NC}\n"
+                printf "${RED}[✗] Failed to install mkinitcpio-tailscale. Please run manually: yay -S mkinitcpio-tailscale${NC}\n"
                 exit 1
             }
         fi
 
         # Check tailscale initrd registration key
         if [ ! -d "/etc/initcpio/tailscale" ] || [ -z "$(ls -A /etc/initcpio/tailscale 2>/dev/null)" ]; then
-            printf "\n${YELLOW}⚠️  کلید ثبت‌نام Tailscale برای بوت اولیه یافت نشد.${NC}\n"
-            printf "${CYAN}▷ اجرای ثبت‌نام نود بوت اولیه با تگ tag:initrd...${NC}\n"
-            printf "${WHITE}لطفاً لینکی که در ادامه نمایش داده می‌شود را در مرورگر باز کرده و تایید نمایید:${NC}\n\n"
+            printf "\n${YELLOW}⚠️  Tailscale registration key for early boot not found.${NC}\n"
+            printf "${CYAN}▷ Starting early-boot node registration with tag:initrd...${NC}\n"
+            printf "${WHITE}Please open the following link in a browser and approve it:${NC}\n\n"
             setup-initcpio-tailscale --advertise-tags=tag:initrd || true
         else
-            printf "${GREEN}[✓] کلید ثبت‌نام Tailscale برای بوت اولیه در /etc/initcpio/tailscale موجود است.${NC}\n"
+            printf "${GREEN}[✓] Tailscale registration key for early boot found at /etc/initcpio/tailscale.${NC}\n"
         fi
     fi
 
-    printf "${GREEN}[✓] تمام بسته‌ها و وابستگی‌ها آماده هستند.${NC}\n"
+    printf "${GREEN}[✓] All packages and dependencies are ready.${NC}\n"
 }
 
 # Setup TinySSH keys from authorized_keys
 setup_tinyssh_keys() {
-    printf "${CYAN}▷ در حال آماده‌سازی کلیدهای احراز هویت TinySSH...${NC}\n"
+    printf "${CYAN}▷ Preparing TinySSH authentication keys...${NC}\n"
     mkdir -p "${TINYSSH_DIR}"
 
     local user_name="${SUDO_USER:-$USER}"
@@ -219,39 +253,39 @@ setup_tinyssh_keys() {
     if [ -f "${user_home}/.ssh/authorized_keys" ]; then
         cp "${user_home}/.ssh/authorized_keys" "${TINYSSH_DIR}/root_key"
         chmod 600 "${TINYSSH_DIR}/root_key"
-        printf "${GREEN}[✓] کلیدهای احراز هویت در ${TINYSSH_DIR}/root_key ثبت شدند.${NC}\n"
+        printf "${GREEN}[✓] Authentication keys written to ${TINYSSH_DIR}/root_key.${NC}\n"
     else
-        printf "${RED}[✗] فایل ${user_home}/.ssh/authorized_keys یافت نشد!${NC}\n"
+        printf "${RED}[✗] File ${user_home}/.ssh/authorized_keys not found!${NC}\n"
         exit 1
     fi
 
     if [ ! -d "${TINYSSH_DIR}/sshkeydir" ] || [ -z "$(ls -A "${TINYSSH_DIR}/sshkeydir" 2>/dev/null)" ]; then
-        printf "${CYAN}▷ در حال تولید کلیدهای هاست TinySSH...${NC}\n"
+        printf "${CYAN}▷ Generating TinySSH host keys...${NC}\n"
         tinysshd-makekey "${TINYSSH_DIR}/sshkeydir" 2>/dev/null || true
-        printf "${GREEN}[✓] کلیدهای هاست TinySSH ایجاد شدند.${NC}\n"
+        printf "${GREEN}[✓] TinySSH host keys created.${NC}\n"
     fi
 }
 
 # Configure Kernel network parameters via Limine Entry Tool drop-in
 setup_limine_network() {
-    printf "${CYAN}▷ ایجاد دراپ‌این پارامتر شبکه در ${LIMINE_CONF}...${NC}\n"
+    printf "${CYAN}▷ Creating kernel network parameter drop-in at ${LIMINE_CONF}...${NC}\n"
     mkdir -p "$(dirname "${LIMINE_CONF}")"
     cat > "${LIMINE_CONF}" << EOF
 # Omarchy Early-Boot Network Configuration (Auto-generated)
 KERNEL_CMDLINE[default]+=" ${KERNEL_NET_CMD}"
 EOF
-    printf "${GREEN}[✓] تنظیمات کامندلاین کرنل ثبت شد.${NC}\n"
+    printf "${GREEN}[✓] Kernel command line settings registered.${NC}\n"
 }
 
 # Setup network driver module drop-in
 setup_network_driver() {
-    printf "${CYAN}▷ افزودن درایور شبکه ${DRIVER_MODULE} در ${MODULES_CONF}...${NC}\n"
+    printf "${CYAN}▷ Adding network driver module ${DRIVER_MODULE} to ${MODULES_CONF}...${NC}\n"
     mkdir -p "$(dirname "${MODULES_CONF}")"
     cat > "${MODULES_CONF}" << EOF
 # Omarchy Early-Boot Network Driver Module
 MODULES+=(${DRIVER_MODULE})
 EOF
-    printf "${GREEN}[✓] ماژول درایور شبکه ثبت شد.${NC}\n"
+    printf "${GREEN}[✓] Network driver module registered.${NC}\n"
 }
 
 # Custom TinySSH runner on custom port 22456
@@ -283,7 +317,7 @@ EOF
 
 # Resilient netconf runner that waits for physical link carrier and directly configures IP
 setup_netconf_carrier_wait() {
-    printf "${CYAN}▷ ایجاد هوک مقاوم netconf با راه‌اندازی مستقیم کارت شبکه در ${HOOK_NETCONF_RUN}...${NC}\n"
+    printf "${CYAN}▷ Creating resilient netconf hook with direct NIC setup at ${HOOK_NETCONF_RUN}...${NC}\n"
     mkdir -p /etc/initcpio/hooks
     cat > "${HOOK_NETCONF_RUN}" << 'EOF'
 #!/usr/bin/ash
@@ -354,6 +388,13 @@ configure_device ()
             /sbin/ip addr add "${parsed_client}/${prefix}" dev "${parsed_dev}" 2>/dev/null || true
             /sbin/ip link set dev "${parsed_dev}" up 2>/dev/null || true
             [ -n "${parsed_gw}" ] && /sbin/ip route replace default via "${parsed_gw}" dev "${parsed_dev}" 2>/dev/null || true
+
+            mkdir -p /etc
+            {
+                [ -n "${parsed_gw}" ] && echo "nameserver ${parsed_gw}"
+                echo "nameserver 1.1.1.1"
+                echo "nameserver 8.8.8.8"
+            } > /etc/resolv.conf
 
             echo "address=${parsed_client}" >> /ip_opts
             echo "netmask=${parsed_mask}" >> /ip_opts
@@ -454,13 +495,13 @@ run_cleanuphook ()
     /sbin/ip link set down lo
 }
 EOF
-    printf "${GREEN}[✓] هوک netconf اختصاصی ثبت شد.${NC}\n"
+    printf "${GREEN}[✓] Custom netconf hook registered.${NC}\n"
 }
 
 # Hook Drop-in
 setup_mkinitcpio_hooks_dropin() {
     local mode="$1"
-    printf "${CYAN}▷ ایجاد دراپ‌این هوک‌های mkinitcpio در ${HOOKS_CONF}...${NC}\n"
+    printf "${CYAN}▷ Creating mkinitcpio hooks drop-in at ${HOOKS_CONF}...${NC}\n"
     mkdir -p "$(dirname "${HOOKS_CONF}")"
 
     local unlock_chain="netconf"
@@ -492,65 +533,103 @@ done
 HOOKS=("\${_earlyboot_hooks[@]}")
 unset _earlyboot_hooks _h
 EOF
-    printf "${GREEN}[✓] دراپ‌این هوک‌ها تنظیم شد: (${unlock_chain})${NC}\n"
+    printf "${GREEN}[✓] Hook drop-in configured: (${unlock_chain})${NC}\n"
 }
 
-# Setup remote-unlock runtime & install hook (with visual debug message on Plymouth)
+# Setup remote-unlock runtime & install hook (splash status panel + resilient shell)
 setup_remote_unlock_hook() {
     local mode="$1"
-    printf "${CYAN}▷ ایجاد هوک دیباگ بصری و هندلر ریموت در initcpio...${NC}\n"
+    printf "${CYAN}▷ Creating remote unlock status and handler hook in initcpio...${NC}\n"
     mkdir -p /etc/initcpio/hooks /etc/initcpio/install
 
-    # 1. Runtime Hook: runs in background for visual status and persists SDDM flag on late hook
-    cat > "${HOOK_REMOTE_UNLOCK_RUN}" << EOF
+    local lan_enabled="false" ts_enabled="false" ts_port_flag=""
+    case "$mode" in
+        lan)       lan_enabled="true" ;;
+        tailscale) ts_enabled="true" ;;
+        hybrid)    lan_enabled="true"; ts_enabled="true" ;;
+    esac
+
+    # 1. Runtime Hook: live multi-line status on the Omarchy lock screen and
+    #    secure-unlock flag handoff to the real root.
+    cat > "${HOOK_REMOTE_UNLOCK_RUN}" << 'EOF'
 #!/usr/bin/ash
 
 _start_remote_unlock_monitor ()
 {
     [ -f "/run/remote-unlock-monitor.pid" ] && return 0
-    echo "\$\$" > /run/remote-unlock-monitor.pid
+    echo "$$" > /run/remote-unlock-monitor.pid
 
     (
-        local last_msg=""
-        # Loop dynamically until disk is unlocked without arbitrary timeouts
-        while [ ! -e "/dev/mapper/root" ] && [ ! -f "/.done" ]; do
-            local my_ip=""
+        last_msg=""
+        final_msg=""
+        # Loop dynamically until the LUKS volume is open; no arbitrary timeout.
+        while :; do
+            cryptname=$(cat /.cryptname 2>/dev/null || echo root)
+            [ -e "/dev/mapper/${cryptname}" ] || [ -f "/.done" ] && break
+
+            my_ip=""
             if [ -f /ip_opts ]; then
                 . /ip_opts
-                [ -n "\${address}" ] && my_ip="\${address}"
+                [ -n "${address}" ] && my_ip="${address}"
             fi
-            if [ -z "\${my_ip}" ]; then
-                my_ip=\$(/sbin/ip -4 addr show dev ${INTERFACE} 2>/dev/null | grep inet | awk '{print \$2}' | cut -d/ -f1 | head -n1 || true)
+            if [ -z "${my_ip}" ]; then
+                my_ip=$(/sbin/ip -4 addr show dev {{INTERFACE}} 2>/dev/null | grep inet | awk '{print $2}' | cut -d/ -f1 | head -n1 || true)
             fi
-            if [ -z "\${my_ip}" ]; then
-                my_ip=\$(/sbin/ip -4 -o addr show scope global 2>/dev/null | awk '{print \$4}' | cut -d/ -f1 | head -n1 || true)
+            if [ -z "${my_ip}" ]; then
+                my_ip=$(/sbin/ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)
             fi
-            [ -z "\${my_ip}" ] && my_ip="[Connecting...]"
 
-            local ts_status=""
-            if [ -f /run/tailscaled.pid ] && kill -0 \$(cat /run/tailscaled.pid 2>/dev/null) 2>/dev/null; then
-                ts_status="Tailscale: Online (${HOSTNAME}-initrd)"
+            ts_running=0
+            if [ "{{TS_ENABLED}}" = "true" ] && [ -f /run/tailscaled.pid ] &&
+               kill -0 "$(cat /run/tailscaled.pid 2>/dev/null)" 2>/dev/null; then
+                ts_running=1
+            fi
+            ts_cmd=""
+            if [ "$ts_running" = "1" ] && [ -n "{{TS_IP}}" ]; then
+                ts_cmd="ssh {{TS_PORT_FLAG}}root@{{TS_IP}}"
+            fi
+
+            if [ "{{LAN_ENABLED}}" = "true" ] && [ -n "${my_ip}" ]; then
+                msg="Remote unlock ready
+LAN:       ssh -p {{SSH_PORT}} root@${my_ip}"
+            elif [ "{{LAN_ENABLED}}" = "false" ] && [ "$ts_running" = "1" ]; then
+                msg="Remote unlock ready"
+            elif [ -n "${my_ip}" ] && [ "{{TS_ENABLED}}" = "true" ]; then
+                msg="Remote unlock: waiting for Tailscale..."
             else
-                ts_status="Tailscale: N/A"
+                msg="Remote unlock: waiting for network ({{INTERFACE}})..."
             fi
 
-            local msg="SSH: ssh -p ${SSH_PORT} root@\${my_ip}  |  \${ts_status}"
-
-            # Anti-flicker: Only update Plymouth when message content actually changes
-            if [ "\${msg}" != "\${last_msg}" ]; then
-                if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
-                    plymouth display-message --text="\${msg}" 2>/dev/null || true
+            if [ "{{TS_ENABLED}}" = "true" ]; then
+                if [ -n "${ts_cmd}" ]; then
+                    msg="${msg}
+Tailscale: ${ts_cmd}"
+                elif [ "$ts_running" = "1" ]; then
+                    msg="${msg}
+Tailscale: enabled"
+                else
+                    msg="${msg}
+Tailscale: starting..."
                 fi
-                last_msg="\${msg}"
             fi
 
+            # Anti-flicker: only update the splash when content actually changes.
+            if [ "${msg}" != "${last_msg}" ]; then
+                if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
+                    plymouth display-message --text="${msg}" 2>/dev/null || true
+                fi
+                last_msg="${msg}"
+            fi
             sleep 1
         done
 
         if [ -f "/run/luks-remote-unlock" ]; then
-            if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
-                plymouth display-message --text="Disk unlocked remotely; boot continues..." 2>/dev/null || true
-            fi
+            final_msg="Disk unlocked remotely (secure); boot continues..."
+        else
+            final_msg="Disk unlocked; boot continues..."
+        fi
+        if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
+            plymouth display-message --text="${final_msg}" 2>/dev/null || true
         fi
     ) &
 }
@@ -567,15 +646,18 @@ run_hook ()
 
 run_latehook ()
 {
-    # Propagate unlock flag from initramfs tmpfs to real system /run before switch_root
+    # Carry the secure-unlock flag to the real root. /run is a fresh tmpfs
+    # under systemd, so the flag lives in /var/lib for the boot-time guard
+    # service, which consumes and removes it.
     if [ -f "/run/luks-remote-unlock" ]; then
-        mkdir -p /sysroot/run 2>/dev/null || true
-        : > /sysroot/run/luks-remote-unlock 2>/dev/null || true
+        mkdir -p /sysroot/var/lib/omarchy-earlyboot 2>/dev/null || true
+        : > /sysroot/var/lib/omarchy-earlyboot/luks-remote-unlock 2>/dev/null || true
     fi
+    rm -f /sysroot/run/luks-remote-unlock 2>/dev/null || true
 }
 EOF
 
-    # 2. Install Hook: provides resilient cryptsetup_shell with retry loop and emergency shell fallback
+    # 2. Install Hook: resilient cryptsetup_shell + initramfs-only splash patch
     cat > "${HOOK_REMOTE_UNLOCK_INSTALL}" << 'EOF'
 #!/bin/bash
 build() {
@@ -610,6 +692,7 @@ echo ""
 echo "=========================================================="
 echo " Omarchy Early-Boot Remote Disk Unlock (LUKS)"
 echo " Target: ${cryptdev} -> /dev/mapper/${cryptname}"
+echo " Enter the LUKS passphrase to unlock the system."
 echo " Type 'shell' to open an emergency recovery shell."
 echo "=========================================================="
 echo ""
@@ -622,7 +705,12 @@ while [ $attempt -le $max_attempts ]; do
     if [ -t 0 ]; then
         stty -echo 2>/dev/null || true
     fi
-    read -r pass
+    if ! IFS= read -r pass; then
+        [ -t 0 ] && stty echo 2>/dev/null || true
+        echo ""
+        echo "[✗] Input closed before a passphrase was received."
+        exit 1
+    fi
     if [ -t 0 ]; then
         stty echo 2>/dev/null || true
     fi
@@ -641,19 +729,19 @@ while [ $attempt -le $max_attempts ]; do
     if printf '%s' "$pass" | cryptsetup open --type luks --test-passphrase "$cryptdev" $cryptargs --key-file=- ; then
         echo ""
         echo "Passphrase accepted! Select boot mode:"
-        echo "  [1] Secure (Skip SDDM autologin - default)"
-        echo "  [2] Normal (Allow SDDM autologin)"
+        echo "  [1] Secure (skip desktop autologin - default)"
+        echo "  [2] Normal (autologin to desktop)"
         printf "Choice [1/2]: "
-        read -r boot_mode
+        IFS= read -r boot_mode || boot_mode=""
         mkdir -p /run
         case "$boot_mode" in
             2|n|N|normal|Normal)
                 rm -f /run/luks-remote-unlock
-                echo "Mode: Normal (SDDM autologin enabled)."
+                echo "Mode: Normal (autologin enabled)."
                 ;;
             *)
                 : > /run/luks-remote-unlock
-                echo "Mode: Secure (SDDM autologin disabled)."
+                echo "Mode: Secure (autologin disabled at the login screen)."
                 ;;
         esac
 
@@ -662,7 +750,6 @@ while [ $attempt -le $max_attempts ]; do
             killall -q cryptsetup 2>/dev/null || true
             if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
                 plymouth display-message --text="Disk unlocked remotely; boot continues..." 2>/dev/null || true
-                killall -q plymouth 2>/dev/null || true
             fi
             echo "Disk unlocked successfully! Boot continues."
             exit 0
@@ -683,49 +770,227 @@ exec /bin/sh
 INSIDE_SHELL
     )
 
-    # Ensure Plymouth message visibility on z-index layer
+    # Older Plymouth-theme boot splash fallback (Omarchy before omarchy-splash).
     if [[ -f "${BUILDROOT}/usr/share/plymouth/themes/omarchy/omarchy.script" ]]; then
-        sed -i 's/message_sprite.SetPosition(10, 10, 10000);/message_sprite.SetPosition(10, 10, 20000);/' "${BUILDROOT}/usr/share/plymouth/themes/omarchy/omarchy.script"
+        sed -i 's/message_sprite.SetPosition(10, 10, 10000);/message_sprite.SetPosition(10, 10, 20000);/' \
+            "${BUILDROOT}/usr/share/plymouth/themes/omarchy/omarchy.script"
     fi
 
-    # Trigger background monitor right when encryptssh initiates
+    # Start the status monitor and shorten the local prompt while the remote hook is active.
     if [[ -f "${BUILDROOT}/hooks/encryptssh" ]]; then
         sed -i 's/--prompt="A password is required to access the \${cryptname} volume"/--prompt="Enter password or remote unlock via SSH (LAN or Tailscale)"/' "${BUILDROOT}/hooks/encryptssh"
-        sed -i '/run_hook ()/a \ \ \ \ ( . /hooks/remote-unlock 2>/dev/null && run_hook ) 2>/dev/null || true' "${BUILDROOT}/hooks/encryptssh"
+    fi
+
+    # Omarchy 4.6+ draws the lock screen with omarchy-splash (Quickshell QML).
+    # Patch only the initramfs copy; the real root's login greeter stays untouched.
+    local splash_dir="${BUILDROOT}/usr/lib/omarchy-splash/ui"
+    if [[ -d "${splash_dir}" && -f "${splash_dir}/Splash.qml" ]]; then
+        if command -v qrencode >/dev/null 2>&1; then
+            if [[ -n "{{LAN_IP}}" && "{{LAN_ENABLED}}" == "true" ]]; then
+                qrencode -t PNG -l M -s 4 -m 2 -o "${splash_dir}/remote-unlock-qr-lan.png" \
+                    "ssh -p {{SSH_PORT}} root@{{LAN_IP}}" 2>/dev/null || true
+            fi
+            if [[ -n "{{TS_IP}}" && "{{TS_ENABLED}}" == "true" ]]; then
+                qrencode -t PNG -l M -s 4 -m 2 -o "${splash_dir}/remote-unlock-qr-ts.png" \
+                    "ssh {{TS_PORT_FLAG}}root@{{TS_IP}}" 2>/dev/null || true
+            fi
+        fi
+
+        if command -v python3 >/dev/null 2>&1; then
+            python3 - "${splash_dir}" << 'PATCH_SPLASH'
+import base64
+import pathlib
+import sys
+
+splash_dir = pathlib.Path(sys.argv[1])
+qml_path = splash_dir / "Splash.qml"
+text = qml_path.read_text()
+
+marker = "omarchy-earlyboot-remote-unlock"
+if marker in text:
+    raise SystemExit(0)
+
+old_message = """  // A boot hook's message, under the field or the bar.
+  Text {
+    x: (parent.width - width) / 2
+    y: field.y + field.height + 24
+    width: Math.min(implicitWidth, parent.width - 80)
+    text: window.shell.message ?? ""
+    textFormat: Text.PlainText
+    elide: Text.ElideRight
+    font.family: mono.name
+    font.pixelSize: 16
+    color: window.colors.foreground
+  }
+"""
+
+new_message = """  // omarchy-earlyboot-remote-unlock: multi-line remote unlock status panel.
+  Rectangle {
+    id: remoteUnlockMessage
+    visible: (window.shell.message ?? "") !== ""
+    width: Math.min(parent.width - 80, 860)
+    height: remoteUnlockMessageText.implicitHeight + 28
+    x: (parent.width - width) / 2
+    y: field.y + field.height + 24
+    radius: 12
+    color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.06))
+    border.width: 1
+    border.color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.16))
+
+    Text {
+      id: remoteUnlockMessageText
+      anchors.fill: parent
+      anchors.margins: 14
+      text: window.shell.message ?? ""
+      textFormat: Text.PlainText
+      horizontalAlignment: Text.AlignHCenter
+      verticalAlignment: Text.AlignVCenter
+      wrapMode: Text.WrapAnywhere
+      lineHeight: 1.25
+      font.family: mono.name
+      font.pixelSize: 16
+      color: window.colors.foreground
+    }
+  }
+"""
+
+if old_message not in text:
+    print("omarchy-earlyboot: Splash.qml message block not found; skipping UI patch", file=sys.stderr)
+    raise SystemExit(0)
+
+text = text.replace(old_message, new_message, 1)
+
+def qr_column(label, filename):
+    png = splash_dir / filename
+    if not png.exists():
+        return None
+    # Embed the PNG as a data URL so the QR keeps drawing even after
+    # switch_root replaces the initramfs root (and needs no file lookup).
+    encoded = base64.b64encode(png.read_bytes()).decode("ascii")
+    source = f"data:image/png;base64,{encoded}"
+    return f"""    Column {{
+      width: 132
+      spacing: 6
+      Text {{
+        width: parent.width
+        text: "{label}"
+        textFormat: Text.PlainText
+        horizontalAlignment: Text.AlignHCenter
+        font.family: mono.name
+        font.pixelSize: 12
+        color: window.colors.foreground
+      }}
+      Image {{
+        width: 132
+        height: 132
+        source: "{source}"
+        sourceSize.width: 132
+        sourceSize.height: 132
+        smooth: false
+      }}
+    }}"""
+
+columns = []
+for label, filename in (
+    ("LAN SSH", "remote-unlock-qr-lan.png"),
+    ("Tailscale SSH", "remote-unlock-qr-ts.png"),
+):
+    column = qr_column(label, filename)
+    if column:
+        columns.append(column)
+
+qr_marker = "  // Keys arrive through an invisible TextInput rather than a plain Item"
+if columns and qr_marker in text:
+    qr_block = """  // omarchy-earlyboot-remote-unlock: scan-to-connect QR codes (initramfs only).
+  Row {
+    visible: (window.shell.message ?? "") !== "" && window.shell.phase === "password" && parent.width >= 1280 && parent.height >= 800
+    anchors.left: parent.left
+    anchors.bottom: parent.bottom
+    anchors.margins: 32
+    spacing: 18
+
+""" + "\n\n".join(columns) + """
+  }
+
+""" + qr_marker
+    text = text.replace(qr_marker, qr_block, 1)
+
+qml_path.write_text(text)
+PATCH_SPLASH
+        else
+            echo "omarchy-earlyboot: python3 is missing during build; skipping Splash.qml UI patch" >&2
+        fi
     fi
 
     add_runscript
 }
 help() {
-    echo "Provides visual Plymouth debug overlay, resilient cryptsetup_shell, and remote-unlock helpers."
+    echo "Provides the Omarchy lockscreen remote-unlock panel, QR codes, resilient cryptsetup_shell, and hook helpers."
 }
 EOF
+
+    # Bake profile-specific values into both hook scripts.
+    sed -i \
+        -e "s|{{SSH_PORT}}|${SSH_PORT}|g" \
+        -e "s|{{INTERFACE}}|${INTERFACE}|g" \
+        -e "s|{{LAN_ENABLED}}|${lan_enabled}|g" \
+        -e "s|{{TS_ENABLED}}|${ts_enabled}|g" \
+        -e "s|{{TS_PORT_FLAG}}|${ts_port_flag}|g" \
+        -e "s|{{LAN_IP}}|${STATIC_IP:-}|g" \
+        -e "s|{{TS_IP}}|${TS_INITRD_IP:-}|g" \
+        "${HOOK_REMOTE_UNLOCK_RUN}" "${HOOK_REMOTE_UNLOCK_INSTALL}"
+
     chmod +x "${HOOK_REMOTE_UNLOCK_RUN}" "${HOOK_REMOTE_UNLOCK_INSTALL}"
-    printf "${GREEN}[✓] هوک بصری و اصلاحی با موفقیت ثبت شد.${NC}\n"
+    printf "${GREEN}[✓] Visual and recovery hooks registered successfully.${NC}\n"
 }
 
-# Setup SDDM Autologin guard
+# Setup desktop autologin guard for Secure remote unlock
 setup_autologin_guard() {
-    printf "${CYAN}▷ تنظیم سرویس جلوگیری از لاگین خودکار در ورود ریموت...${NC}\n"
-    mkdir -p "$(dirname "${AUTOLOGIN_SERVICE}")"
+    printf "${CYAN}▷ Configuring autologin guard service for secure remote unlock...${NC}\n"
+    mkdir -p "$(dirname "${AUTOLOGIN_SERVICE}")" "$(dirname "${NO_AUTOLOGIN_HELPER}")"
+    cat > "${NO_AUTOLOGIN_HELPER}" << 'EOF'
+#!/bin/sh
+# Consume the one-boot secure remote-unlock flag written by the initramfs,
+# then mask the desktop's autologin configuration before greetd/SDDM starts.
+set -eu
+
+flag=/var/lib/omarchy-earlyboot/luks-remote-unlock
+[ -f "$flag" ] || exit 0
+rm -f "$flag"
+
+if [ -f /etc/greetd/config.toml ]; then
+    mkdir -p /run/omarchy-earlyboot
+    awk '
+        /^[[:space:]]*\[initial_session\][[:space:]]*$/ { skip = 1; next }
+        /^[[:space:]]*\[/ { skip = 0 }
+        !skip { print }
+    ' /etc/greetd/config.toml > /run/omarchy-earlyboot/greetd.toml
+    mount --bind /run/omarchy-earlyboot/greetd.toml /etc/greetd/config.toml
+fi
+
+if [ -f /etc/sddm.conf.d/autologin.conf ]; then
+    mount --bind /dev/null /etc/sddm.conf.d/autologin.conf
+fi
+EOF
+    chmod 755 "${NO_AUTOLOGIN_HELPER}"
+
     cat > "${AUTOLOGIN_SERVICE}" << 'EOF'
 [Unit]
-Description=Skip SDDM Autologin After Remote LUKS Unlock
-ConditionPathExists=/run/luks-remote-unlock
-ConditionPathExists=/etc/sddm.conf.d/autologin.conf
-Before=display-manager.service
+Description=Skip desktop autologin after a secure remote LUKS unlock
+After=local-fs.target
+Before=display-manager.service greetd.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/mount --bind /dev/null /etc/sddm.conf.d/autologin.conf
+ExecStart=/usr/lib/omarchy-earlyboot/no-autologin
 
 [Install]
 WantedBy=graphical.target
 EOF
     systemctl daemon-reload
     systemctl enable remote-unlock-no-autologin.service 2>/dev/null || true
-    printf "${GREEN}[✓] سرویس محافظتی فعال شد.${NC}\n"
+    printf "${GREEN}[✓] Guard service enabled.${NC}\n"
 }
 
 # Pacman hook for tailscale UKI rebuild
@@ -749,7 +1014,7 @@ EOF
 
 # Rebuild UKI and strip Limine verification hash mismatches
 rebuild_boot_image() {
-    printf "\n${YELLOW}▷ در حال بازسازی تصویر بوت (UKI) با limine-mkinitcpio...${NC}\n"
+    printf "\n${YELLOW}▷ Rebuilding boot image (UKI) with limine-mkinitcpio...${NC}\n"
     if command -v limine-mkinitcpio >/dev/null 2>&1; then
         limine-mkinitcpio
     else
@@ -761,15 +1026,17 @@ rebuild_boot_image() {
         sed -i -E 's|^( +path: +boot\(\):/[^#]+)#[a-f0-9]+|\1|g' /boot/limine.conf
     fi
 
-    printf "${GREEN}[✓] تصویر بوت و کانفیگ Limine با موفقیت بازسازی شدند.${NC}\n"
+    printf "${GREEN}[✓] Boot image and Limine configuration rebuilt successfully.${NC}\n"
 }
 
 # Clean Uninstall
 uninstall() {
-    printf "${YELLOW}▷ در حال حذف کامل تمام فایل‌ها و دراپ‌این‌های سفارشی...${NC}\n"
+    printf "${YELLOW}▷ Removing all custom files, hooks, and drop-ins...${NC}\n"
 
     systemctl disable remote-unlock-no-autologin.service 2>/dev/null || true
     rm -f "${AUTOLOGIN_SERVICE}"
+    rm -f "${NO_AUTOLOGIN_HELPER}" /var/lib/omarchy-earlyboot/luks-remote-unlock
+    rmdir "$(dirname "${NO_AUTOLOGIN_HELPER}")" 2>/dev/null || true
     rm -f "${HOOKS_CONF}" /etc/mkinitcpio.conf.d/99-earlyboot-unlock.conf
     rm -f "${MODULES_CONF}" /etc/mkinitcpio.conf.d/99-earlyboot-driver.conf /etc/mkinitcpio.conf.d/omarchy_network.conf
     rm -f "${LIMINE_CONF}" /etc/limine-entry-tool.d/99-earlyboot-unlock.conf /etc/limine-entry-tool.d/omarchy-network.conf
@@ -781,11 +1048,11 @@ uninstall() {
     rm -rf "${TINYSSH_DIR}"
 
     systemctl daemon-reload
-    printf "${GREEN}[✓] کلیه دراپ‌این‌ها و تنظیمات اختصاصی پاک شدند.${NC}\n"
+    printf "${GREEN}[✓] All custom drop-ins and settings removed.${NC}\n"
 
     rebuild_boot_image
     printf "\n${GREEN}================================================================${NC}\n"
-    printf "${GREEN}✓ سیستم ۱۰۰٪ به تنظیمات اولیه کارخانه‌ای Omarchy بازگردانده شد.${NC}\n"
+    printf "${GREEN}✓ System restored 100% to Omarchy factory defaults.${NC}\n"
     printf "${GREEN}================================================================${NC}\n"
 }
 
@@ -793,6 +1060,7 @@ uninstall() {
 main() {
     check_root
     detect_profile
+    detect_tailscale_initrd_ip
 
     case "${1:-}" in
         --uninstall|-u)
@@ -809,11 +1077,11 @@ main() {
 
     show_banner
 
-    printf "${WHITE}روش آنلاک از راه دور را انتخاب کنید:${NC}\n"
-    printf "  ${GREEN}1)${NC} متد استاندارد شبکه محلی با TinySSH (پیش‌فرض LAN مودم)\n"
-    printf "  ${GREEN}2)${NC} متد Tailscale SSH (برای باز کردن ایمن دیسک از بستر اینترنت)\n"
-    printf "  ${GREEN}3)${NC} متد ترکیبی هوشمند (هم‌زمان TinySSH روی پورت %s و Tailscale)\n" "${SSH_PORT}"
-    printf "انتخاب شما [1-3] (پیش‌فرض 3 - ترکیبی): "
+    printf "${WHITE}Select a remote unlock method:${NC}\n"
+    printf "  ${GREEN}1)${NC} Standard local network method with TinySSH (LAN default)\n"
+    printf "  ${GREEN}2)${NC} Tailscale SSH (unlock securely over the internet)\n"
+    printf "  ${GREEN}3)${NC} Hybrid smart method (TinySSH on port %s and Tailscale together)\n" "${SSH_PORT}"
+    printf "Your choice [1-3] (default 3 - hybrid): "
     read -r method_choice
     method_choice="${method_choice:-3}"
 
@@ -834,7 +1102,7 @@ main() {
         *) selected_mode="hybrid" ;;
     esac
 
-    printf "\n${CYAN}▷ حالت انتخاب شده: ${WHITE}%s${NC}\n\n" "${selected_mode}"
+    printf "\n${CYAN}▷ Selected mode: ${WHITE}%s${NC}\n\n" "${selected_mode}"
 
     install_dependencies "${selected_mode}"
     if [ "$selected_mode" = "lan" ] || [ "$selected_mode" = "hybrid" ]; then
@@ -850,8 +1118,8 @@ main() {
     rebuild_boot_image
 
     printf "\n${GREEN}================================================================${NC}\n"
-    printf "${GREEN}✓ پیکربندی با موفقیت انجام شد!${NC}\n"
-    printf "${WHITE}برای بازگردانی کامل به حالت اولیه در هر زمان: ${YELLOW}sudo %s --uninstall${NC}\n" "$0"
+    printf "${GREEN}✓ Configuration completed successfully!${NC}\n"
+    printf "${WHITE}To restore the default setup at any time: ${YELLOW}sudo %s --uninstall${NC}\n" "$0"
     printf "${GREEN}================================================================${NC}\n"
 }
 
