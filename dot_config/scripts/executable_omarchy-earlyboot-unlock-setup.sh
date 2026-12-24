@@ -584,33 +584,31 @@ _start_remote_unlock_monitor ()
                kill -0 "$(cat /run/tailscaled.pid 2>/dev/null)" 2>/dev/null; then
                 ts_running=1
             fi
-            ts_cmd=""
-            if [ "$ts_running" = "1" ] && [ -n "{{TS_IP}}" ]; then
-                ts_cmd="ssh {{TS_PORT_FLAG}}root@{{TS_IP}}"
-            fi
 
             if [ "{{LAN_ENABLED}}" = "true" ] && [ -n "${my_ip}" ]; then
-                msg="Remote unlock ready
-LAN:       ssh -p {{SSH_PORT}} root@${my_ip}"
-            elif [ "{{LAN_ENABLED}}" = "false" ] && [ "$ts_running" = "1" ]; then
-                msg="Remote unlock ready"
-            elif [ -n "${my_ip}" ] && [ "{{TS_ENABLED}}" = "true" ]; then
-                msg="Remote unlock: waiting for Tailscale..."
-            else
-                msg="Remote unlock: waiting for network ({{INTERFACE}})..."
-            fi
-
-            if [ "{{TS_ENABLED}}" = "true" ]; then
-                if [ -n "${ts_cmd}" ]; then
-                    msg="${msg}
-Tailscale: ${ts_cmd}"
-                elif [ "$ts_running" = "1" ]; then
-                    msg="${msg}
-Tailscale: enabled"
+                if [ "{{TS_ENABLED}}" = "true" ]; then
+                    if [ "$ts_running" = "1" ] && [ -n "{{TS_IP}}" ]; then
+                        msg="Remote unlock ready"
+                    elif [ "$ts_running" = "1" ]; then
+                        msg="LAN ready, Tailscale ready"
+                    else
+                        msg="LAN ready, starting Tailscale"
+                    fi
                 else
-                    msg="${msg}
-Tailscale: starting..."
+                    msg="Remote unlock ready"
                 fi
+            elif [ "{{TS_ENABLED}}" = "true" ]; then
+                if [ "$ts_running" = "1" ] && [ -n "${my_ip}" ]; then
+                    msg="Remote unlock ready"
+                elif [ "$ts_running" = "1" ]; then
+                    msg="Waiting for network"
+                elif [ -n "${my_ip}" ]; then
+                    msg="Waiting for Tailscale"
+                else
+                    msg="Waiting for network"
+                fi
+            else
+                msg="Waiting for network"
             fi
 
             # Anti-flicker: only update the splash when content actually changes.
@@ -824,97 +822,262 @@ old_message = """  // A boot hook's message, under the field or the bar.
   }
 """
 
-new_message = """  // omarchy-earlyboot-remote-unlock: multi-line remote unlock status panel.
-  Rectangle {
-    id: remoteUnlockMessage
-    visible: (window.shell.message ?? "") !== ""
-    width: Math.min(parent.width - 80, 860)
-    height: remoteUnlockMessageText.implicitHeight + 28
-    x: (parent.width - width) / 2
-    y: field.y + field.height + 24
-    radius: 12
-    color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.06))
-    border.width: 1
-    border.color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.16))
+lan_enabled = "{{LAN_ENABLED}}" == "true"
+ts_enabled = "{{TS_ENABLED}}" == "true"
+lan_ip = "{{LAN_IP}}"
+ts_ip = "{{TS_IP}}"
+ssh_port = "{{SSH_PORT}}"
+lan_cmd = f"ssh -p {ssh_port} root@{lan_ip}" if lan_enabled and lan_ip else ""
+ts_cmd = f"ssh {{TS_PORT_FLAG}}root@{ts_ip}" if ts_enabled and ts_ip else ""
 
-    Text {
-      id: remoteUnlockMessageText
-      anchors.fill: parent
-      anchors.margins: 14
-      text: window.shell.message ?? ""
-      textFormat: Text.PlainText
-      horizontalAlignment: Text.AlignHCenter
-      verticalAlignment: Text.AlignVCenter
-      wrapMode: Text.WrapAnywhere
-      lineHeight: 1.25
-      font.family: mono.name
-      font.pixelSize: 16
-      color: window.colors.foreground
-    }
-  }
-"""
 
-if old_message not in text:
-    print("omarchy-earlyboot: Splash.qml message block not found; skipping UI patch", file=sys.stderr)
-    raise SystemExit(0)
+def qml_escape(value):
+    return value.replace("\\", "\\\\").replace('"', '\\"')
 
-text = text.replace(old_message, new_message, 1)
 
-def qr_column(label, filename):
+def endpoint_row(label, command):
+    return r'''          Row {
+            spacing: 12
+            Rectangle {
+              width: 92
+              height: 30
+              radius: 8
+              color: Qt.tint(window.colors.background, Qt.alpha(window.colors.accent, 0.16))
+              border.width: 1
+              border.color: Qt.tint(window.colors.background, Qt.alpha(window.colors.accent, 0.34))
+              Text {
+                anchors.centerIn: parent
+                text: "__LABEL__"
+                textFormat: Text.PlainText
+                font.family: mono.name
+                font.pixelSize: 12
+                font.weight: Font.DemiBold
+                color: window.colors.foreground
+              }
+            }
+            Text {
+              width: remoteEndpoints.width - 104
+              height: 30
+              verticalAlignment: Text.AlignVCenter
+              text: "__COMMAND__"
+              textFormat: Text.PlainText
+              elide: Text.ElideRight
+              font.family: mono.name
+              font.pixelSize: 18
+              color: window.colors.foreground
+            }
+          }'''.replace("__LABEL__", qml_escape(label)).replace("__COMMAND__", qml_escape(command))
+
+
+endpoints = []
+if lan_cmd:
+    endpoints.append(("LAN", lan_cmd))
+if ts_cmd:
+    endpoints.append(("Tailscale", ts_cmd))
+endpoint_rows = "\n\n".join(endpoint_row(label, command) for label, command in endpoints)
+
+
+def qr_tile(label, filename):
     png = splash_dir / filename
     if not png.exists():
         return None
     # Embed the PNG as a data URL so the QR keeps drawing even after
     # switch_root replaces the initramfs root (and needs no file lookup).
     encoded = base64.b64encode(png.read_bytes()).decode("ascii")
-    source = f"data:image/png;base64,{encoded}"
-    return f"""    Column {{
-      width: 132
-      spacing: 6
-      Text {{
-        width: parent.width
-        text: "{label}"
-        textFormat: Text.PlainText
-        horizontalAlignment: Text.AlignHCenter
-        font.family: mono.name
-        font.pixelSize: 12
-        color: window.colors.foreground
-      }}
-      Image {{
-        width: 132
-        height: 132
-        source: "{source}"
-        sourceSize.width: 132
-        sourceSize.height: 132
-        smooth: false
-      }}
-    }}"""
+    return r'''            Column {
+              spacing: 7
+              Rectangle {
+                width: 112
+                height: 112
+                radius: 10
+                color: "#ffffff"
+                border.width: 1
+                border.color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.18))
+                Image {
+                  anchors.fill: parent
+                  anchors.margins: 6
+                  source: "data:image/png;base64,__SOURCE__"
+                  sourceSize.width: 100
+                  sourceSize.height: 100
+                  fillMode: Image.PreserveAspectFit
+                  smooth: false
+                }
+              }
+              Text {
+                width: 112
+                horizontalAlignment: Text.AlignHCenter
+                text: "__LABEL__"
+                textFormat: Text.PlainText
+                font.family: mono.name
+                font.pixelSize: 12
+                color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.62))
+              }
+            }'''.replace("__SOURCE__", encoded).replace("__LABEL__", qml_escape(label))
 
-columns = []
-for label, filename in (
-    ("LAN SSH", "remote-unlock-qr-lan.png"),
-    ("Tailscale SSH", "remote-unlock-qr-ts.png"),
+
+qr_tiles = []
+for label, filename, command in (
+    ("LAN", "remote-unlock-qr-lan.png", lan_cmd),
+    ("Tailscale", "remote-unlock-qr-ts.png", ts_cmd),
 ):
-    column = qr_column(label, filename)
-    if column:
-        columns.append(column)
+    if not command:
+        continue
+    tile = qr_tile(label, filename)
+    if tile:
+        qr_tiles.append(tile)
 
-qr_marker = "  // Keys arrive through an invisible TextInput rather than a plain Item"
-if columns and qr_marker in text:
-    qr_block = """  // omarchy-earlyboot-remote-unlock: scan-to-connect QR codes (initramfs only).
-  Row {
-    visible: (window.shell.message ?? "") !== "" && window.shell.phase === "password" && parent.width >= 1280 && parent.height >= 800
-    anchors.left: parent.left
-    anchors.bottom: parent.bottom
-    anchors.margins: 32
-    spacing: 18
+has_qr = "true" if qr_tiles else "false"
+qr_width = 112 * len(qr_tiles) + 14 * max(0, len(qr_tiles) - 1)
 
-""" + "\n\n".join(columns) + """
+if qr_tiles:
+    qr_block = r'''        Item {
+          id: remoteQrArea
+          visible: remoteUnlockCard.showQr
+          width: __QR_WIDTH__
+          height: 150
+
+          Row {
+            anchors.centerIn: parent
+            spacing: 14
+
+__QR_TILES__
+          }
+        }'''.replace("__QR_WIDTH__", str(qr_width)).replace("__QR_TILES__", "\n\n".join(qr_tiles))
+else:
+    qr_block = r'''        Item {
+          id: remoteQrArea
+          visible: false
+          width: 0
+          height: 0
+        }'''
+
+if endpoints:
+    body_block = r'''      Row {
+        id: remoteBody
+        width: parent.width
+        spacing: 24
+
+        Column {
+          id: remoteEndpoints
+          anchors.verticalCenter: parent.verticalCenter
+          width: parent.width - (remoteQrArea.visible ? remoteQrArea.width + parent.spacing : 0)
+          spacing: 10
+
+__ENDPOINT_ROWS__
+        }
+
+__QR_BLOCK__
+      }'''.replace("__ENDPOINT_ROWS__", endpoint_rows).replace("__QR_BLOCK__", qr_block)
+else:
+    body_block = r'''      Text {
+        width: parent.width
+        text: "Enter the LUKS passphrase locally, or connect over SSH to unlock."
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        font.family: mono.name
+        font.pixelSize: 15
+        color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.72))
+      }'''
+
+new_message = r'''  // omarchy-earlyboot-remote-unlock: unified remote unlock status card.
+  Rectangle {
+    id: remoteUnlockCard
+    readonly property string rawMessage: window.shell.message ?? ""
+    readonly property bool showQr: parent.width >= 980 && __HAS_QR__
+    readonly property bool remoteReady: rawMessage.indexOf("Remote unlock ready") >= 0 || rawMessage.indexOf("LAN ready") >= 0 || rawMessage.indexOf("Disk unlocked") >= 0
+    readonly property string statusText: {
+      var m = rawMessage
+      if (m === "") return ""
+      if (m.indexOf("Disk unlocked") === 0) return m.split("\n")[0]
+      if (m.indexOf("LAN ready, starting Tailscale") >= 0) return "LAN ready · starting Tailscale..."
+      if (m.indexOf("LAN ready, Tailscale ready") >= 0) return "LAN ready · Tailscale ready"
+      if (m.indexOf("Waiting for Tailscale") >= 0 || m.indexOf("waiting for Tailscale") >= 0) return "Waiting for Tailscale..."
+      if (m.indexOf("Waiting for network") >= 0 || m.indexOf("waiting for network") >= 0) return "Waiting for network..."
+      if (m.indexOf("Remote unlock ready") >= 0) return "Ready for remote unlock"
+      return m.split("\n")[0]
+    }
+
+    visible: rawMessage !== ""
+    width: Math.min(parent.width - 64, showQr ? 840 : 620)
+    height: remotePanel.implicitHeight + 40
+    x: (parent.width - width) / 2
+    y: field.y + field.height + 22
+    radius: 16
+    clip: true
+    color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.055))
+    border.width: 1
+    border.color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.16))
+
+    Rectangle {
+      anchors.top: parent.top
+      anchors.left: parent.left
+      anchors.right: parent.right
+      height: 2
+      color: Qt.tint(window.colors.background, Qt.alpha(window.colors.accent, 0.55))
+    }
+
+    Column {
+      id: remotePanel
+      x: 20
+      y: 20
+      width: parent.width - 40
+      spacing: 14
+
+      Row {
+        spacing: 10
+
+        Rectangle {
+          width: 10
+          height: 10
+          radius: 5
+          anchors.verticalCenter: parent.verticalCenter
+          color: remoteUnlockCard.remoteReady ? window.colors.accent : Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.55))
+        }
+
+        Text {
+          anchors.verticalCenter: parent.verticalCenter
+          text: "REMOTE UNLOCK"
+          textFormat: Text.PlainText
+          font.family: mono.name
+          font.pixelSize: 12
+          font.weight: Font.DemiBold
+          font.letterSpacing: 1.4
+          color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.62))
+        }
+
+        Rectangle {
+          width: 1
+          height: 14
+          anchors.verticalCenter: parent.verticalCenter
+          color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.22))
+        }
+
+        Text {
+          anchors.verticalCenter: parent.verticalCenter
+          text: remoteUnlockCard.statusText
+          textFormat: Text.PlainText
+          font.family: mono.name
+          font.pixelSize: 16
+          color: window.colors.foreground
+        }
+      }
+
+      Rectangle {
+        width: parent.width
+        height: 1
+        color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.12))
+      }
+
+__BODY_BLOCK__
+    }
   }
+'''.replace("__HAS_QR__", has_qr).replace("__BODY_BLOCK__", body_block)
 
-""" + qr_marker
-    text = text.replace(qr_marker, qr_block, 1)
+if old_message not in text:
+    print("omarchy-earlyboot: Splash.qml message block not found; skipping UI patch", file=sys.stderr)
+    raise SystemExit(0)
 
+text = text.replace(old_message, new_message, 1)
 qml_path.write_text(text)
 PATCH_SPLASH
         else
