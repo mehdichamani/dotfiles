@@ -25,6 +25,7 @@ Panel {
 
   readonly property string scriptPath: decodeURIComponent(String(Qt.resolvedUrl("fetch_usage.py")).replace(/^file:\/\//, ""))
   readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color background: (bar && bar.background) ? bar.background : Commons.Color.background
   readonly property color accent: (bar && bar.accent) ? bar.accent : Commons.Color.accent
   readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color warning: Commons.Color.warning
@@ -426,14 +427,14 @@ Panel {
 
     Item {
       Layout.fillWidth: true
-      implicitHeight: Style.space(5)
+      implicitHeight: Style.space(10)
 
       Rectangle {
         id: track
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.verticalCenter: parent.verticalCenter
-        height: Style.space(3)
+        height: Style.space(4)
         radius: height / 2
         color: root.faint
 
@@ -451,8 +452,9 @@ Panel {
         // would expire unused if nothing burns it.
         Rectangle {
           visible: Number(winBlock.wdata.timeLeftPct) >= 0
-          width: Math.max(2, Style.space(2))
-          height: track.height + Style.space(2)
+          z: 2
+          width: Math.max(4, Style.space(4))
+          height: track.height + Style.space(6)
           radius: width / 2
           anchors.verticalCenter: parent.verticalCenter
           readonly property real timeFrac: root.clamp((Number(winBlock.wdata.timeLeftPct) || 0) / 100, 0, 1)
@@ -461,7 +463,8 @@ Panel {
             return LayoutMirroring.enabled ? usable * (1 - timeFrac) : usable * timeFrac
           }
           color: root.foreground
-          opacity: 0.75
+          border.width: 1
+          border.color: root.background
         }
       }
     }
