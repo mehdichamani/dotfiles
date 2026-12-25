@@ -1,0 +1,975 @@
+#!/usr/bin/env python3
+"""Manage isolated Antigravity (agy / Gemini) CLI accounts.
+
+Each added account has its own HOME with its own OAuth token file and history,
+while user settings, plugins and MCP configuration stay linked to the primary
+~/.gemini setup. The primary account keeps using ~/.gemini and the desktop
+keyring unchanged.
+
+The `agy` dispatcher installed in ~/.local/state/omarchy/agent-accounts/bin
+runs the real CLI as the active account (or as AGY_ACCOUNT=<id> for one run).
+"""
+
+from __future__ import annotations
+
+import base64
+import fcntl
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from contextlib import contextmanager
+from pathlib import Path
+
+REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or (REAL_HOME / ".local" / "state"))
+AGENTS_DIR = STATE_HOME / "omarchy" / "agents"
+ACCOUNTS_DIR = AGENTS_DIR / "accounts"
+REGISTRY_PATH = ACCOUNTS_DIR / "agy.json"
+LOCK_PATH = ACCOUNTS_DIR / ".agy.lock"
+ACCOUNTS_ROOT = ACCOUNTS_DIR / "agy"
+USAGE_PATH = AGENTS_DIR / "usage" / "agy.json"
+DISPATCH_DIR = STATE_HOME / "omarchy" / "agent-accounts" / "bin"
+SCRIPT_PATH = Path(__file__).resolve()
+PRIMARY_GEMINI = REAL_HOME / ".gemini"
+PRIMARY_CLI = PRIMARY_GEMINI / "antigravity-cli"
+
+# Shared with every added account: user settings, plugins, MCP config and
+# caches that do not contain the account's sign-in or conversation history.
+SHARED_GEMINI_ITEMS = ("config", "bin", "GEMINI.md")
+SHARED_CLI_ITEMS = ("settings.json", "mcp", "plugin_data", "builtin", "bin")
+# Marketplace catalogs are shared plugin metadata. The rest of cache/ holds
+# recent-conversation and metadata indexes, which belong to one account.
+SHARED_CACHE_ITEMS = ("marketplaces",)
+
+DEFAULT_THRESHOLD = 95
+DEFAULT_HUB_PORT = 4400
+RESERVED_IDS = {"next", "add", "list", "remove", "use", "run", "exec", "info", "login", "logout", "main", "agy", "gemini"}
+
+
+def chmod_private(path: Path, mode: int = 0o700) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
+def atomic_write(path: Path, text: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+@contextmanager
+def registry_lock():
+    ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
+    chmod_private(ACCOUNTS_DIR, 0o700)
+    with open(LOCK_PATH, "a+", encoding="utf-8") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def usage_email() -> str:
+    data = read_json(USAGE_PATH)
+    if isinstance(data, dict):
+        email = data.get("accountName")
+        if isinstance(email, str) and email.strip():
+            return email.strip()
+    return ""
+
+
+def keyring_token() -> str:
+    tool = shutil.which("secret-tool")
+    if not tool:
+        return ""
+    try:
+        proc = subprocess.run(
+            [tool, "lookup", "service", "gemini", "username", "antigravity"],
+            capture_output=True, text=True, timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+def token_email(data) -> str:
+    if not isinstance(data, dict):
+        return ""
+    email = data.get("id_token_email") or data.get("email")
+    if isinstance(email, str) and email.strip():
+        return email.strip()
+    token = data.get("token") if isinstance(data.get("token"), dict) else {}
+    for holder in (data, token):
+        for key in ("id_token", "idToken"):
+            jwt = holder.get(key)
+            if not isinstance(jwt, str) or jwt.count(".") < 2:
+                continue
+            try:
+                payload = jwt.split(".")[1]
+                payload += "=" * (-len(payload) % 4)
+                claims = json.loads(base64.urlsafe_b64decode(payload).decode("utf-8"))
+            except (ValueError, TypeError, UnicodeDecodeError):
+                continue
+            if isinstance(claims, dict) and isinstance(claims.get("email"), str):
+                return claims["email"].strip()
+    return ""
+
+
+def token_file_email(path: Path) -> str:
+    data = read_json(path)
+    if isinstance(data, dict) and data.get("token"):
+        return token_email(data)
+    return ""
+
+
+def default_primary() -> dict:
+    return {
+        "id": "main",
+        "label": "Main",
+        "home": "",
+        "primary": True,
+        "email": usage_email(),
+        "hubPort": DEFAULT_HUB_PORT,
+    }
+
+
+def default_registry() -> dict:
+    primary = default_primary()
+    if not primary["email"]:
+        primary["email"] = token_email(read_json(PRIMARY_CLI / "antigravity-oauth-token")) or token_email(_safe_keyring_json())
+    return {"active": primary["id"], "threshold": DEFAULT_THRESHOLD, "accounts": [primary]}
+
+
+def _safe_keyring_json():
+    raw = keyring_token()
+    try:
+        return json.loads(raw) if raw.strip() else None
+    except ValueError:
+        return None
+
+
+def load_registry(create: bool = False) -> dict | None:
+    data = read_json(REGISTRY_PATH)
+    if not isinstance(data, dict):
+        if not create:
+            return None
+        reg = default_registry()
+        save_registry(reg)
+        return reg
+    accounts = data.get("accounts")
+    if not isinstance(accounts, list):
+        accounts = []
+    accounts = [a for a in accounts if isinstance(a, dict) and isinstance(a.get("id"), str) and a["id"]]
+    if not accounts:
+        accounts = [default_primary()]
+    # Repair fields older or hand-written registries may lack.
+    for index, account in enumerate(accounts):
+        account.setdefault("label", account["id"])
+        account.setdefault("home", "" if account.get("primary") else str(ACCOUNTS_ROOT / account["id"]))
+        account.setdefault("primary", False)
+        if not isinstance(account.get("hubPort"), int):
+            account["hubPort"] = DEFAULT_HUB_PORT + index
+    active = data.get("active")
+    if active not in {a["id"] for a in accounts}:
+        active = accounts[0]["id"]
+    reg = {
+        "active": active,
+        "threshold": data.get("threshold") if isinstance(data.get("threshold"), int) else DEFAULT_THRESHOLD,
+        "accounts": accounts,
+    }
+    return reg
+
+
+def save_registry(reg: dict) -> None:
+    atomic_write(REGISTRY_PATH, json.dumps(reg, indent=2, ensure_ascii=False) + "\n", mode=0o600)
+
+
+def find_account(reg: dict, account_id: str | None) -> dict | None:
+    if not account_id:
+        return None
+    for account in reg.get("accounts", []):
+        if account.get("id") == account_id:
+            return account
+    return None
+
+
+def active_account(reg: dict) -> dict:
+    account = find_account(reg, reg.get("active"))
+    if account:
+        return account
+    return reg["accounts"][0]
+
+
+def account_home(account: dict) -> Path:
+    if account.get("primary"):
+        return REAL_HOME
+    home = account.get("home")
+    if isinstance(home, str) and home:
+        return Path(home).expanduser()
+    return ACCOUNTS_ROOT / str(account["id"])
+
+
+def token_path(account: dict) -> Path:
+    return account_home(account) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+
+
+def link_shared(account: dict) -> None:
+    """Link shared Gemini config into an added account's isolated HOME."""
+    home = account_home(account)
+    home.mkdir(parents=True, exist_ok=True)
+    chmod_private(home, 0o700)
+    gemini = home / ".gemini"
+    cli = gemini / "antigravity-cli"
+    gemini.mkdir(parents=True, exist_ok=True)
+    chmod_private(gemini, 0o700)
+    cli.mkdir(parents=True, exist_ok=True)
+    chmod_private(cli, 0o700)
+
+    for name in SHARED_GEMINI_ITEMS:
+        source = PRIMARY_GEMINI / name
+        target = gemini / name
+        if target.exists() or target.is_symlink() or not source.exists():
+            continue
+        target.symlink_to(source)
+
+    for name in SHARED_CLI_ITEMS:
+        source = PRIMARY_CLI / name
+        target = cli / name
+        if target.exists() or target.is_symlink():
+            continue
+        if source.exists() or name in ("mcp", "plugin_data"):
+            if name in ("mcp", "plugin_data"):
+                source.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(source)
+
+    cache = cli / "cache"
+    # Repair an older link that shared every cache entry (including recent
+    # conversation indexes) instead of only marketplace metadata.
+    if cache.is_symlink():
+        try:
+            cache.unlink()
+        except OSError:
+            pass
+    if not cache.exists():
+        cache.mkdir(parents=True, exist_ok=True)
+        chmod_private(cache, 0o700)
+    source_cache = PRIMARY_CLI / "cache"
+    for name in SHARED_CACHE_ITEMS:
+        source = source_cache / name
+        target = cache / name
+        if target.exists() or target.is_symlink() or not source.exists():
+            continue
+        target.symlink_to(source)
+
+
+def remove_links(account: dict) -> None:
+    """Remove an added account's HOME, leaving shared link targets untouched."""
+    if account.get("primary"):
+        return
+    home = account_home(account)
+    try:
+        home_resolved = home.resolve()
+        root_resolved = ACCOUNTS_ROOT.resolve()
+        if home_resolved != root_resolved and root_resolved not in home_resolved.parents:
+            return
+        if home.exists():
+            shutil.rmtree(home)
+    except OSError as exc:
+        print(f"agy-account: could not remove {home}: {exc}", file=sys.stderr)
+    # Drop this account's hub log, URL and PID file too.
+    hub_root = STATE_HOME / "omarchy" / "agy-web"
+    hub_state = hub_root / str(account["id"])
+    try:
+        hub_resolved = hub_state.resolve()
+        root_resolved = hub_root.resolve()
+        if root_resolved in hub_resolved.parents and hub_state.exists():
+            shutil.rmtree(hub_state)
+    except OSError:
+        pass
+
+
+def real_agy_bin() -> str:
+    # Prefer mise's installed tool over its shim or a system copy: added
+    # accounts run with a different HOME, where the shim may miss the user's
+    # mise configuration.
+    for candidate in (
+        REAL_HOME / ".local" / "share" / "mise" / "installs" / "agy" / "latest" / "agy",
+        Path("/usr/bin/agy"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    path_entries = [entry for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]
+    for entry in path_entries:
+        candidate = Path(entry) / "agy"
+        try:
+            if candidate.parent == DISPATCH_DIR or not candidate.is_file() or not os.access(candidate, os.X_OK):
+                continue
+        except OSError:
+            continue
+        if "/mise/shims" in str(candidate):
+            continue
+        return str(candidate)
+    found = shutil.which("agy")
+    if found and Path(found).parent != DISPATCH_DIR and "/mise/shims" not in found:
+        return found
+    return ""
+
+
+def env_for_account(account: dict) -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("AGY_ACCOUNT", None)
+    if account.get("primary"):
+        env["HOME"] = str(REAL_HOME)
+        env.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
+        return env
+    home = account_home(account)
+    if not home.exists():
+        link_shared(account)
+    env["HOME"] = str(home)
+    env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+    # Isolated homes use their own XDG defaults, not the primary account's
+    # config/cache/data stores.
+    for name in (
+        "AGY_ACCOUNT", "AGY_DIR", "GEMINI_HOME", "GEMINI_DIR", "ANTIGRAVITY_GEMINI_DIR",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+    ):
+        env.pop(name, None)
+    return env
+
+
+def wrapper_script(path: Path, target: str, prefix: str = "") -> None:
+    call = "exec " + shlex_quote(target)
+    if prefix:
+        call += " " + prefix
+    content = "#!/bin/bash\n# Managed by agy-account setup.\n" + call + ' "$@"\n'
+    atomic_write(path, content, mode=0o755)
+
+
+def shlex_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
+
+def ensure_wrappers() -> None:
+    DISPATCH_DIR.mkdir(parents=True, exist_ok=True)
+    chmod_private(DISPATCH_DIR, 0o700)
+    wrapper_script(DISPATCH_DIR / "agy", str(SCRIPT_PATH), prefix="run")
+    usage_update = REAL_HOME / ".config" / "scripts" / "agy-usage-update"
+    wrapper_script(DISPATCH_DIR / "omarchy-agent-usage-update", str(usage_update))
+
+
+def slugify(label: str) -> str:
+    text = label.strip().lower()
+    text = re.sub(r"[^a-z0-9]+", "-", text).strip("-")
+    return text[:32] or "account"
+
+
+def unique_id(reg: dict, label: str, wanted: str = "") -> str:
+    base = slugify(wanted or label)
+    if base in RESERVED_IDS or base in {"primary"}:
+        base = f"{base}-account" if wanted else "account"
+    existing = {a["id"] for a in reg.get("accounts", [])}
+    candidate = base
+    suffix = 2
+    while candidate in existing or candidate in RESERVED_IDS:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    return candidate
+
+
+def next_hub_port(reg: dict) -> int:
+    used = {a.get("hubPort") for a in reg.get("accounts", []) if isinstance(a.get("hubPort"), int)}
+    port = DEFAULT_HUB_PORT + 1
+    while port in used:
+        port += 1
+    return port
+
+
+def read_account_email(account: dict) -> str:
+    email = token_file_email(token_path(account))
+    if email:
+        return email
+    if account.get("primary"):
+        email = token_email(_safe_keyring_json())
+        if email:
+            return email
+        return usage_email()
+    return ""
+
+
+def account_signed_in(account: dict) -> bool:
+    if token_path(account).is_file():
+        return bool(token_file_email(token_path(account))) or token_path(account).stat().st_size > 0
+    if account.get("primary"):
+        return bool(keyring_token().strip())
+    return False
+
+
+def login_proxy_url(env: dict[str, str]) -> str:
+    """Proxy for this sign-in: current environment first, then proxy_state."""
+    for key in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        value = env.get(key, "").strip()
+        if value:
+            return value
+    state_file = REAL_HOME / ".config" / "proxy_state"
+    try:
+        value = state_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+    return value if "\n" not in value else ""
+
+
+def chrome_proxy_arg(proxy: str) -> str:
+    parsed = urllib.parse.urlsplit(proxy if "://" in proxy else f"http://{proxy}")
+    host = parsed.hostname or ""
+    if not host:
+        return ""
+    scheme = (parsed.scheme or "http").lower()
+    if scheme.startswith("socks"):
+        scheme = "socks5"
+    default_port = 1080 if scheme == "socks5" else 80
+    try:
+        port = parsed.port or default_port
+    except ValueError:
+        return ""
+    host_part = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    auth = ""
+    if parsed.username:
+        auth = urllib.parse.unquote(parsed.username)
+        if parsed.password:
+            auth += ":" + urllib.parse.unquote(parsed.password)
+        auth += "@"
+    return f"{scheme}://{auth}{host_part}:{port}"
+
+
+def login_browser_binary() -> str:
+    for candidate in (
+        shutil.which("google-chrome-stable"),
+        shutil.which("google-chrome"),
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+    ):
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    return ""
+
+
+def cleanup_login_browser(pidfile: Path, temp_root: Path) -> None:
+    try:
+        pid = int(pidfile.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        pid = 0
+    if pid > 1:
+        try:
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace")
+            if str(temp_root) in cmdline:
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGTERM)
+                except OSError:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                for _ in range(10):
+                    try:
+                        os.kill(pid, 0)
+                    except OSError:
+                        break
+                    time.sleep(0.05)
+        except OSError:
+            pass
+    shutil.rmtree(temp_root, ignore_errors=True)
+
+
+def prepare_login_browser(env: dict[str, str], passthrough: list[str]):
+    """Make agy's xdg-open launch a browser that actually uses the proxy.
+
+    Browsers do not all honour http_proxy (and an already-running browser may
+    keep stale system proxy settings). Chromium/Chrome support --proxy-server,
+    so a temporary profile plus an xdg-open shim sends the entire Google
+    sign-in page through proxy_state without touching the user's browser.
+    """
+    if "--no-browser" in passthrough:
+        return None, None, None
+    browser = login_browser_binary()
+    proxy = chrome_proxy_arg(login_proxy_url(env))
+    if not browser or not proxy:
+        return None, None, None
+    temp_root = Path(tempfile.mkdtemp(prefix="agy-login-"))
+    chmod_private(temp_root, 0o700)
+    profile = temp_root / "profile"
+    profile.mkdir(mode=0o700)
+    shim_dir = temp_root / "bin"
+    shim_dir.mkdir(mode=0o700)
+    pidfile = temp_root / "browser.pid"
+    shim = shim_dir / "xdg-open"
+    shim.write_text(
+        "#!/usr/bin/env bash\n"
+        "url=\"${1:-}\"\n"
+        "if [ -z \"$url\" ] || [ -z \"${AGY_LOGIN_BROWSER:-}\" ]; then\n"
+        "  exec /usr/bin/xdg-open \"$@\"\n"
+        "fi\n"
+        "setsid \"$AGY_LOGIN_BROWSER\" \\\n"
+        "  --user-data-dir=\"$AGY_LOGIN_PROFILE\" \\\n"
+        "  --proxy-server=\"$AGY_LOGIN_PROXY\" \\\n"
+        "  --no-first-run --no-default-browser-check \\\n"
+        "  --disable-search-engine-choice-screen --password-store=basic \\\n"
+        "  \"$url\" >/dev/null 2>&1 &\n"
+        "echo $! > \"$AGY_LOGIN_PIDFILE\"\n",
+        encoding="utf-8",
+    )
+    os.chmod(shim, 0o700)
+    env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
+    env["AGY_LOGIN_BROWSER"] = browser
+    env["AGY_LOGIN_PROFILE"] = str(profile)
+    env["AGY_LOGIN_PROXY"] = proxy
+    env["AGY_LOGIN_PIDFILE"] = str(pidfile)
+    print(
+        f"agy-account: opening sign-in in a temporary {Path(browser).name} profile via proxy",
+        file=sys.stderr,
+    )
+    return temp_root, pidfile, env
+
+
+def run_login(account: dict, passthrough: list[str]) -> int:
+    binary = real_agy_bin()
+    if not binary:
+        print("agy-account: agy is not installed or not on PATH", file=sys.stderr)
+        return 1
+    if not account.get("primary"):
+        link_shared(account)
+    env = env_for_account(account)
+    temp_root, pidfile, browser_env = prepare_login_browser(env, passthrough)
+    if browser_env is not None:
+        env = browser_env
+    cmd = [binary, "login"] + passthrough
+    print(f"agy-account: signing in {account.get('label') or account['id']} ...", file=sys.stderr)
+    try:
+        try:
+            proc = subprocess.run(cmd, env=env)
+        except OSError as exc:
+            print(f"agy-account: could not start agy: {exc}", file=sys.stderr)
+            return 1
+    finally:
+        if temp_root is not None and pidfile is not None:
+            cleanup_login_browser(pidfile, temp_root)
+    if proc.returncode != 0:
+        print("agy-account: sign-in did not finish", file=sys.stderr)
+        return proc.returncode
+    token = token_path(account)
+    if token.is_file():
+        chmod_private(token, 0o600)
+    email = read_account_email(account)
+    if not email:
+        print("agy-account: signed in, but the account email could not be read yet", file=sys.stderr)
+    return 0
+
+
+def cmd_add(args: list[str]) -> int:
+    label = ""
+    wanted_id = ""
+    passthrough: list[str] = []
+    iterator = iter(args)
+    for arg in iterator:
+        if arg == "--id":
+            try:
+                wanted_id = next(iterator)
+            except StopIteration:
+                print("agy-account: --id needs a value", file=sys.stderr)
+                return 2
+        elif arg.startswith("--id="):
+            wanted_id = arg.split("=", 1)[1]
+        elif arg.startswith("-"):
+            passthrough.append(arg)
+        elif not label:
+            label = arg
+        else:
+            passthrough.append(arg)
+    if not label:
+        if not sys.stdin.isatty():
+            print("Usage: agy-account add <label> [--id ID] [--no-browser]", file=sys.stderr)
+            return 2
+        try:
+            label = input("Account label: ").strip()
+        except EOFError:
+            label = ""
+        if not label:
+            print("agy-account: cancelled", file=sys.stderr)
+            return 130
+    ensure_wrappers()
+    with registry_lock():
+        reg = load_registry(create=True)
+        account_id = unique_id(reg, label, wanted_id)
+        account = {
+            "id": account_id,
+            "label": label.strip(),
+            "home": str(ACCOUNTS_ROOT / account_id),
+            "primary": False,
+            "email": "",
+            "hubPort": next_hub_port(reg),
+            "signedIn": False,
+        }
+        reg["accounts"].append(account)
+        save_registry(reg)
+    link_shared(account)
+    rc = run_login(account, passthrough)
+    if rc != 0:
+        # A failed new sign-in should not leave an empty ghost card behind.
+        stop_hub(account_id)
+        with registry_lock():
+            reg = load_registry(create=False) or default_registry()
+            reg["accounts"] = [a for a in reg["accounts"] if a["id"] != account_id]
+            if not reg["accounts"]:
+                reg["accounts"] = [default_primary()]
+            if reg.get("active") == account_id:
+                reg["active"] = reg["accounts"][0]["id"]
+            save_registry(reg)
+        remove_links(account)
+        print(f"agy-account: sign-in did not finish; {label.strip()} was not added", file=sys.stderr)
+        return rc
+    duplicate = None
+    email = read_account_email(account)
+    with registry_lock():
+        reg = load_registry(create=False) or default_registry()
+        current = find_account(reg, account_id)
+        if current is not None and rc == 0 and email:
+            folded = email.lower()
+            for other in reg["accounts"]:
+                if other["id"] == account_id:
+                    continue
+                other_email = str(other.get("email") or "").strip() or read_account_email(other)
+                if other_email and other_email.lower() == folded:
+                    duplicate = other
+                    break
+        if duplicate is None and current is not None:
+            if email:
+                current["email"] = email
+            current["signedIn"] = rc == 0 and account_signed_in(current)
+            save_registry(reg)
+    if duplicate is not None:
+        # Stop the hub while the account is still registered, so the launcher
+        # can resolve its port and state directory, then forget the account.
+        stop_hub(account_id)
+        with registry_lock():
+            reg = load_registry(create=False) or default_registry()
+            reg["accounts"] = [a for a in reg["accounts"] if a["id"] != account_id]
+            if not reg["accounts"]:
+                reg["accounts"] = [default_primary()]
+            if reg.get("active") == account_id:
+                reg["active"] = reg["accounts"][0]["id"]
+            save_registry(reg)
+        remove_links(account)
+        print(
+            f"agy-account: {email} is already {duplicate.get('id')} "
+            f"({duplicate.get('label') or duplicate.get('id')}); not adding it again",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"Added {account['label']} ({account_id})" + (f" — {email}" if email else ""))
+    return 0
+
+
+def parse_login_args(args: list[str]) -> tuple[str, list[str]]:
+    account_id = ""
+    passthrough: list[str] = []
+    for arg in args:
+        if arg.startswith("-"):
+            passthrough.append(arg)
+        elif not account_id:
+            account_id = arg
+        else:
+            passthrough.append(arg)
+    return account_id, passthrough
+
+
+def cmd_login(args: list[str]) -> int:
+    ensure_wrappers()
+    account_id, passthrough = parse_login_args(args)
+    with registry_lock():
+        reg = load_registry(create=True)
+        account = find_account(reg, account_id) if account_id else active_account(reg)
+        if not account:
+            print(f"agy-account: no account named {account_id}", file=sys.stderr)
+            return 1
+        account_id = account["id"]
+    rc = run_login(account, passthrough)
+    with registry_lock():
+        reg = load_registry(create=False) or default_registry()
+        current = find_account(reg, account_id)
+        if current is not None:
+            email = read_account_email(current)
+            if email:
+                current["email"] = email
+            current["signedIn"] = rc == 0 and account_signed_in(current)
+            save_registry(reg)
+    if rc == 0:
+        email = read_account_email(account)
+        print(f"Signed in {account.get('label') or account_id}" + (f" — {email}" if email else ""))
+    return rc
+
+
+def cmd_list(args: list[str]) -> int:
+    reg = load_registry(create=False) or default_registry()
+    if "--json" in args:
+        print(json.dumps(reg, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Active: {reg.get('active')}")
+    for account in reg.get("accounts", []):
+        mark = "*" if account["id"] == reg.get("active") else " "
+        kind = "primary" if account.get("primary") else "isolated"
+        signed = "signed in" if account_signed_in(account) else "not signed in"
+        email = account.get("email") or read_account_email(account) or "-"
+        print(
+            f"{mark} {account['id']:<16} {account.get('label') or '':<20} {kind:<8} "
+            f"hub:{account.get('hubPort', DEFAULT_HUB_PORT):<5} {signed:<11} {email}"
+        )
+    return 0
+
+
+def cmd_use(args: list[str]) -> int:
+    if not args:
+        print("Usage: agy-account use <id|next>", file=sys.stderr)
+        return 2
+    ensure_wrappers()
+    with registry_lock():
+        reg = load_registry(create=True)
+        target = args[0]
+        if target == "next":
+            ids = [a["id"] for a in reg["accounts"]]
+            current = reg.get("active")
+            target = ids[(ids.index(current) + 1) % len(ids)] if current in ids else ids[0]
+        account = find_account(reg, target)
+        if not account:
+            print(f"agy-account: no account named {target}", file=sys.stderr)
+            return 1
+        reg["active"] = account["id"]
+        save_registry(reg)
+    print(f"Active agy account: {account['id']} ({account.get('label') or account['id']})")
+    return 0
+
+
+def cmd_info(args: list[str]) -> int:
+    account_id = args[0] if args else ""
+    reg = load_registry(create=False)
+    if reg is None:
+        info = default_primary()
+        if account_id and account_id not in (info["id"], "primary"):
+            print(f"agy-account: no account named {account_id}", file=sys.stderr)
+            return 1
+    else:
+        account = find_account(reg, account_id) if account_id else active_account(reg)
+        if not account:
+            print(f"agy-account: no account named {account_id}", file=sys.stderr)
+            return 1
+        info = dict(account)
+    info.setdefault("primary", False)
+    info.setdefault("hubPort", DEFAULT_HUB_PORT)
+    print(json.dumps(info, ensure_ascii=False))
+    return 0
+
+
+def cmd_run(args: list[str]) -> int:
+    reg = load_registry(create=False)
+    if reg is None:
+        binary = real_agy_bin()
+        if not binary:
+            print("agy-account: agy is not installed or not on PATH", file=sys.stderr)
+            return 127
+        os.execvpe(binary, [binary] + args, os.environ.copy())
+    requested = os.environ.get("AGY_ACCOUNT") or reg.get("active")
+    account = find_account(reg, requested)
+    if account is None:
+        print(f"agy-account: no account named {requested}", file=sys.stderr)
+        return 1
+    binary = real_agy_bin()
+    if not binary:
+        print("agy-account: agy is not installed or not on PATH", file=sys.stderr)
+        return 127
+    env = env_for_account(account)
+    os.execvpe(binary, [binary] + args, env)
+
+
+def cmd_exec(args: list[str]) -> int:
+    if len(args) < 2:
+        print("Usage: agy-account exec <id> -- <command> [args...]", file=sys.stderr)
+        return 2
+    account_id = args[0]
+    rest = args[1:]
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    if not rest:
+        print("Usage: agy-account exec <id> -- <command> [args...]", file=sys.stderr)
+        return 2
+    reg = load_registry(create=False) or default_registry()
+    account = find_account(reg, account_id)
+    if account is None and account_id in ("main", "primary") and "main" in {a["id"] for a in reg.get("accounts", [])}:
+        account = find_account(reg, "main")
+    if account is None:
+        print(f"agy-account: no account named {account_id}", file=sys.stderr)
+        return 1
+    env = env_for_account(account)
+    os.execvpe(rest[0], rest, env)
+
+
+def cmd_rename(args: list[str]) -> int:
+    if len(args) < 2:
+        print("Usage: agy-account rename <id> <label>", file=sys.stderr)
+        return 2
+    ensure_wrappers()
+    with registry_lock():
+        reg = load_registry(create=True)
+        account = find_account(reg, args[0])
+        if not account:
+            print(f"agy-account: no account named {args[0]}", file=sys.stderr)
+            return 1
+        account["label"] = " ".join(args[1:]).strip()
+        save_registry(reg)
+    print(f"Renamed {args[0]} to {account['label']}")
+    return 0
+
+
+def stop_hub(account_id: str) -> None:
+    script = REAL_HOME / ".config" / "scripts" / "omarchy-agy-web.sh"
+    if not script.is_file():
+        return
+    try:
+        subprocess.run([str(script), "stop", account_id], capture_output=True, timeout=8)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def cmd_remove(args: list[str]) -> int:
+    targets = [arg for arg in args if not arg.startswith("-")]
+    if not targets:
+        print("Usage: agy-account remove <id>", file=sys.stderr)
+        return 2
+    account_id = targets[0]
+    with registry_lock():
+        reg = load_registry(create=True)
+        account = find_account(reg, account_id)
+        if not account:
+            print(f"agy-account: no account named {account_id}", file=sys.stderr)
+            return 1
+        if account.get("primary"):
+            print("agy-account: the primary account cannot be removed", file=sys.stderr)
+            return 1
+    # Stop the hub while the account still exists in the registry, so the
+    # launcher can resolve its port and state directory.
+    stop_hub(account_id)
+    with registry_lock():
+        reg = load_registry(create=True)
+        account = find_account(reg, account_id)
+        if account:
+            reg["accounts"] = [a for a in reg["accounts"] if a["id"] != account_id]
+            if reg.get("active") == account_id:
+                reg["active"] = reg["accounts"][0]["id"]
+            save_registry(reg)
+    if account:
+        remove_links(account)
+    print(f"Removed {account_id}")
+    return 0
+
+
+def cmd_setup(args: list[str]) -> int:
+    ensure_wrappers()
+    with registry_lock():
+        reg = load_registry(create=True)
+        for account in reg.get("accounts", []):
+            if not account.get("primary"):
+                link_shared(account)
+    primary = active_account(reg)
+    # Keep the primary entry's email filled in when it can be read.
+    if primary.get("primary") and not primary.get("email"):
+        email = read_account_email(primary)
+        if email:
+            with registry_lock():
+                saved = load_registry(create=True)
+                current = find_account(saved, primary["id"])
+                if current is not None and not current.get("email"):
+                    current["email"] = email
+                    primary["email"] = email
+                    save_registry(saved)
+    print(f"agy-account ready: {REGISTRY_PATH}")
+    print(f"Active account: {reg.get('active')}")
+    print(f"Dispatcher: {DISPATCH_DIR / 'agy'}")
+    return 0
+
+
+def usage() -> None:
+    print(
+        "Usage: agy-account <command> [args]\n"
+        "\n"
+        "Commands:\n"
+        "  setup                         create the primary entry and install dispatchers\n"
+        "  list [--json]                 list accounts and the active one\n"
+        "  add <label> [--id ID] [--no-browser]  add and sign in to another account\n"
+        "  login [id] [--no-browser]     sign in again / refresh an account\n"
+        "  use <id|next>                 choose the active account for new agy runs\n"
+        "  rename <id> <label>           change an account's display name\n"
+        "  remove <id>                   remove an added account and its files\n"
+        "  info [id]                     print one account as JSON\n"
+        "  run [agy args...]             run real agy as the active account\n"
+        "  exec <id> -- <command...>     run a command with an account's environment\n"
+    )
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        usage()
+        return 0 if argv else 2
+    command, args = argv[0], argv[1:]
+    handlers = {
+        "setup": cmd_setup,
+        "list": cmd_list,
+        "ls": cmd_list,
+        "add": cmd_add,
+        "login": cmd_login,
+        "reauth": cmd_login,
+        "use": cmd_use,
+        "switch": cmd_use,
+        "rename": cmd_rename,
+        "remove": cmd_remove,
+        "rm": cmd_remove,
+        "info": cmd_info,
+        "run": cmd_run,
+        "exec": cmd_exec,
+    }
+    handler = handlers.get(command)
+    if handler is None:
+        print(f"agy-account: unknown command {command}", file=sys.stderr)
+        usage()
+        return 2
+    try:
+        return handler(args)
+    except KeyboardInterrupt:
+        print("\nagy-account: cancelled", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

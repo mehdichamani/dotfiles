@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Collect usage for every registered Antigravity (agy / Gemini) account.
+
+Runs Omarchy's own agy collector once per account with that account's isolated
+HOME, then writes one aggregated `agy.json` record: the active account's fields
+at the top level (for existing consumers) and every account in `accounts[]`
+(for multi-account panels). Each account's token is only read by `agy` itself
+inside its own HOME; this script never copies or logs tokens.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import pwd
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or (REAL_HOME / ".local" / "state"))
+AGENTS_DIR = STATE_HOME / "omarchy" / "agents"
+ACCOUNTS_DIR = AGENTS_DIR / "accounts"
+REGISTRY_PATH = ACCOUNTS_DIR / "agy.json"
+USAGE_DIR = AGENTS_DIR / "usage"
+USAGE_PATH = USAGE_DIR / "agy.json"
+LOCK_PATH = ACCOUNTS_DIR / ".agy-usage.lock"
+COLLECTOR_TIMEOUT = 45
+DEFAULT_HUB_PORT = 4400
+
+
+def read_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def atomic_write(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load_registry() -> dict | None:
+    data = read_json(REGISTRY_PATH)
+    if not isinstance(data, dict):
+        return None
+    raw = data.get("accounts")
+    if not isinstance(raw, list):
+        return None
+    accounts = [a for a in raw if isinstance(a, dict) and isinstance(a.get("id"), str) and a["id"]]
+    if not accounts:
+        return None
+    active = data.get("active")
+    if active not in {a["id"] for a in accounts}:
+        active = accounts[0]["id"]
+    for index, account in enumerate(accounts):
+        account.setdefault("label", account["id"])
+        account.setdefault("home", "" if account.get("primary") else str(ACCOUNTS_DIR / "agy" / account["id"]))
+        account.setdefault("primary", False)
+        if not isinstance(account.get("hubPort"), int):
+            account["hubPort"] = DEFAULT_HUB_PORT + index
+    return {"active": active, "accounts": accounts}
+
+
+def account_home(account: dict) -> Path:
+    if account.get("primary"):
+        return REAL_HOME
+    home = account.get("home")
+    if isinstance(home, str) and home:
+        return Path(home).expanduser()
+    return ACCOUNTS_DIR / "agy" / str(account["id"])
+
+
+def token_email(account: dict) -> str:
+    home = account_home(account)
+    data = read_json(home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token")
+    if not isinstance(data, dict):
+        return ""
+    email = data.get("id_token_email") or data.get("email")
+    return email.strip() if isinstance(email, str) else ""
+
+
+def find_collector() -> str:
+    for candidate in (
+        Path("/usr/bin/omarchy-agent-usage-agy"),
+        Path("/usr/share/omarchy/bin/omarchy-agent-usage-agy"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    found = shutil.which("omarchy-agent-usage-agy")
+    return found or ""
+
+
+def real_agy_dir() -> str:
+    """Return the directory of the real agy binary, never our dispatcher."""
+    # Prefer mise's installed tool over its shim or a system copy; see
+    # agy-account's real_agy_bin for why.
+    for candidate in (
+        REAL_HOME / ".local" / "share" / "mise" / "installs" / "agy" / "latest" / "agy",
+        Path("/usr/bin/agy"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate.parent)
+    dispatch_dir = STATE_HOME / "omarchy" / "agent-accounts" / "bin"
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry:
+            continue
+        candidate = Path(entry) / "agy"
+        try:
+            if candidate.parent == dispatch_dir:
+                continue
+            if not candidate.is_file() or not os.access(candidate, os.X_OK):
+                continue
+        except OSError:
+            continue
+        if "/mise/shims" in str(candidate):
+            continue
+        return entry
+    return ""
+
+
+def collector_env(account: dict, fake_bin: str | None) -> dict[str, str]:
+    env = os.environ.copy()
+    env["OMARCHY_PATH"] = env.get("OMARCHY_PATH") or "/usr/share/omarchy"
+    env.pop("AGY_ACCOUNT", None)
+    agy_dir = real_agy_dir()
+    parts = []
+    if fake_bin:
+        parts.append(fake_bin)
+    if agy_dir:
+        parts.append(agy_dir)
+    parts.append(env.get("PATH", ""))
+    env["PATH"] = os.pathsep.join(part for part in parts if part)
+    if account.get("primary"):
+        env["HOME"] = str(REAL_HOME)
+        env.pop("AGY_CLI_FORCE_FILE_TOKEN_STORAGE", None)
+    else:
+        home = account_home(account)
+        env["HOME"] = str(home)
+        env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+        for name in (
+            "AGY_DIR", "GEMINI_HOME", "GEMINI_DIR", "ANTIGRAVITY_GEMINI_DIR",
+            "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+        ):
+            env.pop(name, None)
+    return env
+
+
+def run_collector(account: dict, flags: list[str]) -> dict | None:
+    collector = find_collector()
+    if not collector:
+        return None
+    fake_dir = None
+    try:
+        if not account.get("primary"):
+            # The system collector prefers the desktop keyring over the file
+            # token. Hide secret-tool so it falls back to this account's file.
+            fake_dir = tempfile.mkdtemp(prefix="agy-collect-")
+            fake = Path(fake_dir) / "secret-tool"
+            fake.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            os.chmod(fake, 0o755)
+        env = collector_env(account, fake_dir)
+        proc = subprocess.run(
+            [collector] + flags,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=COLLECTOR_TIMEOUT,
+        )
+        if proc.returncode != 0:
+            return None
+        data = json.loads(proc.stdout) if proc.stdout.strip() else None
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    finally:
+        if fake_dir:
+            shutil.rmtree(fake_dir, ignore_errors=True)
+
+
+def previous_accounts(previous: dict | None, accounts: list[dict]) -> dict[str, dict]:
+    if not isinstance(previous, dict):
+        return {}
+    result: dict[str, dict] = {}
+    raw = previous.get("accounts")
+    if isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                result[item["id"]] = item
+    elif previous.get("id") == "agy" and previous.get("limits"):
+        primary = next((a for a in accounts if a.get("primary")), accounts[0])
+        result[primary["id"]] = previous
+    return result
+
+
+def merge_record(rec: dict | None, account: dict, prev: dict | None) -> dict:
+    if isinstance(rec, dict):
+        result = dict(rec)
+    elif isinstance(prev, dict):
+        result = dict(prev)
+        result["limitsStale"] = True
+    else:
+        result = {
+            "id": "agy",
+            "name": "Gemini",
+            "ready": False,
+            "limits": [],
+            "limitsStale": True,
+            "limitsFetchedAt": 0,
+            "usageStatusText": "",
+            "authHelpText": "Run `agy` to sign in.",
+        }
+    if not result.get("limits") and isinstance(prev, dict) and prev.get("limits"):
+        result["limits"] = prev.get("limits") or []
+        result["limitsFetchedAt"] = prev.get("limitsFetchedAt") or 0
+        result["limitsStale"] = True
+        if not result.get("tierLabel"):
+            result["tierLabel"] = prev.get("tierLabel") or ""
+    email = str(result.get("accountName") or "").strip()
+    if not email:
+        email = token_email(account) or str(account.get("email") or "").strip()
+        if not email and isinstance(prev, dict):
+            email = str(prev.get("accountName") or prev.get("email") or "").strip()
+    result["accountName"] = email
+    result["id"] = str(account["id"])
+    result["label"] = str(account.get("label") or account["id"])
+    result["email"] = email
+    result["active"] = account["id"] == account.get("_registry_active")
+    result["primary"] = bool(account.get("primary"))
+    # Fields the built-in agents panel reads from each account line, plus the
+    # same values under the names Agents Helper already uses.
+    try:
+        fetched = int(result.get("limitsFetchedAt") or 0)
+    except (TypeError, ValueError):
+        fetched = 0
+    if fetched < 0:
+        fetched = 0
+    stale = result.get("limitsStale") is True
+    if fetched > 0 and int(time.time() * 1000) - fetched > 30 * 60 * 1000:
+        stale = True
+    result["limitsFetchedAt"] = fetched
+    result["limitsStale"] = stale
+    result["fetchedAt"] = fetched
+    result["stale"] = stale
+    result["plan"] = str(result.get("tierLabel") or "")
+    return result
+
+
+def collect(flags: list[str]) -> int:
+    registry = load_registry()
+    if registry is None:
+        return 0
+    collector = find_collector()
+    if not collector:
+        print("agy-usage-collect: omarchy-agent-usage-agy not found", file=sys.stderr)
+        return 1
+    ACCOUNTS_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_PATH, "a+", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = read_json(USAGE_PATH)
+        prev_map = previous_accounts(previous, registry["accounts"])
+        active_id = registry["active"]
+        account_records: list[dict] = []
+        for account in registry["accounts"]:
+            account["_registry_active"] = active_id
+            raw = run_collector(account, flags)
+            merged = merge_record(raw, account, prev_map.get(account["id"]))
+            account_records.append(merged)
+        active_record = next((r for r in account_records if r.get("active")), account_records[0])
+        aggregate = dict(active_record)
+        for key in ("label", "email", "active", "primary"):
+            aggregate.pop(key, None)
+        aggregate["id"] = "agy"
+        aggregate["name"] = "Gemini"
+        aggregate["activeAccount"] = active_id
+        aggregate["accounts"] = account_records
+        atomic_write(USAGE_PATH, aggregate)
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    flags = [a for a in argv if a in ("--force", "--limits-only")]
+    return collect(flags)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

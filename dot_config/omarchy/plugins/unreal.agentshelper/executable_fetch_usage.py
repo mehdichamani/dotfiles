@@ -33,7 +33,7 @@ COPILOT_QUOTA_TTL = 120
 COPILOT_QUOTA_TIMEOUT = 4.0
 
 REFRESH_AFTER = 120  # seconds before limits are re-fetched
-UPDATE_TIMEOUT = 30
+UPDATE_TIMEOUT = 90
 MAX_RECORD_BYTES = 512 * 1024
 MAX_LIMITS = 12
 MAX_TEXT = 120
@@ -170,6 +170,23 @@ def tracked_ids(records):
     return sorted(ids)
 
 
+def registry_account_ids(agent_id):
+    path = STATE_HOME / "omarchy" / "agents" / "accounts" / f"{agent_id}.json"
+    try:
+        if path.stat().st_size > MAX_RECORD_BYTES:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("accounts"), list):
+        return None
+    ids = []
+    for account in data["accounts"]:
+        if isinstance(account, dict) and isinstance(account.get("id"), str) and account["id"]:
+            ids.append(account["id"])
+    return ids or None
+
+
 def needs_refresh(records, ids, now_ms):
     latest = 0
     for agent_id in ids:
@@ -178,6 +195,31 @@ def needs_refresh(records, ids, now_ms):
             return True
         fetched = finite_number(record.get("limitsFetchedAt"), 0)
         latest = max(latest, fetched)
+        accounts = record.get("accounts")
+        if agent_id == "agy":
+            registered = registry_account_ids("agy")
+            if registered is not None:
+                recorded = []
+                if isinstance(accounts, list):
+                    recorded = [
+                        account.get("id")
+                        for account in accounts
+                        if isinstance(account, dict)
+                        and isinstance(account.get("id"), str)
+                        and account.get("id")
+                    ]
+                elif isinstance(record.get("activeAccount"), str) and record.get("activeAccount"):
+                    recorded = [record["activeAccount"]]
+                if set(registered) != set(recorded):
+                    return True
+        if not isinstance(accounts, list):
+            continue
+        for account in accounts:
+            if not isinstance(account, dict) or not account.get("limits"):
+                continue
+            account_fetched = finite_number(account.get("limitsFetchedAt"), finite_number(account.get("fetchedAt"), 0))
+            if account_fetched <= 0 or (now_ms - account_fetched) > REFRESH_AFTER * 1000:
+                return True
     return latest <= 0 or (now_ms - latest) > REFRESH_AFTER * 1000
 
 
@@ -203,7 +245,11 @@ def kill_group(proc):
 
 
 def run_update(ids, force):
-    updater = shutil.which("omarchy-agent-usage-update") or "/usr/share/omarchy/bin/omarchy-agent-usage-update"
+    custom = Path.home() / ".local" / "state" / "omarchy" / "agent-accounts" / "bin" / "omarchy-agent-usage-update"
+    if custom.is_file() and os.access(custom, os.X_OK):
+        updater = str(custom)
+    else:
+        updater = shutil.which("omarchy-agent-usage-update") or "/usr/share/omarchy/bin/omarchy-agent-usage-update"
     if not Path(updater).exists():
         return
     env = os.environ.copy()
@@ -367,38 +413,80 @@ def copilot_quota_windows(now, force=False):
     return windows, now_ms, tier
 
 
+def normalize_windows(raw_limits, now):
+    if not isinstance(raw_limits, list):
+        raw_limits = []
+    windows = []
+    for entry in raw_limits[:MAX_LIMITS]:
+        if not isinstance(entry, dict):
+            continue
+        used = finite_number(entry.get("percent"), -1.0)
+        if used < 0:
+            continue
+        used = min(1.0, max(0.0, used))
+        reset_raw = entry.get("resetsAt") if isinstance(entry.get("resetsAt"), str) else ""
+        reset_dt = parse_reset(reset_raw)
+        if reset_dt is not None and reset_dt <= now:
+            used = 0.0
+            reset_out = ""
+        else:
+            reset_out = reset_raw.strip() if reset_dt is not None else ""
+        span_ms = span_ms_for(entry)
+        windows.append({
+            "title": display_title(entry, span_ms),
+            "label": sanitize(entry.get("label") or ""),
+            "usedPercent": round(used * 100.0, 2),
+            "remainingPercent": round((1.0 - used) * 100.0, 2),
+            "resetAt": reset_out,
+            "spanMs": span_ms,
+        })
+    return windows
+
+
 def normalize(records, now, force=False):
     now_ms = int(now.timestamp() * 1000)
     agents = []
     for agent_id in sorted(records):
         record = records[agent_id]
-        raw_limits = record.get("limits")
-        if not isinstance(raw_limits, list):
-            raw_limits = []
-        windows = []
-        for entry in raw_limits[:MAX_LIMITS]:
-            if not isinstance(entry, dict):
-                continue
-            used = finite_number(entry.get("percent"), -1.0)
-            if used < 0:
-                continue
-            used = min(1.0, max(0.0, used))
-            reset_raw = entry.get("resetsAt") if isinstance(entry.get("resetsAt"), str) else ""
-            reset_dt = parse_reset(reset_raw)
-            if reset_dt is not None and reset_dt <= now:
-                used = 0.0
-                reset_out = ""
-            else:
-                reset_out = reset_raw.strip() if reset_dt is not None else ""
-            span_ms = span_ms_for(entry)
-            windows.append({
-                "title": display_title(entry, span_ms),
-                "label": sanitize(entry.get("label") or ""),
-                "usedPercent": round(used * 100.0, 2),
-                "remainingPercent": round((1.0 - used) * 100.0, 2),
-                "resetAt": reset_out,
-                "spanMs": span_ms,
-            })
+        record_name = sanitize(record.get("name") or agent_id, 60)
+        account_records = record.get("accounts")
+        valid_accounts = [
+            a for a in (account_records if isinstance(account_records, list) else [])
+            if isinstance(a, dict) and a.get("id")
+        ]
+        if agent_id == "agy" and len(valid_accounts) >= 2:
+            for account in valid_accounts:
+                account_id = re.sub(r"[^A-Za-z0-9_-]", "", sanitize(account.get("id") or "", 48))
+                if not account_id:
+                    continue
+                windows = normalize_windows(account.get("limits"), now)
+                limits_fetched = max(
+                    0.0,
+                    finite_number(account.get("limitsFetchedAt"), finite_number(account.get("fetchedAt"), 0)),
+                )
+                stale = account.get("limitsStale") is True or account.get("stale") is True
+                if limits_fetched > 0 and now_ms - limits_fetched > 30 * 60 * 1000:
+                    stale = True
+                agents.append({
+                    "id": f"{agent_id}:{account_id}",
+                    "agentId": agent_id,
+                    "accountId": account_id,
+                    "accountLabel": sanitize(account.get("label") or account_id, 40),
+                    "active": account.get("active") is True,
+                    "primary": account.get("primary") is True,
+                    "name": record_name,
+                    "tier": "",
+                    "account": sanitize(account.get("email") or account.get("accountName") or "", 64),
+                    "note": sanitize(account.get("usageStatusText") or account.get("authHelpText") or "", 160),
+                    "stale": stale,
+                    "fetchedAt": int(limits_fetched),
+                    "todayPrompts": int(max(0, finite_number(account.get("todayPrompts"), 0))),
+                    "todayTokens": int(max(0, finite_number(account.get("todayTotalTokens"), 0))),
+                    "windows": windows,
+                })
+            continue
+
+        windows = normalize_windows(record.get("limits"), now)
         extra_fetched = 0
         extra_tier = ""
         if agent_id == "copilot":
@@ -425,10 +513,15 @@ def normalize(records, now, force=False):
             tier = ""
         agents.append({
             "id": agent_id,
-            "name": sanitize(record.get("name") or agent_id, 60),
+            "agentId": agent_id,
+            "accountId": "",
+            "accountLabel": "",
+            "active": False,
+            "primary": False,
+            "name": record_name,
             "tier": tier,
             "account": sanitize(record.get("accountName") or "", 64),
-            "note": sanitize(record.get("usageStatusText") or "", 160),
+            "note": sanitize(record.get("usageStatusText") or record.get("authHelpText") or "", 160),
             "stale": stale,
             "fetchedAt": int(limits_fetched),
             "todayPrompts": int(max(0, finite_number(record.get("todayPrompts"), 0))),

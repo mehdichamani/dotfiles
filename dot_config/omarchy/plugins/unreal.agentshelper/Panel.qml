@@ -44,6 +44,10 @@ Panel {
     return String(value === undefined || value === null ? "" : value).replace(/[<>]/g, "").trim()
   }
 
+  function shellQuote(value) {
+    return "'" + String(value).replace(/'/g, "'\\''") + "'"
+  }
+
   function fmtPct(value) {
     var n = Number(value)
     if (!isFinite(n)) return "0"
@@ -151,7 +155,9 @@ Panel {
         var parsed = root.computeWindow(rawWindows[j])
         if (parsed) wins.push(parsed)
       }
-      var agentId = root.plain(agent.id)
+      var rowId = root.plain(agent.id)
+      var agentId = root.plain(agent.agentId) || rowId.split(":")[0]
+      var accountId = root.plain(agent.accountId).replace(/[^A-Za-z0-9_-]/g, "")
       var todayTokens = Number(agent.todayTokens) || 0
       var todayPrompts = Number(agent.todayPrompts) || 0
       wins.sort(function(a, b) {
@@ -159,7 +165,13 @@ Panel {
         return (b.spanMs || 0) - (a.spanMs || 0)
       })
       rows.push({
-        id: agentId,
+        id: rowId || agentId,
+        agentId: agentId,
+        accountId: accountId,
+        accountLabel: root.plain(agent.accountLabel),
+        active: agent.active === true,
+        primary: agent.primary === true,
+        order: i,
         name: root.plain(agent.name) || agentId,
         tier: root.plain(agent.tier),
         account: root.plain(agent.account),
@@ -174,20 +186,28 @@ Panel {
       })
     }
     rows.sort(function(a, b) {
-      var ai = root.agentOrder.indexOf(a.id)
-      var bi = root.agentOrder.indexOf(b.id)
+      var ai = root.agentOrder.indexOf(a.agentId)
+      var bi = root.agentOrder.indexOf(b.agentId)
       if (ai !== -1 || bi !== -1) {
         if (ai === -1) return 1
         if (bi === -1) return -1
-        return ai - bi
+        if (ai !== bi) return ai - bi
+        return a.order - b.order
       }
-      return b.risk - a.risk
+      if (b.risk !== a.risk) return b.risk - a.risk
+      return a.order - b.order
     })
     return rows
   }
 
   readonly property var agentOrder: ["opencode", "agy", "copilot", "codex", "devin", "grok"]
   readonly property var rows: computeRows()
+
+  function displayName(row) {
+    var name = row ? String(row.name || "") : ""
+    var label = row ? String(row.accountLabel || "") : ""
+    return label !== "" ? name + " · " + label : name
+  }
 
   function paceColor(pace) {
     if (pace === "low") return root.urgent
@@ -213,13 +233,13 @@ Panel {
       var row = root.rows[i]
       var w = row.top
       if (!w) {
-        var line = row.name + " · " + (row.todayTokens > 0
+        var line = root.displayName(row) + " · " + (row.todayTokens > 0
           ? strings.t("today").arg(root.fmtTokens(row.todayTokens))
           : (row.note !== "" ? row.note : strings.t("noQuota")))
         lines.push(line)
         continue
       }
-      var line = row.name + " · " + root.titleText(w.title) + ": " + strings.t("remaining").arg(root.fmtPct(w.remaining))
+      var line = root.displayName(row) + " · " + root.titleText(w.title) + ": " + strings.t("remaining").arg(root.fmtPct(w.remaining))
       if (w.resetMs > 0) line += " · " + strings.t("resetsIn").arg(root.fmtDuration(w.resetMs))
       lines.push(line)
     }
@@ -227,7 +247,7 @@ Panel {
   }
 
   function windowTooltip(row, w) {
-    var lines = [row.name + " · " + root.titleText(w.title)]
+    var lines = [root.displayName(row) + " · " + root.titleText(w.title)]
     if (root.amountText(w) !== "") lines.push(strings.t("window.usageLine").arg(root.amountText(w)))
     lines.push(strings.t("window.remainingLine").arg(root.fmtPct(w.remaining)))
     lines.push(strings.t("window.usedLine").arg(root.fmtPct(w.used)))
@@ -266,28 +286,64 @@ Panel {
   })
 
   function commandFor(row) {
-    var id = row && row.id ? String(row.id) : ""
+    var id = row && row.agentId ? String(row.agentId) : ""
     return root.harnesses[id] || ""
   }
 
   function browserScriptFor(row) {
-    var id = row && row.id ? String(row.id) : ""
+    var id = row && row.agentId ? String(row.agentId) : ""
     return root.browserScripts[id] || ""
   }
 
-  function openAgent(row) {
+  function commandLineFor(row) {
     var command = root.commandFor(row)
-    if (command === "") return
-    Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", command])
+    if (command === "") return ""
+    var accountId = row && row.accountId ? String(row.accountId) : ""
+    if (row && row.agentId === "agy" && accountId !== "") {
+      return root.shellQuote("env") + " AGY_ACCOUNT=" + accountId + " "
+        + root.shellQuote(root.scriptsDir + "agy-account") + " run"
+    }
+    return root.shellQuote(command)
+  }
+
+  function proxiedCommand(inner) {
+    // withproxy prefers proxy variables already in the environment. Clear them
+    // first so it always reads the current ~/.config/proxy_state file.
+    return root.shellQuote("env")
+      + " -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY "
+      + root.shellQuote(root.scriptsDir + "withproxy") + " " + inner
+  }
+
+  function openAgent(row) {
+    var inner = root.commandLineFor(row)
+    if (inner === "") return
+    Quickshell.execDetached([
+      "omarchy-launch-floating-terminal-with-presentation",
+      root.proxiedCommand(inner)
+    ])
     root.close()
   }
 
   function openAgentBrowser(row, restart) {
     var script = root.browserScriptFor(row)
     if (script === "") return
+    var accountId = row && row.accountId ? String(row.accountId) : ""
     var args = [root.scriptsDir + script]
     if (restart) args.push("restart")
+    if (accountId !== "") {
+      if (!restart) args.push("open")
+      args.push(accountId)
+    }
     Quickshell.execDetached(args)
+    root.close()
+  }
+
+  function addAccount() {
+    var inner = root.shellQuote(root.scriptsDir + "agy-account") + " add"
+    Quickshell.execDetached([
+      "omarchy-launch-floating-terminal-with-presentation",
+      root.proxiedCommand(inner)
+    ])
     root.close()
   }
 
@@ -603,6 +659,14 @@ Panel {
             }
 
             PanelActionButton {
+              iconText: "󰐕"
+              tooltipText: strings.t("addAccount")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: root.addAccount()
+            }
+
+            PanelActionButton {
               iconText: "󰑐"
               tooltipText: strings.t("refresh")
               foreground: root.foreground
@@ -709,6 +773,26 @@ Panel {
                     elide: Text.ElideRight
                   }
                   Rectangle {
+                    visible: card.row.accountLabel !== ""
+                    Layout.alignment: Qt.AlignVCenter
+                    implicitWidth: accountLabelText.implicitWidth + Style.space(6)
+                    implicitHeight: accountLabelText.implicitHeight + Style.space(2)
+                    radius: Style.cornerRadius
+                    color: card.row.active
+                      ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.16)
+                      : root.faint
+
+                    Text {
+                      id: accountLabelText
+                      anchors.centerIn: parent
+                      textFormat: Text.PlainText
+                      text: card.row.accountLabel
+                      color: card.row.active ? root.accent : root.dim
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+                  Rectangle {
                     visible: card.row.tier !== ""
                     Layout.alignment: Qt.AlignVCenter
                     implicitWidth: tierText.implicitWidth + Style.space(6)
@@ -740,7 +824,7 @@ Panel {
                   BrowserActionButton {
                     visible: root.browserScriptFor(card.row) !== ""
                     Layout.alignment: Qt.AlignVCenter
-                    tooltipText: strings.t("browserAction").arg(card.row.name)
+                    tooltipText: strings.t("browserAction").arg(root.displayName(card.row))
                     foreground: root.foreground
                     fontFamily: root.fontFamily
                     onOpenRequested: root.openAgentBrowser(card.row, false)
@@ -750,12 +834,23 @@ Panel {
                     visible: root.commandFor(card.row) !== ""
                     Layout.alignment: Qt.AlignVCenter
                     iconText: "󰞷"
-                    tooltipText: strings.t("openAgent").arg(card.row.name)
+                    tooltipText: strings.t("openAgent").arg(root.displayName(card.row))
                     foreground: root.foreground
                     fontFamily: root.fontFamily
                     size: Style.space(20)
                     onClicked: root.openAgent(card.row)
                   }
+                }
+
+                Text {
+                  Layout.fillWidth: true
+                  visible: card.row.account !== ""
+                  textFormat: Text.PlainText
+                  text: card.row.account
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
                 }
 
                 Repeater {

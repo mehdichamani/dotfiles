@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Run Omarchy's usage updater, then collect all agy accounts into agy.json.
+
+Installed as a dispatcher in ~/.local/state/omarchy/agent-accounts/bin so both
+the built-in agents panel and Agents Helper keep the multi-account agy record
+instead of the system collector overwriting it with the primary account only.
+"""
+
+from __future__ import annotations
+
+import os
+import pwd
+import subprocess
+import sys
+from pathlib import Path
+
+REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or (REAL_HOME / ".local" / "state"))
+REGISTRY_PATH = STATE_HOME / "omarchy" / "agents" / "accounts" / "agy.json"
+COLLECTOR_SCRIPT = REAL_HOME / ".config" / "scripts" / "agy-usage-collect"
+
+
+def real_updater() -> str:
+    for candidate in (
+        Path("/usr/bin/omarchy-agent-usage-update"),
+        Path("/usr/share/omarchy/bin/omarchy-agent-usage-update"),
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return ""
+
+
+def has_registry() -> bool:
+    try:
+        import json
+
+        data = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+        return isinstance(data, dict) and isinstance(data.get("accounts"), list) and len(data["accounts"]) > 0
+    except (OSError, ValueError):
+        return False
+
+
+def main(argv: list[str]) -> int:
+    if not has_registry() or not COLLECTOR_SCRIPT.is_file():
+        updater = real_updater()
+        if not updater:
+            print("agy-usage-update: omarchy-agent-usage-update not found", file=sys.stderr)
+            return 1
+        os.execv(updater, [updater] + argv)
+
+    passthrough: list[str] = []
+    only: list[str] = []
+    excluded_agy = False
+    force = False
+    limits_only = False
+    iterator = iter(argv)
+    for arg in iterator:
+        if arg == "--force":
+            force = True
+            passthrough.append(arg)
+        elif arg == "--limits-only":
+            limits_only = True
+            passthrough.append(arg)
+        elif arg == "--except":
+            try:
+                value = next(iterator)
+            except StopIteration:
+                print("agy-usage-update: --except needs an agent", file=sys.stderr)
+                return 1
+            passthrough.extend(["--except", value])
+            if value == "agy":
+                excluded_agy = True
+        else:
+            only.append(arg)
+
+    wanted_agy = (not excluded_agy) and (not only or "agy" in only)
+    only_others = [agent for agent in only if agent != "agy"]
+    run_real = bool(only_others) if only else True
+    status = 0
+    updater = real_updater()
+    if run_real:
+        if not updater:
+            print("agy-usage-update: omarchy-agent-usage-update not found", file=sys.stderr)
+            return 1
+        real_args = list(passthrough)
+        if not only and not excluded_agy:
+            real_args.extend(["--except", "agy"])
+        real_args.extend(only_others)
+        try:
+            proc = subprocess.run([updater] + real_args)
+            status = proc.returncode
+        except OSError as exc:
+            print(f"agy-usage-update: could not run updater: {exc}", file=sys.stderr)
+            status = 1
+
+    if wanted_agy:
+        flags = []
+        if force:
+            flags.append("--force")
+        if limits_only:
+            flags.append("--limits-only")
+        try:
+            proc = subprocess.run([str(COLLECTOR_SCRIPT)] + flags)
+            if proc.returncode != 0 and status == 0:
+                status = proc.returncode
+        except OSError as exc:
+            print(f"agy-usage-update: could not collect agy usage: {exc}", file=sys.stderr)
+            if status == 0:
+                status = 1
+    return status
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

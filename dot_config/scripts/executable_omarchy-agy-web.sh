@@ -1,33 +1,26 @@
 #!/usr/bin/env bash
 # Desktop launcher for Antigravity Web: ensure the local `agy --hub` server is
-# running (or restart it) and open its signed-in web UI URL.
+# running (or restart it) and open its signed-in web UI URL. Each account has
+# its own isolated HOME, hub port and state directory, so several hubs can run
+# side by side as different Gemini accounts.
 set -euo pipefail
 umask 077
 
 action="${1:-open}"
+account="${2:-}"
+NOTIFY_TITLE="Antigravity"
 case "$action" in
-  open|restart) ;;
+  open|restart|stop) ;;
   *)
-    echo "Usage: ${0##*/} [open|restart]" >&2
+    echo "Usage: ${0##*/} [open|restart|stop] [account-id]" >&2
     exit 2
     ;;
 esac
 
-PORT="${AGY_HUB_PORT:-4400}"
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/agy-web"
-PID_FILE="$STATE_DIR/hub.pid"
-LOG_FILE="$STATE_DIR/hub.log"
-URL_FILE="$STATE_DIR/hub.url"
-URL_RE="http://(localhost|127\\.0\\.0\\.1):${PORT}/#[^[:space:]]+"
-
-mkdir -p "$STATE_DIR"
-chmod 700 "$STATE_DIR" 2>/dev/null || true
-cd "$HOME"
-
 notify() {
   local urgency="$1" message="$2"
   if command -v notify-send >/dev/null 2>&1; then
-    notify-send -a "Antigravity" -u "$urgency" "Antigravity" "$message" >/dev/null 2>&1 || true
+    notify-send -a "Antigravity" -u "$urgency" "$NOTIFY_TITLE" "$message" >/dev/null 2>&1 || true
   fi
 }
 
@@ -37,21 +30,65 @@ fail() {
   exit 1
 }
 
-agy_bin() {
-  local candidate
-  candidate="$(command -v agy 2>/dev/null || true)"
-  if [ -n "$candidate" ]; then
-    printf '%s\n' "$candidate"
-    return 0
+account_tool="${XDG_CONFIG_HOME:-$HOME/.config}/scripts/agy-account"
+if [[ -x $account_tool ]]; then
+  if [[ -n $account ]]; then
+    info="$("$account_tool" info "$account" 2>/dev/null)" || fail "Unknown Antigravity account: $account"
+  else
+    info="$("$account_tool" info 2>/dev/null || true)"
+    [[ -n $info ]] || info='{"id":"main","label":"","primary":true,"hubPort":4400}'
   fi
+else
+  if [[ -n $account && $account != "main" && $account != "primary" ]]; then
+    fail "Account management is not installed"
+  fi
+  info='{"id":"main","label":"","primary":true,"hubPort":4400}'
+fi
+
+ACCOUNT_ID="$(jq -r '.id // "main"' <<<"$info")"
+ACCOUNT_LABEL="$(jq -r '.label // ""' <<<"$info")"
+PRIMARY="$(jq -r '.primary // false' <<<"$info")"
+HUB_PORT="$(jq -r '.hubPort // 4400' <<<"$info")"
+PORT="${AGY_HUB_PORT:-$HUB_PORT}"
+[[ -n $ACCOUNT_LABEL ]] && NOTIFY_TITLE="Antigravity · $ACCOUNT_LABEL"
+
+STATE_ROOT="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/agy-web"
+if [[ $PRIMARY == "true" ]]; then
+  STATE_DIR="$STATE_ROOT"
+else
+  STATE_DIR="$STATE_ROOT/$ACCOUNT_ID"
+fi
+PID_FILE="$STATE_DIR/hub.pid"
+LOG_FILE="$STATE_DIR/hub.log"
+URL_FILE="$STATE_DIR/hub.url"
+URL_RE="http://(localhost|127\\.0\\.0\\.1):${PORT}/#[^[:space:]]+"
+
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR" 2>/dev/null || true
+cd "$HOME"
+
+agy_bin() {
+  # Prefer mise's installed binary over its shim or a system copy, so added
+  # accounts launched with another HOME run the same CLI version.
+  local candidate
   for candidate in \
-    "$HOME/.local/share/mise/shims/agy" \
-    "$HOME/.local/share/mise/installs/agy/latest/agy"; do
-    if [ -x "$candidate" ]; then
+    "$HOME/.local/share/mise/installs/agy/latest/agy" \
+    "/usr/bin/agy"; do
+    if [[ -x $candidate ]]; then
       printf '%s\n' "$candidate"
       return 0
     fi
   done
+  while IFS= read -r candidate; do
+    [[ -n $candidate ]] || continue
+    case "$candidate" in
+      */omarchy/agent-accounts/bin/*|*/mise/shims/*|*/mise/installs/*) continue ;;
+    esac
+    if [[ -x $candidate ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done < <(type -aP agy 2>/dev/null || true)
   return 1
 }
 
@@ -180,7 +217,13 @@ start_hub() {
   fi
   rm -f "$URL_FILE"
   : > "$LOG_FILE"
-  if command -v setsid >/dev/null 2>&1; then
+  if [ -x "$account_tool" ]; then
+    if command -v setsid >/dev/null 2>&1; then
+      setsid "$account_tool" exec "$ACCOUNT_ID" -- "$bin" --hub --hub-port "$PORT" >"$LOG_FILE" 2>&1 </dev/null &
+    else
+      nohup "$account_tool" exec "$ACCOUNT_ID" -- "$bin" --hub --hub-port "$PORT" >"$LOG_FILE" 2>&1 </dev/null &
+    fi
+  elif command -v setsid >/dev/null 2>&1; then
     setsid "$bin" --hub --hub-port "$PORT" >"$LOG_FILE" 2>&1 </dev/null &
   else
     nohup "$bin" --hub --hub-port "$PORT" >"$LOG_FILE" 2>&1 </dev/null &
@@ -207,6 +250,9 @@ start_hub() {
 }
 
 case "$action" in
+  stop)
+    stop_hub
+    ;;
   restart)
     stop_hub
     start_hub
