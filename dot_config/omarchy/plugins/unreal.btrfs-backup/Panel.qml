@@ -66,7 +66,11 @@ Panel {
   }
 
   function triggerRemount() {
-    var uuid = (root.backupData && root.backupData.backup_disk_uuid) ? root.backupData.backup_disk_uuid : "33a3cf69-9264-4d71-8d96-16dc1a72b39a"
+    var uuid = (root.backupData && root.backupData.backup_disk_uuid) ? root.backupData.backup_disk_uuid : ""
+    if (!uuid) {
+      runCmd("notify-send -a 'Btrfs Backup' -u normal -i dialog-warning 'Backup UUID Unavailable' 'Refresh backup status first (UUID comes from btrfs-backup.sh --status).'")
+      return
+    }
     runCmd("sh -c 'DEV=$(blkid -U \"" + uuid + "\" 2>/dev/null); if [ -n \"$DEV\" ]; then sudo mount -a 2>/dev/null || udisksctl mount -b \"$DEV\" 2>/dev/null; notify-send -a \"Btrfs Backup\" -u normal -i drive-harddisk \"Drive Remounted\" \"Backup SSD partition re-attached.\"; else notify-send -a \"Btrfs Backup\" -u normal -i dialog-warning \"Drive Not Found\" \"External backup SSD is not plugged in.\"; fi'")
   }
 
@@ -87,7 +91,11 @@ Panel {
   }
 
   function openRepositoryFolder() {
-    var uuid = (root.backupData && root.backupData.backup_disk_uuid) ? root.backupData.backup_disk_uuid : "33a3cf69-9264-4d71-8d96-16dc1a72b39a"
+    var uuid = (root.backupData && root.backupData.backup_disk_uuid) ? root.backupData.backup_disk_uuid : ""
+    if (!uuid) {
+      runCmd("notify-send -a 'Btrfs Backup' -u normal -i dialog-warning 'Backup UUID Unavailable' 'Refresh backup status first (UUID comes from btrfs-backup.sh --status).'")
+      return
+    }
     runCmd("sh -c 'DEV=$(blkid -U \"" + uuid + "\" 2>/dev/null); if [ -n \"$DEV\" ]; then TARGET=$(findmnt -rn -t btrfs -S \"$DEV\" -o TARGET 2>/dev/null | head -n 1); if [ -z \"$TARGET\" ]; then udisksctl mount -b \"$DEV\" >/dev/null 2>&1; TARGET=$(findmnt -rn -t btrfs -S \"$DEV\" -o TARGET 2>/dev/null | head -n 1); fi; if [ -n \"$TARGET\" ]; then xdg-open \"$TARGET\"; fi; fi'")
   }
 

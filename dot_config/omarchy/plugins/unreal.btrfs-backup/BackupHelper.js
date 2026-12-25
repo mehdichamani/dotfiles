@@ -9,7 +9,7 @@ function parseStatusOutput(rawJson) {
     cycle_day: 0,
     cycle_id: "none",
     total_snapshots: 0,
-    backup_disk_uuid: "33a3cf69-9264-4d71-8d96-16dc1a72b39a",
+    backup_disk_uuid: "",
     backup_disk_connected: false,
     backup_disk_mounted: false,
     mount_point: "",

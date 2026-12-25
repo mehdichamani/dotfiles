@@ -891,13 +891,23 @@ IOSchedulingClass=idle
 WantedBy=multi-user.target
 EOF
 
-    log_info "Writing ${timer_path} (Scheduled: Daily at 02:00)..."
+    local schedule="*-*-* 22:00:00"
+    if [[ -f "${timer_path}" ]]; then
+        local existing_schedule
+        existing_schedule=$(grep -E '^[[:space:]]*OnCalendar[[:space:]]*=' "${timer_path}" | tail -n 1 | cut -d= -f2- | xargs || true)
+        if [[ -n "${existing_schedule}" ]]; then
+            schedule="${existing_schedule}"
+            log_info "Preserving existing timer schedule: ${schedule}"
+        fi
+    fi
+
+    log_info "Writing ${timer_path} (Scheduled: ${schedule})..."
     cat <<EOF > "${timer_path}"
 [Unit]
 Description=Daily Btrfs Live Backup Timer
 
 [Timer]
-OnCalendar=*-*-* 22:00:00
+OnCalendar=${schedule}
 Persistent=true
 RandomizedDelaySec=15m
 
