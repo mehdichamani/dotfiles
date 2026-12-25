@@ -1,9 +1,17 @@
 #!/usr/bin/env bash
 # ==============================================================================
+# 05-earlyboot-unlock.sh
 # Omarchy Early-Boot Remote Unlock & Plymouth Setup & Manager
 # ==============================================================================
 # Pure Drop-in Architecture (Never modifies upstream Omarchy system files)
 # Visual Debugging & Overlay Message on Plymouth Screen
+#
+# Installs early-boot LUKS remote unlock (TinySSH LAN, Tailscale, or hybrid)
+# with a lock-screen status panel, QR codes, resilient cryptsetup_shell, and a
+# one-boot autologin guard after secure remote unlocks.
+#
+# Usage: 05-earlyboot-unlock.sh [install [lan|tailscale|hybrid]|uninstall|status]
+# Removable with: cm patch 5 uninstall
 # ==============================================================================
 
 set -euo pipefail
@@ -32,12 +40,16 @@ PACMAN_HOOK="/etc/pacman.d/hooks/mkinitcpio-tailscale.hook"
 
 SSH_PORT="22456"
 
-# Check root privileges
-check_root() {
-    if [ "$EUID" -ne 0 ]; then
-        printf "${RED}[✗] This script must be run as root (sudo).${NC}\n"
-        exit 1
+# Elevate to root for install/uninstall; preserve arguments (and optional mode).
+require_root() {
+    if [ "$EUID" -eq 0 ]; then
+        return 0
     fi
+    printf "${BLUE}→ This patch needs root; re-running with sudo...${NC}\n"
+    if [ -n "${EARLYBOOT_MODE:-}" ]; then
+        exec sudo --preserve-env=EARLYBOOT_MODE -- "$0" "$@"
+    fi
+    exec sudo -- "$0" "$@"
 }
 
 # Auto-detect physical ethernet interface & kernel driver module
@@ -1219,34 +1231,171 @@ uninstall() {
     printf "${GREEN}================================================================${NC}\n"
 }
 
-# Main installer flow
-main() {
-    check_root
+# Read-only status report
+status_patch() {
     detect_profile
-    detect_tailscale_initrd_ip
 
-    case "${1:-}" in
-        --uninstall|-u)
-            uninstall
-            exit 0
-            ;;
-        --help|-h)
-            printf "Usage: sudo %s [OPTION]\n" "$0"
-            printf "  --install, -i       Install or update Early-Boot Remote Unlock (Interactive)\n"
-            printf "  --uninstall, -u     100%% clean uninstall and restore Omarchy defaults\n"
-            exit 0
+    local rc=0
+    local installed_mode=""
+    local any_present=0
+    local path
+
+    printf "${BLUE}Early-boot remote unlock${NC} (${PROFILE} profile, TinySSH port ${SSH_PORT})\n"
+
+    for path in "$HOOKS_CONF" "$MODULES_CONF" "$LIMINE_CONF" "$AUTOLOGIN_SERVICE" \
+                "$NO_AUTOLOGIN_HELPER" "$HOOK_REMOTE_UNLOCK_INSTALL" "$HOOK_REMOTE_UNLOCK_RUN"; do
+        [[ -e "$path" ]] && any_present=1
+    done
+
+    if [[ "$any_present" -eq 0 ]]; then
+        printf "  ${YELLOW}Status: NOT INSTALLED${NC} (run: cm patch 5)\n"
+        return 1
+    fi
+
+    if [[ -f "$HOOKS_CONF" ]]; then
+        local has_tinyssh=0 has_tailscale=0
+        grep -q 'tinyssh' "$HOOKS_CONF" && has_tinyssh=1
+        grep -q 'tailscale' "$HOOKS_CONF" && has_tailscale=1
+        if [[ "$has_tinyssh" -eq 1 && "$has_tailscale" -eq 1 ]]; then
+            installed_mode="hybrid"
+        elif [[ "$has_tinyssh" -eq 1 ]]; then
+            installed_mode="lan"
+        elif [[ "$has_tailscale" -eq 1 ]]; then
+            installed_mode="tailscale"
+        fi
+    fi
+
+    if [[ -n "$installed_mode" ]]; then
+        printf "  ${GREEN}✓${NC} mode: %s\n" "$installed_mode"
+    else
+        printf "  ${RED}✗${NC} mode: hooks drop-in missing or unrecognized\n"
+        rc=1
+    fi
+
+    check_path() {
+        if [[ -e "$2" ]]; then
+            printf "  ${GREEN}✓${NC} %s\n" "$1"
+        else
+            printf "  ${RED}✗${NC} %s missing\n" "$1"
+            return 1
+        fi
+    }
+
+    check_path "$HOOKS_CONF" "$HOOKS_CONF" || rc=1
+    check_path "$MODULES_CONF" "$MODULES_CONF" || rc=1
+    check_path "$LIMINE_CONF" "$LIMINE_CONF" || rc=1
+    check_path "$HOOK_REMOTE_UNLOCK_RUN" "$HOOK_REMOTE_UNLOCK_RUN" || rc=1
+    check_path "$HOOK_REMOTE_UNLOCK_INSTALL" "$HOOK_REMOTE_UNLOCK_INSTALL" || rc=1
+    check_path "$HOOK_NETCONF_RUN" "$HOOK_NETCONF_RUN" || rc=1
+    check_path "$NO_AUTOLOGIN_HELPER" "$NO_AUTOLOGIN_HELPER" || rc=1
+    check_path "$AUTOLOGIN_SERVICE" "$AUTOLOGIN_SERVICE" || rc=1
+
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl is-enabled remote-unlock-no-autologin.service >/dev/null 2>&1; then
+            printf "  ${GREEN}✓${NC} autologin guard service enabled\n"
+        else
+            printf "  ${RED}✗${NC} autologin guard service not enabled\n"
+            rc=1
+        fi
+    fi
+
+    case "$installed_mode" in
+        lan|hybrid)
+            check_path "/etc/initcpio/hooks/tinyssh" "/etc/initcpio/hooks/tinyssh" || rc=1
+            check_path "${TINYSSH_DIR}/root_key" "${TINYSSH_DIR}/root_key" || rc=1
+            if [[ -d "${TINYSSH_DIR}/sshkeydir" ]]; then
+                if [[ -r "${TINYSSH_DIR}/sshkeydir" ]]; then
+                    if [[ -n "$(ls -A "${TINYSSH_DIR}/sshkeydir" 2>/dev/null)" ]]; then
+                        printf "  ${GREEN}✓${NC} ${TINYSSH_DIR}/sshkeydir\n"
+                    else
+                        printf "  ${RED}✗${NC} ${TINYSSH_DIR}/sshkeydir empty\n"
+                        rc=1
+                    fi
+                else
+                    printf "  ${GREEN}✓${NC} ${TINYSSH_DIR}/sshkeydir (root-only; contents not verifiable)\n"
+                fi
+            else
+                printf "  ${RED}✗${NC} ${TINYSSH_DIR}/sshkeydir missing\n"
+                rc=1
+            fi
             ;;
     esac
 
+    case "$installed_mode" in
+        tailscale|hybrid)
+            if [[ -d /etc/initcpio/tailscale ]]; then
+                if [[ -r /etc/initcpio/tailscale ]]; then
+                    if [[ -n "$(ls -A /etc/initcpio/tailscale 2>/dev/null)" ]]; then
+                        printf "  ${GREEN}✓${NC} /etc/initcpio/tailscale registration key\n"
+                    else
+                        printf "  ${RED}✗${NC} /etc/initcpio/tailscale empty\n"
+                        rc=1
+                    fi
+                else
+                    printf "  ${GREEN}✓${NC} /etc/initcpio/tailscale (root-only; contents not verifiable)\n"
+                fi
+            else
+                printf "  ${RED}✗${NC} /etc/initcpio/tailscale registration key missing\n"
+                rc=1
+            fi
+            if command -v pacman >/dev/null 2>&1 && pacman -Q mkinitcpio-tailscale >/dev/null 2>&1; then
+                check_path "$PACMAN_HOOK" "$PACMAN_HOOK" || rc=1
+            else
+                printf "  ${YELLOW}!${NC} mkinitcpio-tailscale package not installed\n"
+            fi
+            ;;
+    esac
+
+    if [[ "$rc" -eq 0 ]]; then
+        printf "  ${GREEN}Status: INSTALLED${NC} (%s)\n" "$installed_mode"
+    else
+        printf "  ${YELLOW}Status: INCOMPLETE${NC} (re-run: cm patch 5)\n"
+    fi
+    return "$rc"
+}
+
+install_patch() {
+    local requested="${1:-${EARLYBOOT_MODE:-}}"
+    local selected_mode=""
+
+    case "$requested" in
+        lan|tailscale|hybrid) selected_mode="$requested" ;;
+        "") ;;
+        *)
+            printf "${RED}[✗] Unknown mode: %s${NC}\n" "$requested"
+            printf "Use one of: lan, tailscale, hybrid\n"
+            exit 1
+            ;;
+    esac
+
+    detect_profile
+    detect_tailscale_initrd_ip
     show_banner
 
-    printf "${WHITE}Select a remote unlock method:${NC}\n"
-    printf "  ${GREEN}1)${NC} Standard local network method with TinySSH (LAN default)\n"
-    printf "  ${GREEN}2)${NC} Tailscale SSH (unlock securely over the internet)\n"
-    printf "  ${GREEN}3)${NC} Hybrid smart method (TinySSH on port %s and Tailscale together)\n" "${SSH_PORT}"
-    printf "Your choice [1-3] (default 3 - hybrid): "
-    read -r method_choice
-    method_choice="${method_choice:-3}"
+    if [ -z "$selected_mode" ]; then
+        if [ -t 0 ]; then
+            printf "${WHITE}Select a remote unlock method:${NC}\n"
+            printf "  ${GREEN}1)${NC} Standard local network method with TinySSH (LAN default)\n"
+            printf "  ${GREEN}2)${NC} Tailscale SSH (unlock securely over the internet)\n"
+            printf "  ${GREEN}3)${NC} Hybrid smart method (TinySSH on port %s and Tailscale together)\n" "${SSH_PORT}"
+            printf "Your choice [1-3] (default 3 - hybrid): "
+            local method_choice=""
+            read -r method_choice || true
+            method_choice="${method_choice:-3}"
+            case "$method_choice" in
+                1|lan) selected_mode="lan" ;;
+                2|tailscale) selected_mode="tailscale" ;;
+                3|hybrid) selected_mode="hybrid" ;;
+                *)
+                    printf "${RED}[✗] Invalid choice: %s${NC}\n" "$method_choice"
+                    exit 1
+                    ;;
+            esac
+        else
+            selected_mode="hybrid"
+            printf "${YELLOW}▷ Non-interactive input; defaulting to hybrid mode.${NC}\n"
+        fi
+    fi
 
     # Clean up previous names and conflicting legacy network/encryptssh configs if present
     rm -f /etc/mkinitcpio.conf.d/99-earlyboot-unlock.conf \
@@ -1257,13 +1406,6 @@ main() {
           /etc/initcpio/install/encryptssh \
           /etc/initcpio/hooks/encryptssh \
           /etc/initcpio/shells/cryptsetup_shell 2>/dev/null || true
-
-    local selected_mode="hybrid"
-    case "$method_choice" in
-        1) selected_mode="lan" ;;
-        2) selected_mode="tailscale" ;;
-        *) selected_mode="hybrid" ;;
-    esac
 
     printf "\n${CYAN}▷ Selected mode: ${WHITE}%s${NC}\n\n" "${selected_mode}"
 
@@ -1282,8 +1424,39 @@ main() {
 
     printf "\n${GREEN}================================================================${NC}\n"
     printf "${GREEN}✓ Configuration completed successfully!${NC}\n"
-    printf "${WHITE}To restore the default setup at any time: ${YELLOW}sudo %s --uninstall${NC}\n" "$0"
+    printf "${WHITE}To restore the default setup at any time: ${YELLOW}cm patch 5 uninstall${NC}\n"
     printf "${GREEN}================================================================${NC}\n"
+}
+
+usage() {
+    printf "Usage: %s [install [lan|tailscale|hybrid]|uninstall|status]\n" "$0"
+    printf "  install [mode] : install or update Early-Boot Remote Unlock (default; prompts for mode)\n"
+    printf "                   modes: lan (TinySSH LAN), tailscale, hybrid (default)\n"
+    printf "  uninstall      : 100%% clean uninstall and restore Omarchy defaults\n"
+    printf "  status         : report installed files and mode\n"
+}
+
+main() {
+    case "${1:-install}" in
+        install|apply)
+            require_root "$@"
+            install_patch "${2:-}"
+            ;;
+        uninstall|revert|remove)
+            require_root "$@"
+            uninstall
+            ;;
+        status|check)
+            status_patch
+            ;;
+        help|-h|--help)
+            usage
+            ;;
+        *)
+            usage >&2
+            exit 1
+            ;;
+    esac
 }
 
 main "$@"

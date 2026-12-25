@@ -136,7 +136,7 @@ status() {
     fi
 
     if [[ -z "$have_ver" ]]; then
-        echo -e "${YELLOW}Status: NOT INSTALLED${NC} (run: cm patch 4)"
+        echo -e "${YELLOW}Status: NOT INSTALLED${NC} (run: cm patch 3)"
     else
         echo -e "${GREEN}Status: INSTALLED${NC}"
     fi
