@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Healthy-DNS candidate comparison for direct Iran internet (Android).
+"""Healthy-DNS candidate comparison for direct Iran internet (any host).
 
 Tests each candidate's DoT resolver DIRECTLY (raw sockets to IP literals,
 bypassing any env proxy) against two DoH references queried THROUGH the
@@ -11,9 +11,13 @@ Usage:
   python3 test_candidates.py [--quick] [--candidates dot.sb,shecan]
                              [--proxy http://localhost:10810]
 """
-import argparse, ipaddress, json, os, socket, ssl, struct, subprocess, sys, time
+import argparse, ipaddress, json, os, socket, ssl, struct, subprocess, sys, tempfile, time
 
-TMPDIR = "/data/data/com.termux/files/usr/tmp/opencode"
+# Portable scratch dir: $TMPDIR, else /tmp/opencode (pre-created on some
+# setups), else the platform temp dir. Works on Linux and Termux alike.
+TMPDIR = (os.environ.get("TMPDIR")
+          or ("/tmp/opencode" if os.path.isdir("/tmp/opencode")
+              else os.path.join(tempfile.gettempdir(), "opencode")))
 
 CANDIDATES = {
     "dot.sb":   {"host": "dot.sb",                "ips": ["185.222.222.222"]},
@@ -174,7 +178,7 @@ def doh_ref(provider, name, qtype_str, proxy):
         p = subprocess.run(["curl", "-s", "-m", "15", "-x", proxy,
                             "-H", "accept: application/dns-json", url],
                            capture_output=True, text=True, timeout=20,
-                           env={"PATH": "/data/data/com.termux/files/usr/bin:/usr/bin:/bin"})
+                           env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")})
         j = json.loads(p.stdout)
         ans = [{"name": a.get("name", "").rstrip('.'), "type": a.get("type"),
                 "ttl": a.get("TTL"), "data": a.get("data", "").rstrip('.') if isinstance(a.get("data"), str) else a.get("data")}

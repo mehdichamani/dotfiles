@@ -1,50 +1,42 @@
 ---
 name: healthy-dns
-description: Find and verify a healthy (non-poisoned) encrypted DNS for direct Iran internet on Android — DoT/Private DNS (853), DoH reference via proxy, DNSSEC/NXDOMAIN/filter-poisoning tests, rish status checks. Use when user says «یه DNS سالم پیدا کن»، «DNSم مسمومه؟»، «Private DNS کار می‌کنه؟»، «شکن/dot.sb درسته؟»، «DNS رو چک کن» or asks to check/change Android Private DNS.
+description: Find and verify a healthy (non-poisoned) encrypted DNS for direct Iran internet on any device — phone (Android Private DNS/DoT), MikroTik RouterOS router (DoH for the whole LAN), or a Linux host. Covers proxy-bypass direct tests, two-reference ground truth, DNSSEC/NXDOMAIN/filter-poisoning health corpus, and per-platform apply/rollback. Use when user says «یه DNS سالم پیدا کن»، «DNSم مسمومه؟»، «Private DNS کار می‌کنه؟»، «شکن/dot.sb درسته؟»، «DNS رو چک کن»، «روی روتر/میکروتیک DNS ست کن»، «همهٔ سیستم‌ها از روتر DNS بگیرن» or asks to check/change DNS on a phone, router, or host.
 ---
 
-# Healthy DNS (Android Private DNS, direct Iran)
+# Healthy DNS (any device, direct Iran)
 
-Find and verify a **healthy** DNS for this phone on direct Iranian
-internet. Health outranks speed — always. A healthy resolver answers
-truthfully: no poisoned/filtered fake IPs, no NXDOMAIN hijack, no ad
-sinkholes unless that filtering is the explicitly requested feature,
-and DNSSEC validation where possible.
+Find and verify a **healthy** DNS wherever it will run — a phone, a
+router serving a whole LAN, or a single host. Health outranks speed —
+always. A healthy resolver answers truthfully: no poisoned/filtered
+fake IPs, no NXDOMAIN hijack, no ad sinkholes unless that filtering is
+the explicitly requested feature, and DNSSEC validation where possible.
 
-User calls the privileged shell "adb" — here it is **rish**
-(ADB-privileged shell via Shizuku). Do not look for an `adb` binary;
-`rish -c '...'` is the tool. Verified on this device: `uid=2000(shell)`.
+## 0. Detect the target platform first
 
-## Prerequisites
+Read the platform reference **before** issuing any platform command:
 
-- `python3` (stdlib only: `socket`/`ssl`/`struct`/`subprocess`), `curl`.
-- `rish` on PATH. Sanity: `timeout 15 rish -c 'id'` → expect `uid=2000(shell)`.
-- A working proxy for the reference resolvers: detect from env
-  (`https_proxy`/`HTTPS_PROXY`/`all_proxy`, currently
-  `http://localhost:10810`). Verify it really exits elsewhere:
-  `curl -s -x $PROXY https://www.cloudflare.com/cdn-cgi/trace` (`loc` ≠ IR,
-  colo ≠ FRA) vs direct `env -i ... curl --noproxy '*'` same URL (`loc=IR`).
-- Plain Termux `settings get` is permission-denied (app uid) — always
-  read/write Private DNS through `rish`.
-- Direct means direct: clear the Termux proxy env for tests
-  (`env -i PATH=... curl --noproxy '*'`) or use raw sockets to IP
-  literals. Env-proxy curl is never a direct test.
+| Target | Reference | Transport that matters |
+|---|---|---|
+| Android phone (Termux/rish) | `references/android.md` | DoT hostname (Private DNS, port 853) |
+| MikroTik RouterOS router | `references/mikrotik.md` | DoH URL (RouterOS has no DoT client) |
+| Linux/other host, or unknown | this file only | raw DoT sockets / DoH from the host |
 
-## 1. Read current state first (read-only, rish)
+A future platform = one new file in `references/` + one row above.
+Health is **per transport and per server IP**, not per brand: a
+resolver can be alive on DoT and dead on DoH (or on one of its IPs) —
+always test the exact path the target device will use.
 
-```bash
-timeout 15 rish -c 'settings get global private_dns_mode; settings get global private_dns_specifier'
-```
+## 1. Direct means direct
 
-Interpretation: mode `hostname` + specifier = strict Private DNS with
-that hostname (no fallback — if it dies, all resolution dies);
-`opportunistic` = try DoT, fall back to plain; `off`/`null` = plain ISP DNS.
-
-Save both values verbatim before any later change — they are the rollback.
-
-Optional detail (bounded, may be slow):
-`timeout 25 rish -c 'dumpsys connectivity'` and search for
-PrivateDns / DnsAddresses lines. Skip silently if unavailable.
+- A working proxy is needed **only** for the reference resolvers
+  (step 2). Detect it from env (`https_proxy`/`HTTPS_PROXY`/`all_proxy`,
+  commonly `http://localhost:10810`) and verify it really exits
+  elsewhere: `curl -s -x $PROXY https://www.cloudflare.com/cdn-cgi/trace`
+  (`loc` ≠ IR) vs direct `env -i ... curl --noproxy '*'` same URL
+  (`loc=IR`).
+- Candidate tests themselves must bypass that proxy: cleared env with
+  `--noproxy '*'`, or raw sockets to IP literals. Env-proxy curl is
+  never a direct test.
 
 ## 2. Reference resolvers (ground truth, inside the proxy tunnel)
 
@@ -61,13 +53,14 @@ references disagree there; classify by owner range + consistency.
 
 ## 3. Candidate discovery + bootstrap test
 
-Never recommend from web lists. Test every candidate on this device:
+Never recommend from web lists. Test every candidate on the target
+path itself:
 
 Known starting candidates (re-test, never trust blindly):
 
-| Candidate | Private DNS hostname | Direct DoT IPs |
+| Candidate | Encrypted hostname | Known IPs |
 |---|---|---|
-| DNS.SB | `dot.sb` | 185.222.222.222, 45.11.45.11 |
+| DNS.SB | `dot.sb` (DoT) / `doh.sb` (DoH) | 185.222.222.222, 45.11.45.11 |
 | Shecan | `free.shecan.ir` | 178.22.122.100, 185.51.200.2 |
 | Cloudflare | `one.one.one.one` | 1.1.1.1 |
 | Quad9 | `dns.quad9.net` | 9.9.9.9 |
@@ -78,12 +71,14 @@ Two-step test per candidate:
 
 1. **Bootstrap**: resolve the hostname via the *system* resolver
    (`socket.getaddrinfo`). If it returns a private/hijack IP
-   (e.g. `10.10.34.35`) Android Private DNS can never reach it →
-   candidate rejected for Private DNS use, whatever direct-IP does.
-2. **Direct DoT**: connect to the IP literal on port 853 with SNI =
-   hostname, verify the TLS cert (SAN must include the hostname,
+   (e.g. `10.10.34.35`) the encrypted endpoint can never be reached by
+   name → candidate rejected for hostname-based use, whatever a direct
+   IP connection does. (IP-pinned setups, e.g. a router static entry,
+   are the explicit exception — see the MikroTik reference.)
+2. **Direct encrypted connection**: connect to the IP literal with
+   SNI = hostname, verify the TLS cert (SAN must include the hostname,
    record issuer + expiry). Failure modes to distinguish:
-   `Connection refused/reset` (853 blocked by DPI), timeout
+   `Connection refused/reset` (port blocked by DPI), timeout
    (filtered/dropped), TLS errors (hijack/MITM or wrong SNI).
 
 ## 4. Health corpus (the core test)
@@ -104,6 +99,8 @@ Compare each working candidate against both proxy references on:
   return `AD=True`.
 - **Other types + stability**: AAAA example.com, MX gmail.com /
   google.com, TXT google.com, and repeat example.com ×3.
+  On multi-IP candidates, repeat per IP (pinned) — one dead IP behind
+  a rotating hostname looks like random timeouts, not poisoning.
 
 Classification per answer:
 
@@ -128,66 +125,39 @@ State the operator/company only from their own pages (e.g. DNS.SB =
 xTom GmbH, Germany, per dns.sb/privacy) and label logging/privacy
 claims as *company claims, not wire-verifiable*.
 
-## 6. Applying a change — confirmation gate
+## 6. Applying a change — confirmation gate (all platforms)
 
-Default is read-only. Change Private DNS **only** after the user
-explicitly confirms that candidate in the same turn:
+Default is read-only. Change DNS **only** after the user explicitly
+confirms that candidate in the same turn, and:
 
-1. Show candidate + saved old mode/specifier (rollback values).
-2. Apply via rish:
-   ```bash
-   rish -c 'settings put global private_dns_mode hostname'
-   rish -c 'settings put global private_dns_specifier <hostname>'
-   ```
-3. Verify immediately: re-read with rish (step 1), then run
-   `scripts/check_current.py`. Strict mode has no fallback — if the
-   fingerprint fails or resolution dies, **rollback now**: put back
-   the exact saved mode/specifier strings (`settings delete global
-   private_dns_specifier` if the old specifier was null).
-4. If rish write is denied, give manual Settings steps instead
-   (Settings → Network & internet → Private DNS → provider hostname).
+1. Save the current config values verbatim first — they are the rollback.
+2. Apply with the platform reference's procedure.
+3. Verify immediately with the platform's own read-back + a fingerprint
+   probe. If it fails, **rollback now** to the exact saved values.
+4. Never apply a candidate that failed its bootstrap or TLS test on
+   the exact transport/IP that will be used.
 
-Never set a candidate that failed bootstrap or TLS.
+## 7. Scripts
 
-## 7. Recheck ("will it still work tomorrow?")
-
-Run `scripts/check_current.py`: rish state + system-resolver
-fingerprint (filtered/adult/NX/DNSSEC probes) + direct curl checks
-(example/google/chatgpt 200 direct; youtube timeout direct is
-expected SNI filtering, not DNS failure) + direct egress trace
-(`loc=IR` proves no proxy). Alarm signs: specifier changed,
-filtered domain → `10.x`, `dnssec-failed.org` resolves, everything
-fails (cert expiry — check DoT cert — or 853 newly blocked).
-
-## 8. Scripts
-
-- `scripts/test_candidates.py` — full candidate comparison vs proxy
-  references. `--quick` for the short corpus, `--candidates dot.sb,shecan`
-  to filter, `--proxy <url>` override. Writes JSON to
-  `/data/data/com.termux/files/usr/tmp/opencode/`.
-- `scripts/check_current.py` — read-only current-state fingerprint.
-  `--no-dumpsys` skips the slow connectivity dump.
+- `scripts/test_candidates.py` — platform-independent candidate
+  comparison (raw DoT sockets to IP literals vs proxy references).
+  `--quick` for the short corpus, `--candidates dot.sb,shecan` to
+  filter, `--proxy <url>` override. Runs on Linux and Termux;
+  JSON output goes to `$TMPDIR` or `/tmp/opencode`.
+- `scripts/android/check_current.py` — Android current-state
+  fingerprint (see `references/android.md`). `scripts/check_current.py`
+  is a compatibility shim pointing at it.
 
 Run: `python3 scripts/test_candidates.py --quick`
-     `python3 scripts/check_current.py`
 
 ## Rules
 
 - Health > speed, always. Latency is a tiebreaker, never a reason to
   pick a poisoned resolver.
-- Read-only by default; no `settings put`, no proxy changes without
+- Read-only by default; no config writes, no proxy changes without
   explicit per-candidate confirmation.
-- Direct tests must bypass the Termux env proxy (raw sockets or
+- Direct tests must bypass the env proxy (raw sockets, or
   `--noproxy '*'` with cleared env).
 - Two references agreeing = truth; one reference = suspicion.
 - Re-verify surprising results on fresh connections before verdicts.
-- rish commands: quote for fish, always `timeout`, non-interactive.
-  `rish -c '...'` runs as shell (uid 2000) — that is the "adb" path;
-  do not hunt for an `adb` binary. From Python, inherit the FULL
-  Termux env for rish calls — a stripped env (no `LD_PRELOAD`) makes
-  it exit silently with empty output. Its first stdout line is a
-  banner (`Entering shell...`); skip it when parsing. When capturing
-  rish output from Python, merge stderr into stdout — the loader
-  forwards the streams on separate threads and lines otherwise
-  arrive shuffled/split between pipes.
 - Report in the user's language; keep hostnames/IPs exact in code spans.
