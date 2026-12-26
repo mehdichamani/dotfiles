@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 04-phone-fingerprint.sh
+# phone-fingerprint.sh
 # Phone fingerprint unlock for Omarchy's unreal.lock and sudo approval
 # (method 1: PAM + SSH + Termux:API `termux-fingerprint`).
 #
@@ -14,8 +14,8 @@
 # The phone-side prompt helper lives in chezmoi:
 #   ~/.config/scripts/termux-fingerprint-unlock.sh  (cm sync -> s24)
 #
-# Usage: 04-phone-fingerprint.sh [install|uninstall|status]
-# Removable with: cm patch 4 uninstall
+# Usage: phone-fingerprint.sh [install|uninstall|status]
+# Removable with: cm patch phone-fingerprint uninstall
 # ==============================================================================
 set -uo pipefail
 
@@ -59,7 +59,7 @@ write_helper() {
     install -d -m 0755 "$(dirname "$HELPER")"
     cat > "$HELPER" <<'EOF'
 #!/bin/bash -p
-# Installed by chezmoi patch 04-phone-fingerprint.sh (unreal.lock + sudo phone auth).
+# Installed by chezmoi patch phone-fingerprint.sh (unreal.lock + sudo phone auth).
 # Called by pam_exec; exits 0 only when the phone's fingerprint prompt succeeds.
 set -u
 umask 077
@@ -179,7 +179,7 @@ EOF
 write_pam() {
     cat > "$PAM_FILE" <<'EOF'
 #%PAM-1.0
-# Phone fingerprint unlock for unreal.lock (installed by cm patch 4)
+# Phone fingerprint unlock for unreal.lock (installed by cm patch phone-fingerprint)
 auth       required                    pam_exec.so quiet quiet_log /usr/local/libexec/unreal-phone-fingerprint
 EOF
     chown root:root "$PAM_FILE"
@@ -260,7 +260,7 @@ write_patched_sudo_pam() {
 
     cat > "$block" <<EOF
 $SUDO_BEGIN_MARK
-# Phone fingerprint approval for sudo (managed by cm patch 4)
+# Phone fingerprint approval for sudo (managed by cm patch phone-fingerprint)
 auth       sufficient                  pam_exec.so quiet quiet_log $HELPER sudo
 $SUDO_END_MARK
 EOF
@@ -410,7 +410,7 @@ status() {
             if grep -qF -- "$HELPER sudo" "$PAM_SUDO"; then
                 echo -e "  ${GREEN}✓${NC} $PAM_SUDO hooked (phone first, password fallback)"
             else
-                echo -e "  ${YELLOW}!${NC} $PAM_SUDO has a stale managed block (re-run: cm patch 4)"
+                echo -e "  ${YELLOW}!${NC} $PAM_SUDO has a stale managed block (re-run: cm patch phone-fingerprint)"
                 rc=1
             fi
         else

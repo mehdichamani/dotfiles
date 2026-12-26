@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 03-playwright-browser.sh
+# playwright-browser.sh
 # Wires the Playwright CLI browser stack into OpenCode:
 #   - installs/refreshes the playwright-cli agent skill (~/.agents/skills)
 #   - points Playwright's cached ffmpeg revisions at the system ffmpeg

@@ -75,7 +75,7 @@ error() { printf 'Error: %s\n' "$*" >&2; }
 
 usage() {
     cat <<'EOF'
-Usage: 01-splash-branding.sh [install|status|generate-svg]
+Usage: splash-branding.sh [install|status|generate-svg]
 
   install (default)  Apply splash/login colors, render the custom logo, install
                      the initramfs build hook, and rebuild the UKI.
@@ -156,7 +156,7 @@ create_default_colors_config() {
     local tmp
     tmp="$(mktemp "$BRANDING_DIR/.splash-colors.XXXXXX")"
     cat > "$tmp" <<EOF
-# Omarchy boot splash and login colors used by cm patch 1.
+# Omarchy boot splash and login colors used by cm patch splash-branding.
 # Format: key=#rrggbb (background, foreground, accent, error are all required)
 background=#${values[0]}
 foreground=#${values[1]}
@@ -332,7 +332,7 @@ acquire_privileges() {
 prepare_hook_files() {
     cat > "$TMP_DIR/hook.template" <<'HOOK_EOF'
 #!/bin/bash
-# Build-only mkinitcpio hook installed by cm patch 1 (splash-branding).
+# Build-only mkinitcpio hook installed by cm patch splash-branding (splash-branding).
 # Replaces only the initramfs copy of Omarchy's Logo.qml with an Image that
 # embeds the rendered custom logo as a PNG data URL. Upstream files are never
 # touched. Runs after omarchy-splash and remote-unlock.
@@ -422,7 +422,7 @@ HOOK_EOF
     sed "s|@@LOGO_PNG@@|${LOGO_PNG}|g" "$TMP_DIR/hook.template" > "$TMP_DIR/hook"
 
     cat > "$TMP_DIR/dropin" <<'DROPIN_EOF'
-# Omarchy custom splash logo build hook (installed by cm patch 1).
+# Omarchy custom splash logo build hook (installed by cm patch splash-branding).
 # Appended last so it runs after omarchy-splash and remote-unlock.
 if [[ " ${HOOKS[*]:-} " != *" omarchy-splash-branding "* ]]; then
   HOOKS+=(omarchy-splash-branding)
@@ -508,7 +508,7 @@ action_install() {
             error "could not create $COLORS_FILE"
             return 1
         fi
-        info "Edit $COLORS_FILE and rerun 'cm patch 1' to apply your own four colors."
+        info "Edit $COLORS_FILE and rerun 'cm patch splash-branding' to apply your own four colors."
     fi
 
     if ! parse_colors_file "$COLORS_FILE" CONFIG_COLORS; then
@@ -619,7 +619,7 @@ action_status() {
             if colors_equal; then
                 info "  Live: IN SYNC"
             else
-                info "  Live: DIFFERS (run: cm patch 1)"
+                info "  Live: DIFFERS (run: cm patch splash-branding)"
             fi
         else
             info "  Live: UNKNOWN ($LIVE_COLORS_FILE missing or invalid)"
@@ -635,7 +635,7 @@ action_status() {
     if [[ ! -f "$LOGO_SVG" && ! -f "$SCREENSAVER_FILE" ]]; then
         info "  SVG: NOT SET (no splash-logo.svg or screensaver.txt; default Omarchy logo)"
         if logo_is_managed; then
-            info "  Build: CUSTOM STATE INSTALLED (run: cm patch 1 to fall back to default)"
+            info "  Build: CUSTOM STATE INSTALLED (run: cm patch splash-branding to fall back to default)"
         else
             info "  Build: DEFAULT"
         fi
@@ -659,7 +659,7 @@ action_status() {
         if ! generate_screensaver_svg "$SCREENSAVER_FILE" "$logo_render_src" "$logo_accent"; then
             info "  SVG: INVALID ($LOGO_GEN_ERROR; apply falls back to the default logo)"
             if logo_is_managed; then
-                info "  Build: CUSTOM STATE INSTALLED (run: cm patch 1 to disable)"
+                info "  Build: CUSTOM STATE INSTALLED (run: cm patch splash-branding to disable)"
             else
                 info "  Build: DEFAULT"
             fi
@@ -671,7 +671,7 @@ action_status() {
     if ! render_logo_png "$logo_render_src" "$TMP_DIR/logo.png"; then
         info "  SVG: INVALID ($RENDER_ERROR; apply falls back to the default logo)"
         if logo_is_managed; then
-            info "  Build: CUSTOM STATE INSTALLED (run: cm patch 1 to disable)"
+            info "  Build: CUSTOM STATE INSTALLED (run: cm patch splash-branding to disable)"
         else
             info "  Build: DEFAULT"
         fi
@@ -686,7 +686,7 @@ action_status() {
         [[ "$(cat "$LOGO_HASH" 2>/dev/null)" == "$hash" ]]; then
         info "  Build: READY (custom logo embedded on the next build; hook installed)"
     else
-        info "  Build: NEEDS APPLY (build hook, rendered PNG, or SHA is missing/stale; run: cm patch 1)"
+        info "  Build: NEEDS APPLY (build hook, rendered PNG, or SHA is missing/stale; run: cm patch splash-branding)"
     fi
     return 0
 }
@@ -727,7 +727,7 @@ action_generate_svg() {
     mkdir -p "$BRANDING_DIR"
     install -m 644 "$out" "$LOGO_SVG"
     info "Wrote $LOGO_SVG from $SCREENSAVER_FILE using accent #${CONFIG_COLORS[accent]}."
-    info "Run 'cm patch 1' to apply it. This SVG bakes the current accent color; remove it to let screensaver.txt regenerate automatically when accent changes."
+    info "Run 'cm patch splash-branding' to apply it. This SVG bakes the current accent color; remove it to let screensaver.txt regenerate automatically when accent changes."
     return 0
 }
 

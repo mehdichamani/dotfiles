@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 05-earlyboot-unlock.sh
+# earlyboot-unlock.sh
 # Omarchy Early-Boot Remote Unlock & Plymouth Setup & Manager
 # ==============================================================================
 # Pure Drop-in Architecture (Never modifies upstream Omarchy system files)
@@ -10,8 +10,8 @@
 # with a lock-screen status panel, QR codes, resilient cryptsetup_shell, and a
 # one-boot autologin guard after secure remote unlocks.
 #
-# Usage: 05-earlyboot-unlock.sh [install [lan|tailscale|hybrid]|uninstall|status]
-# Removable with: cm patch 5 uninstall
+# Usage: earlyboot-unlock.sh [install [lan|tailscale|hybrid]|uninstall|status]
+# Removable with: cm patch earlyboot-unlock uninstall
 # ==============================================================================
 
 set -euo pipefail
@@ -1248,7 +1248,7 @@ status_patch() {
     done
 
     if [[ "$any_present" -eq 0 ]]; then
-        printf "  ${YELLOW}Status: NOT INSTALLED${NC} (run: cm patch 5)\n"
+        printf "  ${YELLOW}Status: NOT INSTALLED${NC} (run: cm patch earlyboot-unlock)\n"
         return 1
     fi
 
@@ -1349,7 +1349,7 @@ status_patch() {
     if [[ "$rc" -eq 0 ]]; then
         printf "  ${GREEN}Status: INSTALLED${NC} (%s)\n" "$installed_mode"
     else
-        printf "  ${YELLOW}Status: INCOMPLETE${NC} (re-run: cm patch 5)\n"
+        printf "  ${YELLOW}Status: INCOMPLETE${NC} (re-run: cm patch earlyboot-unlock)\n"
     fi
     return "$rc"
 }
@@ -1424,7 +1424,7 @@ install_patch() {
 
     printf "\n${GREEN}================================================================${NC}\n"
     printf "${GREEN}✓ Configuration completed successfully!${NC}\n"
-    printf "${WHITE}To restore the default setup at any time: ${YELLOW}cm patch 5 uninstall${NC}\n"
+    printf "${WHITE}To restore the default setup at any time: ${YELLOW}cm patch earlyboot-unlock uninstall${NC}\n"
     printf "${GREEN}================================================================${NC}\n"
 }
 

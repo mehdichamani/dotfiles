@@ -9,7 +9,7 @@ function cm --description "Unified Chezmoi Dotfiles & Mesh Manager"
             echo "Subcommands:"
             echo "  sync [<peer>] [-n]  Sync dotfiles P2P with all or a specific peer device"
             echo "  apply [deep|none]   Apply dotfiles changes to system (deep=auto reload desktop, none=skip reload)"
-            echo "  patch [num|status]  List/apply system patches (1: splash-branding, 2: playwright-browser, 3: montop, 4: phone-fingerprint, 5: earlyboot-unlock)"
+            echo "  patch [<name>|status]  List/apply system patches by name (run 'cm patch' to list)"
             echo "  install             Run package verification & installer scripts"
             echo "  diff                Show differences between target and destination (chezmoi diff)"
             echo "  status              Show status of managed files (chezmoi status)"
@@ -104,9 +104,13 @@ function cm --description "Unified Chezmoi Dotfiles & Mesh Manager"
             end
 
             set -l patch_files
+            set -l patch_names
             for f in "$patches_dir"/*
                 if test -f "$f"
+                    set -l pname (string replace -r '^executable_' '' (basename "$f"))
+                    set pname (string replace -r '\.sh$' '' "$pname")
                     set -a patch_files "$f"
+                    set -a patch_names "$pname"
                 end
             end
 
@@ -117,13 +121,12 @@ function cm --description "Unified Chezmoi Dotfiles & Mesh Manager"
 
             if test "$arg1" = "status"
                 echo -e "\033[1;35m== System Patches Status ==\033[0m"
-                set -l idx 1
-                for f in $patch_files
-                    set -l pname (string replace -r '^executable_' '' (basename "$f"))
-                    echo -e "\033[1;33m[$idx] $pname:\033[0m"
-                    bash "$f" status
-                    echo ""
+                set -l idx 0
+                for pname in $patch_names
                     set idx (math $idx + 1)
+                    echo -e "\033[1;33m$pname:\033[0m"
+                    bash "$patch_files[$idx]" status
+                    echo ""
                 end
                 return 0
             end
@@ -131,38 +134,53 @@ function cm --description "Unified Chezmoi Dotfiles & Mesh Manager"
             set -l selected "$arg1"
             if test -z "$selected" -o "$selected" = "list"
                 echo -e "\033[1;35m== Available System Patches ==\033[0m"
-                set -l idx 1
-                for f in $patch_files
-                    set -l pname (string replace -r '^executable_' '' (basename "$f"))
-                    echo "  $idx) $pname"
-                    set idx (math $idx + 1)
+                for pname in $patch_names
+                    echo "  $pname"
                 end
                 echo ""
-                read -P "Select patch number [1-"(count $patch_files)"] (or q to quit): " selected
+                read -P "Patch name (or q to quit): " selected
                 if test "$selected" = "q" -o -z "$selected"
                     return 0
                 end
             end
 
+            # Resolve by name: exact match first, then unique substring.
             set -l target_script ""
-            if string match -qr '^[0-9]+$' "$selected"
-                if test "$selected" -ge 1 -a "$selected" -le (count $patch_files)
-                    set target_script $patch_files[$selected]
-                end
-            else
-                for f in $patch_files
-                    set -l pname (string replace -r '^executable_' '' (basename "$f"))
-                    if string match -q "*$selected*" "$pname"
-                        set target_script "$f"
-                        break
-                    end
+            set -l idx 0
+            for pname in $patch_names
+                set idx (math $idx + 1)
+                if test "$pname" = "$selected"
+                    set target_script $patch_files[$idx]
+                    break
                 end
             end
 
             if test -z "$target_script"
-                echo -e "\033[1;31m❌ Unknown patch:\033[0m '$selected'"
-                echo "Run 'cm patch' to see available patches."
-                return 1
+                set -l matches
+                set -l match_files
+                set idx 0
+                for pname in $patch_names
+                    set idx (math $idx + 1)
+                    if string match -q "*$selected*" "$pname"
+                        set -a matches "$pname"
+                        set -a match_files "$patch_files[$idx]"
+                    end
+                end
+                if test (count $matches) -eq 1
+                    set target_script $match_files[1]
+                else if test (count $matches) -gt 1
+                    echo -e "\033[1;31m❌ Ambiguous patch:\033[0m '$selected' matches:"
+                    for pname in $matches
+                        echo "  $pname"
+                    end
+                    return 1
+                else
+                    echo -e "\033[1;31m❌ Unknown patch:\033[0m '$selected'. Available patches:"
+                    for pname in $patch_names
+                        echo "  $pname"
+                    end
+                    return 1
+                end
             end
 
             bash "$target_script" "$arg2"
@@ -220,10 +238,6 @@ complete -c cm -f -n '__fish_seen_subcommand_from sync' -s n -l dry-run -d 'Chec
 complete -c cm -f -n '__fish_seen_subcommand_from apply' -a 'deep' -d 'Apply and automatically reload Hyprland & Shell Bar'
 complete -c cm -f -n '__fish_seen_subcommand_from apply' -a 'none' -d 'Apply dotfiles without reloading desktop components'
 
-# Subcommand: patch
-complete -c cm -f -n '__fish_seen_subcommand_from patch' -a '1' -d 'Patch 1: splash-branding'
-complete -c cm -f -n '__fish_seen_subcommand_from patch' -a '2' -d 'Patch 2: playwright-browser'
-complete -c cm -f -n '__fish_seen_subcommand_from patch' -a '3' -d 'Patch 3: montop'
-complete -c cm -f -n '__fish_seen_subcommand_from patch' -a '4' -d 'Patch 4: phone-fingerprint (lock + sudo)'
-complete -c cm -f -n '__fish_seen_subcommand_from patch' -a '5' -d 'Patch 5: earlyboot-unlock (LUKS remote unlock)'
+# Subcommand: patch (names are derived from the patches directory at completion time)
+complete -c cm -f -n '__fish_seen_subcommand_from patch' -a '(for f in ~/.config/scripts/patches/*.sh; test -f $f; and basename $f | string replace -r "^executable_" "" | string replace -r "\.sh\$" ""; end)' -d 'System patch'
 complete -c cm -f -n '__fish_seen_subcommand_from patch' -a 'status' -d 'Check all patches status'

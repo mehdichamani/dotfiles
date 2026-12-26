@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# 04-montop.sh
+# montop.sh
 # Installs Montop (a system monitor for Omarchy) from source, because it is not
 # in Omarchy's package repository yet:
 #   - clones/updates carroarmato0/montop in ~/projects/montop
 #   - builds and installs the pacman package with the project's bin/install
 #   - links Montop's agent skill with `montop skill install`
 #
-# Usage: 04-montop.sh [install|uninstall|status]
+# Usage: montop.sh [install|uninstall|status]
 # ==============================================================================
 set -uo pipefail
 
@@ -136,7 +136,7 @@ status() {
     fi
 
     if [[ -z "$have_ver" ]]; then
-        echo -e "${YELLOW}Status: NOT INSTALLED${NC} (run: cm patch 3)"
+        echo -e "${YELLOW}Status: NOT INSTALLED${NC} (run: cm patch montop)"
     else
         echo -e "${GREEN}Status: INSTALLED${NC}"
     fi
