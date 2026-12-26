@@ -12,6 +12,7 @@ o.window("Windscribe", { float = true, center = true, size = { 1048, 734 }, work
 -- =============================================================================
 -- o.window("org.gnome.Nautilus", { float = true })
 o.window({ class = "^folio$" }, { float = true })
+o.window("io.github.maremon7415.Obsidra", { float = true })
 o.window("org.gnome.Loupe", { tag = "+floating-window" })
 o.window("org.localsend.localsend_app", { float = true, size = { 418, 648 }, move = { 20, 51 } })
 o.window({ class = "^org\\.remmina\\.Remmina$", title = "^Remmina Remote Desktop Client$" }, { float = true, size = { 683, 396 }, move = { 27, 525 } })

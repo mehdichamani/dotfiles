@@ -29,9 +29,14 @@
 hl.unbind("SUPER + CTRL + E")
 o.bind("SUPER + PERIOD", "Emojis", "omarchy-shell shell toggle omarchy.emojis")
 
--- File manager on SUPER + E (same as SUPER + SHIFT + F, floats via windows.lua)
+-- File manager (Folio) on SUPER + E (same as SUPER + SHIFT + F, floats via windows.lua)
+-- (commented to use SUPER + E for Obsidra; uncomment to bring Folio back)
+-- hl.unbind("SUPER + E")
+-- o.bind("SUPER + E", "File Manager", { omarchy = "files" })
+
+-- Obsidra (file manager) on SUPER + E (floats via windows.lua)
 hl.unbind("SUPER + E")
-o.bind("SUPER + E", "File Manager", { omarchy = "files" })
+o.bind("SUPER + E", "Obsidra", { launch = "obsidra" })
 
 
 -- Open Omarchy menu by pressing Super alone
