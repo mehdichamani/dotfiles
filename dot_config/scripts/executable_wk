@@ -12,17 +12,13 @@
 #   WAN       -> MikroTik WAN routers -> WAN probe -> unlock via port-forward
 #   Tailscale -> unlock the initrd Tailscale SSH endpoint (port 22), or detect
 #                the booted OS on its tailnet address (port 22456)
-# it2 (Windows 11 Pro at 192.168.1.90, no initramfs unlock)
-#   HOST SCOPE: it2 is a separate Windows host, not the Linux work PC - wk work != wk it2.
-#   LAN       -> L2 WoL + mastermind router -> wait for port 22
-#   remote    -> mastermind WAN router only (no SSH probe across the WAN)
 #
 # Stage detection is banner-based on port 22456: an open port is not enough,
 # because the initramfs (tinyssh) and the booted OS (OpenSSH) share it.
 # The initramfs Tailscale SSH endpoint uses a separate tailnet identity on
 # port 22, so any answer there means the early-boot unlock prompt is ready.
 #
-# Supports: home | work | it2
+# Supports: home | work
 # ==============================================================================
 
 set -uo pipefail
@@ -35,23 +31,81 @@ BANNER_TIMEOUT="${BANNER_TIMEOUT:-2}"
 # Safety caps only: the script reacts the moment an endpoint answers.
 WAKE_TIMEOUT="${WAKE_TIMEOUT:-120}"   # after a WoL dispatch (BIOS + netconf + tinyssh)
 READY_TIMEOUT="${READY_TIMEOUT:-15}"  # target was not sleeping; it should answer quickly
+BOOT_TIMEOUT="${BOOT_TIMEOUT:-180}"   # after unlock: wait for the OS before connecting
 
-BOLD="\033[1m"
-RESET="\033[0m"
-GREEN="\033[38;5;48m"
-RED="\033[38;5;196m"
-YELLOW="\033[38;5;220m"
-CYAN="\033[38;5;51m"
-BLUE="\033[38;5;39m"
-GRAY="\033[38;5;245m"
+IS_TTY=false
+[[ -t 0 && -t 1 ]] && IS_TTY=true
+
+if [[ "$IS_TTY" == true && -z "${NO_COLOR:-}" ]]; then
+    BOLD="\033[1m"
+    RESET="\033[0m"
+    GREEN="\033[38;5;48m"
+    RED="\033[38;5;196m"
+    YELLOW="\033[38;5;220m"
+    CYAN="\033[38;5;51m"
+    BLUE="\033[38;5;39m"
+    GRAY="\033[38;5;245m"
+else
+    BOLD=""
+    RESET=""
+    GREEN=""
+    RED=""
+    YELLOW=""
+    CYAN=""
+    BLUE=""
+    GRAY=""
+fi
 
 TARGET=""
 AUTO_UNLOCK=true
 
 usage() {
-    echo -e "${BOLD}${CYAN}Usage:${RESET} wk ${YELLOW}<home | work | it2>${RESET} ${GRAY}[--auto | -a | --manual | -m]${RESET}"
+    echo -e "${BOLD}${CYAN}Usage:${RESET} wk ${YELLOW}<home | work>${RESET} ${GRAY}[--auto | -a | --manual | -m]${RESET}"
     echo -e "  ${GRAY}home/work: LAN/WAN wake + LUKS unlock, with Tailscale initrd fallback${RESET}"
-    echo -e "  ${GRAY}it2:       Windows host wake + wait for SSH${RESET}"
+    echo -e "  ${GRAY}Run 'wk' with no target to pick interactively.${RESET}"
+}
+
+choose_target() {
+    local selection=""
+    TARGET=""
+
+    if command -v gum >/dev/null 2>&1; then
+        # Keep stderr attached so gum's interactive UI is visible; its selected
+        # line is printed to stdout and captured here.
+        selection="$(gum choose --header "Select a target to wake and unlock" --height 5 \
+            -- "home  Home PC - LAN/WireGuard/Tailscale wake + LUKS unlock" \
+               "work  Work PC - LAN/WAN/Tailscale wake + LUKS unlock" || true)"
+        selection="${selection%% *}"
+    elif command -v whiptail >/dev/null 2>&1; then
+        selection="$(whiptail --title "wk" --menu "Select a target to wake and unlock" 12 78 4 \
+            "home" "Home PC - LAN/WireGuard/Tailscale wake + LUKS unlock" \
+            "work" "Work PC - LAN/WAN/Tailscale wake + LUKS unlock" \
+            3>&1 1>&2 2>&3 || true)"
+    elif command -v dialog >/dev/null 2>&1; then
+        selection="$(dialog --title "wk" --menu "Select a target to wake and unlock" 12 78 4 \
+            "home" "Home PC - LAN/WireGuard/Tailscale wake + LUKS unlock" \
+            "work" "Work PC - LAN/WAN/Tailscale wake + LUKS unlock" \
+            3>&1 1>&2 2>&3 || true)"
+    else
+        echo -e "${BOLD}${CYAN}Select a target:${RESET}" >&2
+        echo -e "  ${GREEN}1)${RESET} ${BOLD}home${RESET} - Home PC (LAN/WireGuard/Tailscale)" >&2
+        echo -e "  ${GREEN}2)${RESET} ${BOLD}work${RESET} - Work PC (LAN/WAN/Tailscale)" >&2
+        local choice=""
+        read -r -p "Choice [1-2]: " choice || true
+        case "$choice" in
+            1|home) TARGET="home" ;;
+            2|work) TARGET="work" ;;
+            *) TARGET="" ;;
+        esac
+        return 0
+    fi
+
+    selection="${selection%%|*}"
+    selection="${selection%% *}"
+    case "$selection" in
+        home|work) TARGET="$selection" ;;
+        *) TARGET="" ;;
+    esac
 }
 
 for arg in "$@"; do
@@ -66,7 +120,7 @@ for arg in "$@"; do
             usage
             exit 0
             ;;
-        home|work|it2)
+        home|work)
             TARGET="$arg"
             ;;
         *)
@@ -78,8 +132,16 @@ for arg in "$@"; do
 done
 
 if [[ -z "$TARGET" ]]; then
-    usage
-    exit 1
+    if [[ "$IS_TTY" == true ]]; then
+        choose_target
+        if [[ -z "$TARGET" ]]; then
+            echo -e "${YELLOW}Cancelled.${RESET}"
+            exit 0
+        fi
+    else
+        usage >&2
+        exit 1
+    fi
 fi
 
 # ------------------------------------------------------------------------------
@@ -121,7 +183,7 @@ if [[ "$TARGET" == "home" ]]; then
     # (e.g. Android, where the Tailscale app provides VPN routing at OS level).
     X28_TS_IP="${X28_TS_IP:-100.91.196.36}"
     TS_CONFIGURED=true
-elif [[ "$TARGET" == "work" ]]; then
+else
     TARGET_LABEL="Work PC"
     TARGET_MAC="10:e7:c6:33:cb:5c"
     LAN_PREFIX="192.168.1."
@@ -149,36 +211,6 @@ elif [[ "$TARGET" == "work" ]]; then
     TS_INITRD_IP_FALLBACK="100.105.161.58"
     X28_TS_IP=""
     TS_CONFIGURED=true
-else
-    TARGET_LABEL="Windows it2"
-    TARGET_MAC="18:60:24:ec:08:c7"
-    LAN_PREFIX="192.168.1."
-    LAN_IP="192.168.1.90"
-    BROADCAST_IP="192.168.1.255"
-    OS_ROUTES=()
-    REMOTE_ROUTES=()
-    # The server sits on the mastermind LAN bridge; WAN router is the remote path.
-    WAKE_ROUTERS=("mastermind-mikrotik-router" "mastermind-wan-mikrotik-router")
-    IT2_SSH_PORT="22"
-    WAKE_ROUTER_CMD="/tool wol mac=18:60:24:EC:08:C7 interface=bridge-LAN"
-    IT2_READY_TIMEOUT="${IT2_READY_TIMEOUT:-180}"
-
-    # Windows Server has no early-boot unlock stage.
-    UNLOCK_KEY_ID=""
-    UNLOCK_HOST=""
-    HOME_MODEM_LAN_IP=""
-    HOME_MODEM_LAN_HOST=""
-    HOME_WG_GW=""
-    HOME_MODEM_WG_HOST=""
-    HOME_MODEM_WG_IP=""
-    UNLOCK_HOST_WG=""
-
-    TS_NODE_OS=""
-    TS_NODE_INITRD=""
-    TS_OS_IP_FALLBACK=""
-    TS_INITRD_IP_FALLBACK=""
-    X28_TS_IP=""
-    TS_CONFIGURED=false
 fi
 
 # ------------------------------------------------------------------------------
@@ -255,7 +287,7 @@ resolve_tailscale_paths
 # ==============================================================================
 
 log_info() { echo -e "${GRAY}$*${RESET}"; }
-log_ok()   { echo -e "${GREEN}✔ $*${RESET}"; }
+log_ok()   { echo -e "${GREEN}✓ $*${RESET}"; }
 log_warn() { echo -e "${YELLOW}⚠ $*${RESET}"; }
 log_err()  { echo -e "${RED}❌ $*${RESET}"; }
 log_step() { echo -e "  ${GRAY}↳ $*${RESET}"; }
@@ -379,10 +411,45 @@ ssh_run() {
         "$host" "$@"
 }
 
-# Read the SSH server banner without authenticating.
-ssh_banner() {
+# Classify a shared IP:port endpoint from its SSH banner.
+#   EARLY     initramfs/tinyssh (or dropbear-based initramfs)
+#   OS        booted OpenSSH
+#   AMBIGUOUS open port without a recognised SSH banner
+#   OFFLINE   no TCP connection
+endpoint_stage() {
+    local host="$1" port="$2" timeout="${3:-$BANNER_TIMEOUT}"
+    [[ -n "$host" ]] || { echo "OFFLINE"; return 0; }
+    python3 - "$host" "$port" "$timeout" <<'PY' 2>/dev/null || echo "OFFLINE"
+import socket
+import sys
+
+host, port, timeout = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+try:
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        sock.settimeout(timeout)
+        data = sock.recv(128)
+except OSError:
+    print("OFFLINE")
+    sys.exit(0)
+
+line = data.splitlines()[0].decode("ascii", "ignore").strip().lower() if data else ""
+if not line.startswith("ssh-"):
+    print("AMBIGUOUS")
+elif "tinyssh" in line or "dropbear" in line:
+    print("EARLY")
+elif "openssh" in line:
+    print("OS")
+else:
+    print("AMBIGUOUS")
+PY
+}
+
+# Banner classification through an SSH config alias (needed for a ProxyJump
+# path such as home-unlock-wg, where the target IP is only reachable via x28).
+alias_stage() {
     local host="$1"
-    ssh -o BatchMode=yes \
+    local banner
+    banner="$(LC_ALL=C ssh -o BatchMode=yes \
         -o PreferredAuthentications=none \
         -o StrictHostKeyChecking=no \
         -o UserKnownHostsFile=/dev/null \
@@ -391,26 +458,16 @@ ssh_banner() {
         "$host" true 2>&1 \
         | grep -o 'remote software version [^, ]*' \
         | tail -1 \
-        | awk '{print $NF}'
-}
-
-# Classify a shared IP:port endpoint.
-#   EARLY  initramfs/tinyssh (or dropbear-based initramfs)
-#   OS     booted OpenSSH
-#   UNKNOWN no banner / unrecognised
-banner_stage() {
-    local host="$1"
-    local banner
-    banner="$(ssh_banner "$host")"
+        | awk '{print $NF}')" || true
     if [[ -z "$banner" ]]; then
-        echo "UNKNOWN"
+        echo "OFFLINE"
         return 0
     fi
     banner="${banner,,}"
     case "$banner" in
         *tinyssh*|*dropbear*) echo "EARLY" ;;
         *openssh*)            echo "OS" ;;
-        *)                    echo "UNKNOWN" ;;
+        *)                    echo "AMBIGUOUS" ;;
     esac
 }
 
@@ -516,6 +573,75 @@ send_keyfile() {
     fi
 }
 
+# Hand the finished system over to the user in the current terminal.
+handoff_to_target() {
+    local target="$1"
+    if [[ "$IS_TTY" != true ]]; then
+        log_info "To connect: s ${target}"
+        return 0
+    fi
+
+    log_step "Opening ${target} session..."
+    if command -v fish >/dev/null 2>&1 && fish -c 'functions -q s' >/dev/null 2>&1; then
+        exec fish -c "s ${target}"
+    fi
+
+    local script_path="$HOME/.config/scripts/mesh_core.py"
+    [[ -f "$script_path" ]] || script_path="$HOME/.local/share/chezmoi/dot_config/scripts/mesh_core.py"
+    if [[ -f "$script_path" ]] && command -v python3 >/dev/null 2>&1; then
+        local json_res route
+        json_res="$(python3 "$script_path" resolve "$target" "" 2>/dev/null || true)"
+        if [[ -n "$json_res" ]]; then
+            route="$(python3 -c 'import json, sys; print(json.load(sys.stdin).get("route", ""))' <<< "$json_res" 2>/dev/null || true)"
+            if [[ -n "$route" ]]; then
+                exec ssh "$route"
+            fi
+        fi
+    fi
+    exec ssh "$target"
+}
+
+# After the disk is unlocked, wait for the booted OS and connect in this terminal.
+wait_for_boot_and_handoff() {
+    local target="$1" mode="$2" detect_fn="$3"
+    local spinner=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
+    local start elapsed state=""
+
+    echo -e "\n${BOLD}[3/3] Waiting for the OS to boot...${RESET}"
+    start=$(date +%s)
+    while true; do
+        elapsed=$(( $(date +%s) - start ))
+        if (( elapsed >= BOOT_TIMEOUT )); then
+            break
+        fi
+
+        if [[ "$IS_TTY" == true ]]; then
+            echo -ne "\r  ${CYAN}${spinner[$((elapsed % 10))]}${RESET} Booting OS... [${elapsed}s] "
+        elif (( elapsed > 0 && elapsed % 10 == 0 )); then
+            log_info "Waiting for the OS to boot... (${elapsed}s)"
+        fi
+
+        "$detect_fn" "$mode"
+        if [[ "$target" == "home" ]]; then
+            state="$H_STATE"
+        else
+            state="$W_STATE"
+        fi
+        if [[ "$state" == "ONLINE" ]]; then
+            [[ "$IS_TTY" == true ]] && echo ""
+            log_ok "System is online (${elapsed}s)."
+            handoff_to_target "$target"
+            exit 0
+        fi
+        sleep 2
+    done
+
+    [[ "$IS_TTY" == true ]] && echo ""
+    log_warn "Disk unlock was sent, but the OS did not answer within ${BOOT_TIMEOUT}s."
+    log_info "It may still be booting. Try: s ${target}"
+    exit 1
+}
+
 # Tailscale initrd probe: a real SSH banner on the -initrd node's SSH port
 # means the early-boot unlock prompt is ready (the host OS does not enable
 # Tailscale SSH). A bare TCP connect is not enough -- see probe_ssh_banner.
@@ -554,7 +680,7 @@ H_IP=""
 
 home_detect() {
     local mode="$1"
-    local ip
+    local ip stage
 
     H_STATE="OFFLINE"
     H_IP=""
@@ -569,16 +695,18 @@ home_detect() {
     done
 
     if [[ "$mode" == "lan" ]]; then
-        [[ -z "$(probe_tcp "$LAN_IP")" ]] && return 0
-        case "$(banner_stage "$UNLOCK_HOST")" in
-            EARLY) H_STATE="UNLOCK_READY"; H_IP="$LAN_IP" ;;
-            OS)    H_STATE="ONLINE";       H_IP="$LAN_IP" ;;
-            *)     H_STATE="AMBIGUOUS";    H_IP="$LAN_IP" ;;
+        stage="$(endpoint_stage "$LAN_IP" "$UNLOCK_PORT")"
+        case "$stage" in
+            EARLY)     H_STATE="UNLOCK_READY"; H_IP="$LAN_IP" ;;
+            OS)        H_STATE="ONLINE";       H_IP="$LAN_IP" ;;
+            AMBIGUOUS) H_STATE="AMBIGUOUS";    H_IP="$LAN_IP" ;;
         esac
     elif [[ "$mode" == "wg-jump" ]]; then
-        case "$(banner_stage "$UNLOCK_HOST_WG")" in
-            EARLY) H_STATE="UNLOCK_READY"; H_IP="$LAN_IP" ;;
-            OS)    H_STATE="ONLINE";       H_IP="$LAN_IP" ;;
+        stage="$(alias_stage "$UNLOCK_HOST_WG")"
+        case "$stage" in
+            EARLY)     H_STATE="UNLOCK_READY"; H_IP="$LAN_IP" ;;
+            OS)        H_STATE="ONLINE";       H_IP="$LAN_IP" ;;
+            AMBIGUOUS) H_STATE="AMBIGUOUS";    H_IP="$LAN_IP" ;;
         esac
     else
         if tailscale_initrd_ready; then
@@ -596,29 +724,29 @@ home_flow() {
     local waited limit elapsed
 
     local home_lan_ok=false
-    if ping_ok "$HOME_MODEM_LAN_IP"; then
+    if on_target_lan; then
+        home_lan_ok=true
+    elif ping_ok "$HOME_MODEM_LAN_IP"; then
         # Same-subnet or routed home LAN both count. The modem SSH check
         # covers the routed case (e.g. phone on a 192.168.100.x home network
         # reaching the 192.168.0.x modem LAN) while the target is powered
         # off: authenticating to our own modem as root is strong evidence
         # this is the home network, unlike a bare ping to a foreign .1.
-        if on_target_lan || [[ -n "$(probe_tcp "$LAN_IP")" ]] || ssh_ok "$HOME_MODEM_LAN_HOST"; then
+        if [[ -n "$(probe_tcp "$LAN_IP")" ]] || ssh_ok "$HOME_MODEM_LAN_HOST"; then
             home_lan_ok=true
         fi
     fi
 
     if $home_lan_ok; then
         mode="lan"
-    elif ping_ok "$HOME_WG_GW"; then
+    elif ping_ok "$HOME_WG_GW" && ssh_ok "$HOME_MODEM_WG_HOST"; then
         mode="wg-jump"
     elif tailscale_routing_up || tailscale_any_ready; then
         mode="tailscale"
+    elif ping_ok "$HOME_WG_GW"; then
+        die "Home modem is unreachable over WireGuard (${HOME_MODEM_WG_HOST} / ${HOME_MODEM_WG_IP})."
     else
         die "Home LAN modem (${HOME_MODEM_LAN_IP}), WireGuard (${HOME_WG_GW}), and Tailscale endpoints are unreachable from here. On mobile, join the home network or turn on a VPN app (Tailscale/WireGuard) first."
-    fi
-
-    if [[ "$mode" == "wg-jump" ]] && ! ssh_ok "$HOME_MODEM_WG_HOST"; then
-        die "Home modem is unreachable over WireGuard (${HOME_MODEM_WG_HOST} / ${HOME_MODEM_WG_IP})."
     fi
 
     case "$mode" in
@@ -639,7 +767,7 @@ home_flow() {
         ONLINE)
             echo -e "${GREEN}${BOLD}ONLINE${RESET} ${GRAY}(${H_IP})${RESET}"
             log_ok "System is up and the OS has booted."
-            log_info "To connect: s home"
+            handoff_to_target home
             exit 0
             ;;
         UNLOCK_READY)
@@ -705,17 +833,21 @@ home_flow() {
                 break
             fi
 
-            echo -ne "\r  ${CYAN}${spinner[$((elapsed % 10))]}${RESET} Waiting... [${elapsed}s] "
+            if [[ "$IS_TTY" == true ]]; then
+                echo -ne "\r  ${CYAN}${spinner[$((elapsed % 10))]}${RESET} Waiting... [${elapsed}s] "
+            elif (( elapsed > 0 && elapsed % 10 == 0 )); then
+                log_info "Waiting for unlock endpoint... (${elapsed}s)"
+            fi
             home_detect "$mode"
             case "$H_STATE" in
                 ONLINE)
-                    echo ""
+                    [[ "$IS_TTY" == true ]] && echo ""
                     log_ok "System booted to the OS (${elapsed}s)."
-                    log_info "To connect: s home"
+                    handoff_to_target home
                     exit 0
                     ;;
                 UNLOCK_READY)
-                    echo ""
+                    [[ "$IS_TTY" == true ]] && echo ""
                     break
                     ;;
             esac
@@ -779,20 +911,23 @@ home_flow() {
 
     if (( rc == 0 )); then
         log_ok "Unlock sent successfully."
-        exit 0
+        wait_for_boot_and_handoff home "$mode" home_detect
     fi
 
+    stage=""
     if [[ "$mode" == "tailscale" ]]; then
-        stage="tailscale"
+        if tailscale_os_ready; then
+            stage="OS"
+        fi
     elif [[ "$mode" == "lan" ]]; then
-        stage="$(banner_stage "$UNLOCK_HOST")"
+        stage="$(endpoint_stage "$LAN_IP" "$UNLOCK_PORT")"
     else
-        stage="$(banner_stage "$UNLOCK_HOST_WG")"
+        stage="$(alias_stage "$UNLOCK_HOST_WG")"
     fi
 
     if [[ "$stage" == "OS" ]]; then
         log_ok "System is already booted (OpenSSH)."
-        log_info "To connect: s home"
+        handoff_to_target home
         exit 0
     fi
 
@@ -816,18 +951,33 @@ W_PATH=""
 
 work_detect() {
     local mode="$1"
-    local -a candidates=("${REMOTE_ROUTES[@]}")
-    local -A reachable=()
-    local ip
-
-    [[ "$mode" == "lan" ]] && candidates+=("${OS_ROUTES[@]}" "$LAN_IP")
+    local ip stage
+    local -a reachable=()
 
     W_STATE="OFFLINE"
     W_IP=""
     W_PATH=""
 
-    # Tailscale paths come first: they work from anywhere and the initrd node
-    # is an unambiguous early-boot unlock endpoint.
+    # On the work LAN, probe local endpoints first so we do not pay for
+    # Tailscale timeouts when the workstation is reachable directly.
+    if [[ "$mode" == "lan" ]]; then
+        for ip in "${OS_ROUTES[@]}"; do
+            if [[ -n "$(probe_tcp "$ip")" ]]; then
+                W_STATE="ONLINE"
+                W_IP="$ip"
+                W_PATH="lan"
+                return 0
+            fi
+        done
+
+        stage="$(endpoint_stage "$LAN_IP" "$UNLOCK_PORT")"
+        case "$stage" in
+            EARLY)     W_STATE="REACHABLE"; W_IP="$LAN_IP"; W_PATH="lan"; return 0 ;;
+            OS)        W_STATE="ONLINE";    W_IP="$LAN_IP"; W_PATH="lan"; return 0 ;;
+            AMBIGUOUS) W_STATE="AMBIGUOUS"; W_IP="$LAN_IP"; W_PATH="lan"; return 0 ;;
+        esac
+    fi
+
     if tailscale_initrd_ready; then
         W_STATE="TS_READY"
         W_IP="$TS_INITRD_IP"
@@ -841,35 +991,21 @@ work_detect() {
         return 0
     fi
 
-    if (( ${#candidates[@]} == 0 )); then
+    if (( ${#REMOTE_ROUTES[@]} == 0 )); then
         return 0
     fi
 
     while IFS= read -r ip; do
-        [[ -n "$ip" ]] && reachable["$ip"]=1
-    done < <(probe_tcp "${candidates[@]}")
+        [[ -n "$ip" ]] && reachable+=("$ip")
+    done < <(probe_tcp "${REMOTE_ROUTES[@]}")
 
-    if [[ "$mode" == "lan" ]]; then
-        for ip in "${OS_ROUTES[@]}"; do
-            if [[ -n "${reachable[$ip]:-}" ]]; then
-                W_STATE="ONLINE"
-                W_IP="$ip"
-                return 0
-            fi
-        done
-    fi
-
-    for ip in "$LAN_IP" "${REMOTE_ROUTES[@]}"; do
-        if [[ -n "${reachable[$ip]:-}" ]]; then
-            W_STATE="REACHABLE"
-            W_IP="$ip"
-            if [[ "$mode" == "lan" && "$ip" == "$LAN_IP" ]]; then
-                W_PATH="lan"
-            else
-                W_PATH="wan"
-            fi
-            return 0
-        fi
+    for ip in "${reachable[@]}"; do
+        stage="$(endpoint_stage "$ip" "$UNLOCK_PORT")"
+        case "$stage" in
+            EARLY)     W_STATE="REACHABLE"; W_IP="$ip"; W_PATH="wan"; return 0 ;;
+            AMBIGUOUS) W_STATE="AMBIGUOUS"; W_IP="$ip"; W_PATH="wan"; return 0 ;;
+            OS)        W_STATE="ONLINE";    W_IP="$ip"; W_PATH="wan"; return 0 ;;
+        esac
     done
 }
 
@@ -891,15 +1027,20 @@ work_flow() {
         ONLINE)
             echo -e "${GREEN}${BOLD}ONLINE${RESET} ${GRAY}(${W_IP})${RESET}"
             log_ok "System is up and the OS has booted."
-            log_info "To connect: s work"
+            handoff_to_target work
             exit 0
             ;;
         TS_READY)
             echo -e "${YELLOW}${BOLD}EARLY-BOOT${RESET} ${GRAY}(${W_IP})${RESET}"
             log_ok "System is in early-boot (Tailscale SSH)."
             ;;
-        REACHABLE)
-            echo -e "${YELLOW}${BOLD}REACHABLE${RESET} ${GRAY}(${W_IP})${RESET}"
+        REACHABLE|AMBIGUOUS)
+            if [[ "$W_STATE" == "AMBIGUOUS" ]]; then
+                echo -e "${YELLOW}${BOLD}REACHABLE${RESET} ${GRAY}(${W_IP})${RESET}"
+                log_warn "Unlock port is open but the server type is unclear; attempting unlock anyway."
+            else
+                echo -e "${YELLOW}${BOLD}EARLY-BOOT${RESET} ${GRAY}(${W_IP})${RESET}"
+            fi
             ;;
         *)
             echo -e "${YELLOW}OFFLINE${RESET}"
@@ -950,17 +1091,21 @@ work_flow() {
                 break
             fi
 
-            echo -ne "\r  ${CYAN}${spinner[$((elapsed % 10))]}${RESET} Waiting... [${elapsed}s] "
+            if [[ "$IS_TTY" == true ]]; then
+                echo -ne "\r  ${CYAN}${spinner[$((elapsed % 10))]}${RESET} Waiting... [${elapsed}s] "
+            elif (( elapsed > 0 && elapsed % 10 == 0 )); then
+                log_info "Waiting for unlock endpoint... (${elapsed}s)"
+            fi
             work_detect "$mode"
             case "$W_STATE" in
                 ONLINE)
-                    echo ""
+                    [[ "$IS_TTY" == true ]] && echo ""
                     log_ok "System booted to the OS (${elapsed}s)."
-                    log_info "To connect: s work"
+                    handoff_to_target work
                     exit 0
                     ;;
-                REACHABLE|TS_READY)
-                    echo ""
+                REACHABLE|AMBIGUOUS|TS_READY)
+                    [[ "$IS_TTY" == true ]] && echo ""
                     break
                     ;;
             esac
@@ -986,7 +1131,7 @@ work_flow() {
         [[ "$choice" =~ ^[Nn]$ ]] && exit 0
         if [[ "$W_STATE" == "TS_READY" ]]; then
             connect_interactive "" "$W_IP" "$TS_SSH_PORT"
-        elif [[ "$mode" == "lan" ]]; then
+        elif [[ "$W_PATH" == "lan" ]]; then
             connect_interactive "$UNLOCK_HOST"
         else
             connect_interactive "" "$W_IP"
@@ -1002,7 +1147,7 @@ work_flow() {
         log_info "Falling back to manual password login."
         if [[ "$W_STATE" == "TS_READY" ]]; then
             connect_interactive "" "$W_IP" "$TS_SSH_PORT"
-        elif [[ "$mode" == "lan" ]]; then
+        elif [[ "$W_PATH" == "lan" ]]; then
             connect_interactive "$UNLOCK_HOST"
         else
             connect_interactive "" "$W_IP"
@@ -1013,7 +1158,7 @@ work_flow() {
     echo -e "${CYAN}🔓 Sending keyfile and booting to desktop (mode 2)...${RESET}"
     if [[ "$W_STATE" == "TS_READY" ]]; then
         send_keyfile "" "$W_IP" "$key_file" "$TS_SSH_PORT"
-    elif [[ "$mode" == "lan" ]]; then
+    elif [[ "$W_PATH" == "lan" ]]; then
         send_keyfile "$UNLOCK_HOST" "" "$key_file"
     else
         send_keyfile "" "$W_IP" "$key_file"
@@ -1022,6 +1167,13 @@ work_flow() {
 
     if (( rc == 0 )); then
         log_ok "Unlock sent successfully."
+        wait_for_boot_and_handoff work "$mode" work_detect
+    fi
+
+    work_detect "$mode"
+    if [[ "$W_STATE" == "ONLINE" ]]; then
+        log_ok "System is already booted (OpenSSH)."
+        handoff_to_target work
         exit 0
     fi
 
@@ -1038,114 +1190,17 @@ work_flow() {
 }
 
 # ==============================================================================
-# Windows it2 flow (no initramfs unlock: WoL + wait for sshd)
-# ==============================================================================
-
-IT2_STATE="OFFLINE"
-IT2_IP=""
-
-it2_detect() {
-    IT2_STATE="OFFLINE"
-    IT2_IP=""
-    if [[ -n "$(probe_tcp_port "$IT2_SSH_PORT" "$LAN_IP")" ]]; then
-        IT2_STATE="ONLINE"
-        IT2_IP="$LAN_IP"
-    fi
-}
-
-it2_flow() {
-    local mode router_ok=0 node limit elapsed start
-    local spinner=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
-
-    if on_target_lan; then
-        mode="lan"
-        log_info "Path: work LAN (${LAN_PREFIX}x)"
-    else
-        mode="remote"
-        log_info "Path: outside the work LAN (WAN)"
-    fi
-
-    echo -ne "${GRAY}[*] Checking ${TARGET_LABEL} state... ${RESET}"
-    it2_detect
-    if [[ "$IT2_STATE" == "ONLINE" ]]; then
-        echo -e "${GREEN}${BOLD}ONLINE${RESET} ${GRAY}(${IT2_IP})${RESET}"
-        log_ok "Server is up and sshd answers."
-        log_info "To connect: s it2"
-        exit 0
-    fi
-    echo -e "${YELLOW}OFFLINE${RESET}"
-
-    # --- wake ---------------------------------------------------------------
-    echo -e "\n${BOLD}[1/2] Sending Magic Packet...${RESET}"
-    if [[ "$mode" == "lan" ]]; then
-        log_step "broadcast L2 (${BROADCAST_IP})"
-        send_local_broadcast_magic_packet "$TARGET_MAC" "$BROADCAST_IP"
-    fi
-
-    for node in "${WAKE_ROUTERS[@]}"; do
-        log_step "wake via ${node} (direct ssh)"
-        if ssh_run "$node" "$WAKE_ROUTER_CMD" >/dev/null 2>&1; then
-            router_ok=1
-        fi
-    done
-
-    if (( ! router_ok )); then
-        if [[ "$mode" == "remote" ]]; then
-            die "No wake router was reachable (mastermind-mikrotik-router/mastermind-wan-mikrotik-router). Check the WAN/VPN connection."
-        fi
-        log_warn "No router confirmed the wake command; local broadcast was sent."
-    else
-        log_ok "WoL sent."
-    fi
-
-    if [[ "$mode" == "remote" ]]; then
-        log_info "Wake packet sent over the WAN. sshd on ${LAN_IP} is not reachable from here,"
-        log_info "so reachability cannot be verified remotely. Give it 1-2 minutes, then: s it2"
-        exit 0
-    fi
-
-    # --- wait ---------------------------------------------------------------
-    limit="$IT2_READY_TIMEOUT"
-    echo -e "\n${BOLD}[2/2] Waiting for SSH (port ${IT2_SSH_PORT})...${RESET}"
-    start=$(date +%s)
-    while true; do
-        elapsed=$(( $(date +%s) - start ))
-        if (( elapsed >= limit )); then
-            break
-        fi
-        echo -ne "\r  ${CYAN}${spinner[$((elapsed % 10))]}${RESET} Waiting... [${elapsed}s] "
-        it2_detect
-        if [[ "$IT2_STATE" == "ONLINE" ]]; then
-            echo ""
-            log_ok "Server is up (${elapsed}s)."
-            log_info "To connect: s it2"
-            exit 0
-        fi
-        sleep 2
-    done
-
-    echo ""
-    log_err "Server did not answer on port ${IT2_SSH_PORT} within ${limit}s."
-    if [[ "$mode" == "remote" ]]; then
-        log_info "Remote wake needs the mastermind WAN router; the SSH probe still targets the LAN IP."
-    fi
-    exit 1
-}
-
-# ==============================================================================
 # Main
 # ==============================================================================
 
-clear 2>/dev/null || true
 echo -e "${BOLD}${BLUE}====================================================${RESET}"
 echo -e "${BOLD}${CYAN}          ⚡ SMART WAKE-ON-LAN CONTROLLER ⚡        ${RESET}"
 echo -e "${BOLD}${BLUE}====================================================${RESET}"
 echo -e "${GRAY}Target Host:${RESET} ${TARGET_LABEL} (${BOLD}${TARGET_MAC}${RESET})\n"
 
 case "$TARGET" in
-    home)        home_flow ;;
-    it2)           it2_flow ;;
-    *)           work_flow ;;
+    home) home_flow ;;
+    work) work_flow ;;
 esac
 
 exit 0

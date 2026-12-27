@@ -7,24 +7,30 @@
 # Visual Debugging & Overlay Message on Plymouth Screen
 #
 # Installs early-boot LUKS remote unlock (TinySSH LAN, Tailscale, or hybrid)
-# with a lock-screen status panel, QR codes, resilient cryptsetup_shell, and a
+# with a verified boot-stage checklist, resilient cryptsetup_shell, and a
 # one-boot autologin guard after secure remote unlocks.
 #
-# Usage: earlyboot-unlock.sh [install [lan|tailscale|hybrid]|uninstall|status]
-# Removable with: cm patch earlyboot-unlock uninstall
+# Usage: earlyboot-unlock.sh [--yes] [--port N] [install [lan|tailscale|hybrid]|uninstall|status]
+# Removable with: cm patch earlyboot-unlock uninstall --yes
 # ==============================================================================
 
 set -euo pipefail
 
-# ANSI Colors
-RED='\033[1;31m'
-GREEN='\033[1;32m'
-YELLOW='\033[1;33m'
-BLUE='\033[1;34m'
-CYAN='\033[1;36m'
-WHITE='\033[1;37m'
-MAGENTA='\033[1;35m'
-NC='\033[0m'
+# ANSI Colors (disabled when not interactive or NO_COLOR is set)
+IS_TTY=false
+[[ -t 0 && -t 1 ]] && IS_TTY=true
+if [[ "$IS_TTY" == true && -z "${NO_COLOR:-}" ]]; then
+    RED='\033[1;31m'
+    GREEN='\033[1;32m'
+    YELLOW='\033[1;33m'
+    BLUE='\033[1;34m'
+    CYAN='\033[1;36m'
+    WHITE='\033[1;37m'
+    MAGENTA='\033[1;35m'
+    NC='\033[0m'
+else
+    RED='' GREEN='' YELLOW='' BLUE='' CYAN='' WHITE='' MAGENTA='' NC=''
+fi
 
 # Drop-in Paths (Must sort AFTER omarchy_hooks.conf in sort -V order)
 HOOKS_CONF="/etc/mkinitcpio.conf.d/remote-unlock.conf"
@@ -38,18 +44,127 @@ HOOK_NETCONF_RUN="/etc/initcpio/hooks/netconf"
 TINYSSH_DIR="/etc/tinyssh"
 PACMAN_HOOK="/etc/pacman.d/hooks/mkinitcpio-tailscale.hook"
 
-SSH_PORT="22456"
+SSH_PORT="${EARLYBOOT_SSH_PORT:-22456}"
+ASSUME_YES=false
 
-# Elevate to root for install/uninstall; preserve arguments (and optional mode).
+get_user_home() {
+    local user_name="${SUDO_USER:-$USER}"
+    getent passwd "${user_name}" 2>/dev/null | cut -d: -f6
+}
+
+validate_port() {
+    if [[ ! "$SSH_PORT" =~ ^[0-9]+$ ]] || (( 10#$SSH_PORT < 1 || 10#$SSH_PORT > 65535 )); then
+        printf "${RED}[✗] Invalid port: %s (expected 1-65535)${NC}\n" "$SSH_PORT" >&2
+        exit 1
+    fi
+    SSH_PORT=$((10#$SSH_PORT))
+}
+
+# Elevate to root for install/uninstall, preserving flags and mode.
 require_root() {
-    if [ "$EUID" -eq 0 ]; then
+    if [[ "$EUID" -eq 0 ]]; then
         return 0
     fi
-    printf "${BLUE}→ This patch needs root; re-running with sudo...${NC}\n"
-    if [ -n "${EARLYBOOT_MODE:-}" ]; then
-        exec sudo --preserve-env=EARLYBOOT_MODE -- "$0" "$@"
+    printf "${BLUE}→ This action needs root; re-running with sudo...${NC}\n"
+    exec sudo --preserve-env=EARLYBOOT_MODE,EARLYBOOT_SSH_PORT -- "$0" "$@"
+}
+
+# Pick one option with an interactive menu (gum/whiptail/dialog), falling back
+# to a numbered prompt. Options are passed as "tag Label" strings; prints tag.
+choose_tag() {
+    local prompt="$1"
+    shift
+    local -a options=("$@")
+    local selection=""
+    [[ "$IS_TTY" == true ]] || return 1
+    (( ${#options[@]} > 0 )) || return 1
+
+    if command -v gum >/dev/null 2>&1; then
+        # Pass options as arguments and keep stderr attached to the terminal:
+        # gum renders its interactive UI on stderr while printing the selected
+        # line on stdout (captured here).
+        selection="$(gum choose --header "$prompt" --height $(( ${#options[@]} + 3 )) -- "${options[@]}" || true)"
+        [[ -n "$selection" ]] || return 1
+        printf '%s' "${selection%% *}"
+        return 0
     fi
-    exec sudo -- "$0" "$@"
+
+    if command -v whiptail >/dev/null 2>&1 || command -v dialog >/dev/null 2>&1; then
+        local -a menu_args=()
+        local opt tag label
+        for opt in "${options[@]}"; do
+            tag="${opt%% *}"
+            label="${opt#* }"
+            menu_args+=("$tag" "$label")
+        done
+        if command -v whiptail >/dev/null 2>&1; then
+            selection="$(whiptail --title "Early-Boot Remote Unlock" --menu "$prompt" 20 78 10 "${menu_args[@]}" 3>&1 1>&2 2>&3 || true)"
+        else
+            selection="$(dialog --title "Early-Boot Remote Unlock" --menu "$prompt" 20 78 10 "${menu_args[@]}" 3>&1 1>&2 2>&3 || true)"
+        fi
+        [[ -n "$selection" ]] || return 1
+        printf '%s' "$selection"
+        return 0
+    fi
+
+    local idx=1 choice=""
+    {
+        printf '%s\n' "$prompt"
+        for opt in "${options[@]}"; do
+            printf '  %d) %s\n' "$idx" "${opt#* }"
+            idx=$((idx + 1))
+        done
+    } >&2
+    read -r -p "Choice [1-${#options[@]}]: " choice || return 1
+    if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#options[@]} )); then
+        selection="${options[$((choice - 1))]}"
+        printf '%s' "${selection%% *}"
+        return 0
+    fi
+    for opt in "${options[@]}"; do
+        if [[ "${opt%% *}" == "$choice" ]]; then
+            printf '%s' "$choice"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Yes/no confirmation. --yes skips prompts; non-interactive runs without
+# --yes are refused so destructive actions are never implicit.
+confirm_action() {
+    local prompt="$1"
+    [[ "$ASSUME_YES" == true ]] && return 0
+    if [[ "$IS_TTY" != true ]]; then
+        printf "${RED}Confirmation required; re-run with --yes for non-interactive use.${NC}\n" >&2
+        return 1
+    fi
+
+    if command -v gum >/dev/null 2>&1; then
+        gum confirm --affirmative "Yes" --negative "No" "$prompt"
+        return $?
+    fi
+    if command -v whiptail >/dev/null 2>&1; then
+        whiptail --title "Confirm" --yesno "$prompt" 14 78
+        return $?
+    fi
+    local answer=""
+    read -r -p "$prompt [y/N]: " answer || return 1
+    [[ "$answer" =~ ^[Yy]$ ]]
+}
+
+current_installed_mode() {
+    [[ -f "$HOOKS_CONF" ]] || return 0
+    local has_tinyssh=0 has_tailscale=0
+    grep -q 'tinyssh' "$HOOKS_CONF" && has_tinyssh=1
+    grep -q 'tailscale' "$HOOKS_CONF" && has_tailscale=1
+    if [[ "$has_tinyssh" -eq 1 && "$has_tailscale" -eq 1 ]]; then
+        echo "hybrid"
+    elif [[ "$has_tinyssh" -eq 1 ]]; then
+        echo "lan"
+    elif [[ "$has_tailscale" -eq 1 ]]; then
+        echo "tailscale"
+    fi
 }
 
 # Auto-detect physical ethernet interface & kernel driver module
@@ -148,7 +263,7 @@ detect_profile() {
     esac
 }
 
-# Resolve the Tailscale IPv4 of the *-initrd node for the lock screen hint/QR.
+# Resolve the Tailscale IPv4 of the *-initrd node for status/hints.
 detect_tailscale_initrd_ip() {
     local detected=""
     if command -v tailscale >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
@@ -179,7 +294,6 @@ for node in nodes:
 }
 
 show_banner() {
-    clear 2>/dev/null || true
     local ip_info="DHCP (Auto IP & DNS)"
     if [ -n "${STATIC_IP:-}" ]; then
         ip_info="Static (${STATIC_IP} / GW: ${GATEWAY})"
@@ -243,7 +357,15 @@ install_dependencies() {
             printf "\n${YELLOW}⚠️  Tailscale registration key for early boot not found.${NC}\n"
             printf "${CYAN}▷ Starting early-boot node registration with tag:initrd...${NC}\n"
             printf "${WHITE}Please open the following link in a browser and approve it:${NC}\n\n"
-            setup-initcpio-tailscale --advertise-tags=tag:initrd || true
+            if ! setup-initcpio-tailscale --advertise-tags=tag:initrd; then
+                printf "${RED}[✗] Tailscale initrd registration failed. Re-run setup-initcpio-tailscale --advertise-tags=tag:initrd, then install again.${NC}\n"
+                exit 1
+            fi
+            if [[ ! -d /etc/initcpio/tailscale ]] || [[ -z "$(ls -A /etc/initcpio/tailscale 2>/dev/null)" ]]; then
+                printf "${RED}[✗] Tailscale initrd registration produced no files in /etc/initcpio/tailscale.${NC}\n"
+                exit 1
+            fi
+            printf "${GREEN}[✓] Tailscale initrd node registered.${NC}\n"
         else
             printf "${GREEN}[✓] Tailscale registration key for early boot found at /etc/initcpio/tailscale.${NC}\n"
         fi
@@ -566,6 +688,59 @@ setup_remote_unlock_hook() {
     cat > "${HOOK_REMOTE_UNLOCK_RUN}" << 'EOF'
 #!/usr/bin/ash
 
+_remote_unlock_net_ready ()
+{
+    /sbin/ip -4 -o addr show scope global 2>/dev/null | grep -q 'inet '
+}
+
+# Verify the TinySSH listener itself: live tcpsvd process plus a real LISTEN
+# socket on the configured port (not just a PID file or an IP address).
+_remote_unlock_lan_ready ()
+{
+    [ -r /run/tinysshd.pid ] || return 1
+    pid=$(cat /run/tinysshd.pid 2>/dev/null)
+    [ -n "$pid" ] && [ -d "/proc/$pid" ] || return 1
+    [ -r "/proc/$pid/comm" ] || return 1
+    cmdname=$(cat "/proc/$pid/comm" 2>/dev/null)
+    case "$cmdname" in tcpsvd*) ;; *) return 1 ;; esac
+    state=$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null)
+    [ "$state" != "Z" ] || return 1
+    hex="{{SSH_PORT_HEX}}"
+    for table in /proc/net/tcp /proc/net/tcp6; do
+        [ -r "$table" ] || continue
+        while read -r _slot local_addr _rem _st _rest; do
+            case "$local_addr" in
+                *:"$hex")
+                    [ "$_st" = "0A" ] && return 0
+                    ;;
+            esac
+        done < "$table"
+    done
+    return 1
+}
+
+# Verify the Tailscale daemon is alive, has created its control socket and
+# holds active network sockets. If the CLI is bundled, also require a real
+# Tailscale IPv4 address from the daemon.
+_remote_unlock_ts_ready ()
+{
+    [ -r /run/tailscaled.pid ] || return 1
+    pid=$(cat /run/tailscaled.pid 2>/dev/null)
+    [ -n "$pid" ] && [ -d "/proc/$pid" ] || return 1
+    [ -r "/proc/$pid/comm" ] || return 1
+    cmdname=$(cat "/proc/$pid/comm" 2>/dev/null)
+    case "$cmdname" in tailscaled*) ;; *) return 1 ;; esac
+    state=$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null)
+    [ "$state" != "Z" ] || return 1
+    [ -e /run/tailscale/tailscaled.sock ] || return 1
+    ls -l "/proc/$pid/fd" 2>/dev/null | grep -q 'socket:\[' || return 1
+    if command -v tailscale >/dev/null 2>&1; then
+        ts_ip=$(tailscale --socket=/run/tailscale/tailscaled.sock ip -4 2>/dev/null | head -n1)
+        [ -n "$ts_ip" ] || return 1
+    fi
+    return 0
+}
+
 _start_remote_unlock_monitor ()
 {
     [ -f "/run/remote-unlock-monitor.pid" ] && return 0
@@ -573,74 +748,49 @@ _start_remote_unlock_monitor ()
 
     (
         last_msg=""
-        final_msg=""
+        emit_status ()
+        {
+            if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
+                plymouth display-message --text="$1" 2>/dev/null || true
+            fi
+        }
+
+        net=0; lan=0; ts=0; ready=0
         # Loop dynamically until the LUKS volume is open; no arbitrary timeout.
         while :; do
             cryptname=$(cat /.cryptname 2>/dev/null || echo root)
             [ -e "/dev/mapper/${cryptname}" ] || [ -f "/.done" ] && break
 
-            my_ip=""
-            if [ -f /ip_opts ]; then
-                . /ip_opts
-                [ -n "${address}" ] && my_ip="${address}"
+            net=0; lan=0; ts=0
+            _remote_unlock_net_ready && net=1
+            if [ "{{LAN_ENABLED}}" = "true" ]; then
+                _remote_unlock_lan_ready && lan=1
             fi
-            if [ -z "${my_ip}" ]; then
-                my_ip=$(/sbin/ip -4 addr show dev {{INTERFACE}} 2>/dev/null | grep inet | awk '{print $2}' | cut -d/ -f1 | head -n1 || true)
-            fi
-            if [ -z "${my_ip}" ]; then
-                my_ip=$(/sbin/ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1 || true)
+            if [ "{{TS_ENABLED}}" = "true" ]; then
+                _remote_unlock_ts_ready && ts=1
             fi
 
-            ts_running=0
-            if [ "{{TS_ENABLED}}" = "true" ] && [ -f /run/tailscaled.pid ] &&
-               kill -0 "$(cat /run/tailscaled.pid 2>/dev/null)" 2>/dev/null; then
-                ts_running=1
+            lan_ok="$lan"
+            [ "{{LAN_ENABLED}}" = "true" ] || lan_ok=1
+            ts_ok="$ts"
+            [ "{{TS_ENABLED}}" = "true" ] || ts_ok=1
+            ready=0
+            if [ "$net" = "1" ] && [ "$lan_ok" = "1" ] && [ "$ts_ok" = "1" ]; then
+                ready=1
             fi
 
-            if [ "{{LAN_ENABLED}}" = "true" ] && [ -n "${my_ip}" ]; then
-                if [ "{{TS_ENABLED}}" = "true" ]; then
-                    if [ "$ts_running" = "1" ] && [ -n "{{TS_IP}}" ]; then
-                        msg="Remote unlock ready"
-                    elif [ "$ts_running" = "1" ]; then
-                        msg="LAN ready, Tailscale ready"
-                    else
-                        msg="LAN ready, starting Tailscale"
-                    fi
-                else
-                    msg="Remote unlock ready"
-                fi
-            elif [ "{{TS_ENABLED}}" = "true" ]; then
-                if [ "$ts_running" = "1" ] && [ -n "${my_ip}" ]; then
-                    msg="Remote unlock ready"
-                elif [ "$ts_running" = "1" ]; then
-                    msg="Waiting for network"
-                elif [ -n "${my_ip}" ]; then
-                    msg="Waiting for Tailscale"
-                else
-                    msg="Waiting for network"
-                fi
-            else
-                msg="Waiting for network"
-            fi
-
+            msg="OMARCHY_REMOTE_UNLOCK v1 net=${net} lan_enabled={{LAN_ENABLED_NUM}} lan=${lan} ts_enabled={{TS_ENABLED_NUM}} ts=${ts} ready=${ready} unlocked=0 secure=0"
             # Anti-flicker: only update the splash when content actually changes.
             if [ "${msg}" != "${last_msg}" ]; then
-                if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
-                    plymouth display-message --text="${msg}" 2>/dev/null || true
-                fi
+                emit_status "${msg}"
                 last_msg="${msg}"
             fi
             sleep 1
         done
 
-        if [ -f "/run/luks-remote-unlock" ]; then
-            final_msg="Disk unlocked remotely (secure); boot continues..."
-        else
-            final_msg="Disk unlocked; boot continues..."
-        fi
-        if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
-            plymouth display-message --text="${final_msg}" 2>/dev/null || true
-        fi
+        secure=0
+        [ -f "/run/luks-remote-unlock" ] && secure=1
+        emit_status "OMARCHY_REMOTE_UNLOCK v1 net=${net} lan_enabled={{LAN_ENABLED_NUM}} lan=${lan} ts_enabled={{TS_ENABLED_NUM}} ts=${ts} ready=${ready} unlocked=1 secure=${secure}"
     ) &
 }
 
@@ -703,7 +853,7 @@ echo "=========================================================="
 echo " Omarchy Early-Boot Remote Disk Unlock (LUKS)"
 echo " Target: ${cryptdev} -> /dev/mapper/${cryptname}"
 echo " Enter the LUKS passphrase to unlock the system."
-echo " Type 'shell' to open an emergency recovery shell."
+echo " Type 'shell' or '!shell' to open an emergency recovery shell."
 echo "=========================================================="
 echo ""
 
@@ -726,8 +876,8 @@ while [ $attempt -le $max_attempts ]; do
     fi
     echo ""
 
-    if [ "$pass" = "shell" ]; then
-        echo "Entering emergency recovery shell. Type 'exit' to return to unlock prompt."
+    if [ "$pass" = "shell" ] || [ "$pass" = "!shell" ]; then
+        echo "Opening emergency recovery shell. Type 'exit' to return to the unlock prompt."
         /bin/sh
         continue
     fi
@@ -738,10 +888,10 @@ while [ $attempt -le $max_attempts ]; do
 
     if printf '%s' "$pass" | cryptsetup open --type luks --test-passphrase "$cryptdev" $cryptargs --key-file=- ; then
         echo ""
-        echo "Passphrase accepted! Select boot mode:"
-        echo "  [1] Secure (skip desktop autologin - default)"
-        echo "  [2] Normal (autologin to desktop)"
-        printf "Choice [1/2]: "
+        echo "[✓] Passphrase accepted. Select boot mode:"
+        echo "  [1] Secure  (skip desktop autologin - default)"
+        echo "  [2] Normal  (autologin to desktop)"
+        printf "Boot mode [1/2] (default 1): "
         IFS= read -r boot_mode || boot_mode=""
         mkdir -p /run
         case "$boot_mode" in
@@ -758,17 +908,14 @@ while [ $attempt -le $max_attempts ]; do
         if printf '%s' "$pass" | cryptsetup open --type luks "$cryptdev" "$cryptname" $cryptargs --key-file=- ; then
             echo > /.done
             killall -q cryptsetup 2>/dev/null || true
-            if command -v plymouth >/dev/null 2>&1 && plymouth --ping 2>/dev/null; then
-                plymouth display-message --text="Disk unlocked remotely; boot continues..." 2>/dev/null || true
-            fi
-            echo "Disk unlocked successfully! Boot continues."
+            echo "[✓] Disk unlocked. Boot continues..."
             exit 0
         else
-            echo "[!] Failed to open LUKS volume."
+            echo "[✗] Failed to open the LUKS volume."
             attempt=$((attempt + 1))
         fi
     else
-        echo "[!] Passphrase incorrect."
+        echo "[✗] Passphrase rejected."
         attempt=$((attempt + 1))
     fi
 done
@@ -795,20 +942,8 @@ INSIDE_SHELL
     # Patch only the initramfs copy; the real root's login greeter stays untouched.
     local splash_dir="${BUILDROOT}/usr/lib/omarchy-splash/ui"
     if [[ -d "${splash_dir}" && -f "${splash_dir}/Splash.qml" ]]; then
-        if command -v qrencode >/dev/null 2>&1; then
-            if [[ -n "{{LAN_IP}}" && "{{LAN_ENABLED}}" == "true" ]]; then
-                qrencode -t PNG -l M -s 4 -m 2 -o "${splash_dir}/remote-unlock-qr-lan.png" \
-                    "ssh -p {{SSH_PORT}} root@{{LAN_IP}}" 2>/dev/null || true
-            fi
-            if [[ -n "{{TS_IP}}" && "{{TS_ENABLED}}" == "true" ]]; then
-                qrencode -t PNG -l M -s 4 -m 2 -o "${splash_dir}/remote-unlock-qr-ts.png" \
-                    "ssh {{TS_PORT_FLAG}}root@{{TS_IP}}" 2>/dev/null || true
-            fi
-        fi
-
         if command -v python3 >/dev/null 2>&1; then
             python3 - "${splash_dir}" << 'PATCH_SPLASH'
-import base64
 import pathlib
 import sys
 
@@ -834,184 +969,51 @@ old_message = """  // A boot hook's message, under the field or the bar.
   }
 """
 
-lan_enabled = "{{LAN_ENABLED}}" == "true"
-ts_enabled = "{{TS_ENABLED}}" == "true"
-lan_ip = "{{LAN_IP}}"
-ts_ip = "{{TS_IP}}"
-ssh_port = "{{SSH_PORT}}"
-lan_cmd = f"ssh -p {ssh_port} root@{lan_ip}" if lan_enabled and lan_ip else ""
-ts_cmd = f"ssh {{TS_PORT_FLAG}}root@{ts_ip}" if ts_enabled and ts_ip else ""
-
-
-def qml_escape(value):
-    return value.replace("\\", "\\\\").replace('"', '\\"')
-
-
-def endpoint_row(label, command):
-    return r'''          Row {
-            spacing: 12
-            Rectangle {
-              width: 92
-              height: 30
-              radius: 8
-              color: Qt.tint(window.colors.background, Qt.alpha(window.colors.accent, 0.16))
-              border.width: 1
-              border.color: Qt.tint(window.colors.background, Qt.alpha(window.colors.accent, 0.34))
-              Text {
-                anchors.centerIn: parent
-                text: "__LABEL__"
-                textFormat: Text.PlainText
-                font.family: mono.name
-                font.pixelSize: 12
-                font.weight: Font.DemiBold
-                color: window.colors.foreground
-              }
-            }
-            Text {
-              width: remoteEndpoints.width - 104
-              height: 30
-              verticalAlignment: Text.AlignVCenter
-              text: "__COMMAND__"
-              textFormat: Text.PlainText
-              elide: Text.ElideRight
-              font.family: mono.name
-              font.pixelSize: 18
-              color: window.colors.foreground
-            }
-          }'''.replace("__LABEL__", qml_escape(label)).replace("__COMMAND__", qml_escape(command))
-
-
-endpoints = []
-if lan_cmd:
-    endpoints.append(("LAN", lan_cmd))
-if ts_cmd:
-    endpoints.append(("Tailscale", ts_cmd))
-endpoint_rows = "\n\n".join(endpoint_row(label, command) for label, command in endpoints)
-
-
-def qr_tile(label, filename):
-    png = splash_dir / filename
-    if not png.exists():
-        return None
-    # Embed the PNG as a data URL so the QR keeps drawing even after
-    # switch_root replaces the initramfs root (and needs no file lookup).
-    encoded = base64.b64encode(png.read_bytes()).decode("ascii")
-    return r'''            Column {
-              spacing: 7
-              Rectangle {
-                width: 112
-                height: 112
-                radius: 10
-                color: "#ffffff"
-                border.width: 1
-                border.color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.18))
-                Image {
-                  anchors.fill: parent
-                  anchors.margins: 6
-                  source: "data:image/png;base64,__SOURCE__"
-                  sourceSize.width: 100
-                  sourceSize.height: 100
-                  fillMode: Image.PreserveAspectFit
-                  smooth: false
-                }
-              }
-              Text {
-                width: 112
-                horizontalAlignment: Text.AlignHCenter
-                text: "__LABEL__"
-                textFormat: Text.PlainText
-                font.family: mono.name
-                font.pixelSize: 12
-                color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.62))
-              }
-            }'''.replace("__SOURCE__", encoded).replace("__LABEL__", qml_escape(label))
-
-
-qr_tiles = []
-for label, filename, command in (
-    ("LAN", "remote-unlock-qr-lan.png", lan_cmd),
-    ("Tailscale", "remote-unlock-qr-ts.png", ts_cmd),
-):
-    if not command:
-        continue
-    tile = qr_tile(label, filename)
-    if tile:
-        qr_tiles.append(tile)
-
-has_qr = "true" if qr_tiles else "false"
-qr_width = 112 * len(qr_tiles) + 14 * max(0, len(qr_tiles) - 1)
-
-if qr_tiles:
-    qr_block = r'''        Item {
-          id: remoteQrArea
-          visible: remoteUnlockCard.showQr
-          width: __QR_WIDTH__
-          height: 150
-
-          Row {
-            anchors.centerIn: parent
-            spacing: 14
-
-__QR_TILES__
-          }
-        }'''.replace("__QR_WIDTH__", str(qr_width)).replace("__QR_TILES__", "\n\n".join(qr_tiles))
-else:
-    qr_block = r'''        Item {
-          id: remoteQrArea
-          visible: false
-          width: 0
-          height: 0
-        }'''
-
-if endpoints:
-    body_block = r'''      Row {
-        id: remoteBody
-        width: parent.width
-        spacing: 24
-
-        Column {
-          id: remoteEndpoints
-          anchors.verticalCenter: parent.verticalCenter
-          width: parent.width - (remoteQrArea.visible ? remoteQrArea.width + parent.spacing : 0)
-          spacing: 10
-
-__ENDPOINT_ROWS__
-        }
-
-__QR_BLOCK__
-      }'''.replace("__ENDPOINT_ROWS__", endpoint_rows).replace("__QR_BLOCK__", qr_block)
-else:
-    body_block = r'''      Text {
-        width: parent.width
-        text: "Enter the LUKS passphrase locally, or connect over SSH to unlock."
-        textFormat: Text.PlainText
-        wrapMode: Text.WordWrap
-        font.family: mono.name
-        font.pixelSize: 15
-        color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.72))
-      }'''
-
-new_message = r'''  // omarchy-earlyboot-remote-unlock: unified remote unlock status card.
+new_message = r"""  // omarchy-earlyboot-remote-unlock: verified boot-stage checklist card.
   Rectangle {
     id: remoteUnlockCard
     readonly property string rawMessage: window.shell.message ?? ""
-    readonly property bool showQr: parent.width >= 980 && __HAS_QR__
-    readonly property bool remoteReady: rawMessage.indexOf("Remote unlock ready") >= 0 || rawMessage.indexOf("LAN ready") >= 0 || rawMessage.indexOf("Disk unlocked") >= 0
-    readonly property string statusText: {
-      var m = rawMessage
-      if (m === "") return ""
-      if (m.indexOf("Disk unlocked") === 0) return m.split("\n")[0]
-      if (m.indexOf("LAN ready, starting Tailscale") >= 0) return "LAN ready · starting Tailscale..."
-      if (m.indexOf("LAN ready, Tailscale ready") >= 0) return "LAN ready · Tailscale ready"
-      if (m.indexOf("Waiting for Tailscale") >= 0 || m.indexOf("waiting for Tailscale") >= 0) return "Waiting for Tailscale..."
-      if (m.indexOf("Waiting for network") >= 0 || m.indexOf("waiting for network") >= 0) return "Waiting for network..."
-      if (m.indexOf("Remote unlock ready") >= 0) return "Ready for remote unlock"
-      return m.split("\n")[0]
+    readonly property var parsedStatus: {
+      var raw = rawMessage.trim()
+      if (raw.indexOf("OMARCHY_REMOTE_UNLOCK ") !== 0) return null
+      var parts = raw.split(" ")
+      var map = {}
+      for (var i = 0; i < parts.length; i++) {
+        var kv = parts[i].split("=")
+        if (kv.length >= 2) map[kv[0]] = kv.slice(1).join("=")
+      }
+      return map
     }
+    readonly property bool structured: parsedStatus !== null
+    readonly property bool netDone: structured && parsedStatus.net === "1"
+    readonly property bool lanEnabled: structured && parsedStatus.lan_enabled === "1"
+    readonly property bool lanDone: structured && parsedStatus.lan === "1"
+    readonly property bool tsEnabled: structured && parsedStatus.ts_enabled === "1"
+    readonly property bool tsDone: structured && parsedStatus.ts === "1"
+    readonly property bool unlocked: structured && parsedStatus.unlocked === "1"
+    readonly property bool secureBoot: structured && parsedStatus.secure === "1"
+    readonly property bool ready: structured && parsedStatus.ready === "1"
+    readonly property string title: {
+      if (!structured) return rawMessage.split("\n")[0]
+      if (unlocked) return "Disk unlocked - continuing boot"
+      if (ready) return "Ready for remote unlock"
+      if (!netDone) return "Waiting for network"
+      if (lanEnabled && !lanDone && tsEnabled && !tsDone) return "Waiting for TinySSH and Tailscale"
+      if (lanEnabled && !lanDone) return "Waiting for TinySSH listener"
+      if (tsEnabled && !tsDone) return "Waiting for Tailscale"
+      return "Preparing remote unlock"
+    }
+    readonly property string subtitle: {
+      if (!structured) return ""
+      if (unlocked) return secureBoot ? "Secure mode - autologin disabled" : "Normal mode - autologin enabled"
+      if (ready) return "Listening endpoints verified"
+      return "Steps tick when each service is verified"
+    }
+    readonly property string pendingColor: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.5))
 
     visible: rawMessage !== ""
-    width: Math.min(parent.width - 64, showQr ? 840 : 620)
-    height: remotePanel.implicitHeight + 40
+    width: Math.min(parent.width - 64, 600)
+    height: remotePanel.implicitHeight + 36
     x: (parent.width - width) / 2
     y: field.y + field.height + 22
     radius: 16
@@ -1031,19 +1033,22 @@ new_message = r'''  // omarchy-earlyboot-remote-unlock: unified remote unlock st
     Column {
       id: remotePanel
       x: 20
-      y: 20
+      y: 18
       width: parent.width - 40
-      spacing: 14
+      spacing: 11
 
       Row {
         spacing: 10
+        width: parent.width
 
         Rectangle {
           width: 10
           height: 10
           radius: 5
           anchors.verticalCenter: parent.verticalCenter
-          color: remoteUnlockCard.remoteReady ? window.colors.accent : Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.55))
+          color: (remoteUnlockCard.ready || remoteUnlockCard.unlocked)
+            ? window.colors.accent
+            : Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.55))
         }
 
         Text {
@@ -1053,43 +1058,440 @@ new_message = r'''  // omarchy-earlyboot-remote-unlock: unified remote unlock st
           font.family: mono.name
           font.pixelSize: 12
           font.weight: Font.DemiBold
-          font.letterSpacing: 1.4
+          font.letterSpacing: 1.3
           color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.62))
         }
+      }
 
-        Rectangle {
-          width: 1
-          height: 14
-          anchors.verticalCenter: parent.verticalCenter
-          color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.22))
-        }
+      Text {
+        width: parent.width
+        text: remoteUnlockCard.title
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        font.family: mono.name
+        font.pixelSize: 18
+        font.weight: Font.DemiBold
+        color: window.colors.foreground
+      }
 
-        Text {
-          anchors.verticalCenter: parent.verticalCenter
-          text: remoteUnlockCard.statusText
-          textFormat: Text.PlainText
-          font.family: mono.name
-          font.pixelSize: 16
-          color: window.colors.foreground
-        }
+      Text {
+        width: parent.width
+        visible: remoteUnlockCard.subtitle !== ""
+        text: remoteUnlockCard.subtitle
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        font.family: mono.name
+        font.pixelSize: 13
+        color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.62))
       }
 
       Rectangle {
         width: parent.width
         height: 1
+        visible: remoteUnlockCard.structured
         color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.12))
       }
 
-__BODY_BLOCK__
+      Row {
+        width: parent.width
+        spacing: 10
+        visible: remoteUnlockCard.structured
+
+        Text {
+          width: 18
+          text: remoteUnlockCard.netDone ? "✓" : "○"
+          font.family: mono.name
+          font.pixelSize: 15
+          color: remoteUnlockCard.netDone ? window.colors.accent : remoteUnlockCard.pendingColor
+        }
+        Text {
+          width: 132
+          text: "Network"
+          font.family: mono.name
+          font.pixelSize: 14
+          color: remoteUnlockCard.netDone ? window.colors.foreground : Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.6))
+        }
+        Text {
+          text: remoteUnlockCard.netDone ? "verified" : "waiting"
+          font.family: mono.name
+          font.pixelSize: 13
+          color: remoteUnlockCard.netDone ? window.colors.accent : remoteUnlockCard.pendingColor
+        }
+      }
+
+      Row {
+        width: parent.width
+        spacing: 10
+        visible: remoteUnlockCard.structured && remoteUnlockCard.lanEnabled
+
+        Text {
+          width: 18
+          text: remoteUnlockCard.lanDone ? "✓" : "○"
+          font.family: mono.name
+          font.pixelSize: 15
+          color: remoteUnlockCard.lanDone ? window.colors.accent : remoteUnlockCard.pendingColor
+        }
+        Text {
+          width: 132
+          text: "LAN TinySSH"
+          font.family: mono.name
+          font.pixelSize: 14
+          color: remoteUnlockCard.lanDone ? window.colors.foreground : Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.6))
+        }
+        Text {
+          text: remoteUnlockCard.lanDone ? "listener verified" : "waiting"
+          font.family: mono.name
+          font.pixelSize: 13
+          color: remoteUnlockCard.lanDone ? window.colors.accent : remoteUnlockCard.pendingColor
+        }
+      }
+
+      Row {
+        width: parent.width
+        spacing: 10
+        visible: remoteUnlockCard.structured && remoteUnlockCard.tsEnabled
+
+        Text {
+          width: 18
+          text: remoteUnlockCard.tsDone ? "✓" : "○"
+          font.family: mono.name
+          font.pixelSize: 15
+          color: remoteUnlockCard.tsDone ? window.colors.accent : remoteUnlockCard.pendingColor
+        }
+        Text {
+          width: 132
+          text: "Tailscale"
+          font.family: mono.name
+          font.pixelSize: 14
+          color: remoteUnlockCard.tsDone ? window.colors.foreground : Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.6))
+        }
+        Text {
+          text: remoteUnlockCard.tsDone ? "daemon verified" : "waiting"
+          font.family: mono.name
+          font.pixelSize: 13
+          color: remoteUnlockCard.tsDone ? window.colors.accent : remoteUnlockCard.pendingColor
+        }
+      }
+
+      Row {
+        width: parent.width
+        spacing: 10
+        visible: remoteUnlockCard.structured
+
+        Text {
+          width: 18
+          text: remoteUnlockCard.unlocked ? "✓" : "○"
+          font.family: mono.name
+          font.pixelSize: 15
+          color: remoteUnlockCard.unlocked ? window.colors.accent : remoteUnlockCard.pendingColor
+        }
+        Text {
+          width: 132
+          text: "LUKS unlock"
+          font.family: mono.name
+          font.pixelSize: 14
+          color: remoteUnlockCard.unlocked ? window.colors.foreground : Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.6))
+        }
+        Text {
+          text: remoteUnlockCard.unlocked
+            ? (remoteUnlockCard.secureBoot ? "done - secure" : "done - normal")
+            : "waiting"
+          font.family: mono.name
+          font.pixelSize: 13
+          color: remoteUnlockCard.unlocked ? window.colors.accent : remoteUnlockCard.pendingColor
+        }
+      }
+
+      Text {
+        width: parent.width
+        visible: !remoteUnlockCard.structured
+        text: remoteUnlockCard.rawMessage
+        textFormat: Text.PlainText
+        wrapMode: Text.WordWrap
+        font.family: mono.name
+        font.pixelSize: 14
+        color: window.colors.foreground
+      }
     }
   }
-'''.replace("__HAS_QR__", has_qr).replace("__BODY_BLOCK__", body_block)
+
+  // omarchy-earlyboot-power-actions: shutdown and reboot buttons on the unlock screen.
+  Item {
+    id: powerActions
+    readonly property bool active: window.shell.phase === "password"
+    property string pending: ""
+    property bool busy: false
+    property string errorText: ""
+
+    visible: active
+    anchors.left: parent.left
+    anchors.bottom: parent.bottom
+    anchors.margins: 32
+    width: 300
+    height: pending !== "" ? 126 : 48
+
+    function request(action) {
+      if (busy) return
+      pending = action
+      errorText = ""
+      window.shell.showPointer()
+    }
+
+    function runPending() {
+      if (busy || pending === "") return
+      busy = true
+      errorText = ""
+      powerActionProcess.command = [
+        pending === "reboot" ? "/usr/bin/reboot" : "/usr/bin/poweroff",
+        "-f"
+      ]
+      powerActionProcess.running = true
+    }
+
+    function cancel() {
+      if (busy) return
+      pending = ""
+      errorText = ""
+    }
+
+    function handleKey(key, modifiers, isAutoRepeat) {
+      if (!active) return false
+      if (key === Qt.Key_F9 && (modifiers & Qt.AltModifier)) {
+        if (!isAutoRepeat) request("poweroff")
+        return true
+      }
+      if (key === Qt.Key_F10 && (modifiers & Qt.AltModifier)) {
+        if (!isAutoRepeat) request("reboot")
+        return true
+      }
+      if (pending !== "") {
+        if (key === Qt.Key_Return || key === Qt.Key_Enter) {
+          if (!isAutoRepeat) runPending()
+          return true
+        }
+        if (key === Qt.Key_Escape) {
+          if (!isAutoRepeat) cancel()
+          return true
+        }
+        // Do not let the password field change while the confirmation is up.
+        return true
+      }
+      return false
+    }
+
+    Process {
+      id: powerActionProcess
+      onExited: exitCode => {
+        powerActions.busy = false
+        if (exitCode === 0) {
+          powerActions.pending = ""
+        } else {
+          powerActions.errorText = "Power action failed (" + exitCode + ")"
+        }
+      }
+    }
+
+    Row {
+      id: defaultPowerButtons
+      visible: powerActions.pending === "" && !powerActions.busy
+      anchors.centerIn: parent
+      spacing: 12
+
+      Rectangle {
+        width: 132
+        height: 48
+        radius: 10
+        color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.06))
+        border.width: 1
+        border.color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.24))
+
+        Column {
+          anchors.centerIn: parent
+          spacing: 2
+
+          Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: "Shutdown"
+            textFormat: Text.PlainText
+            font.family: mono.name
+            font.pixelSize: 14
+            color: window.colors.foreground
+          }
+
+          Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: "Alt+F9"
+            textFormat: Text.PlainText
+            font.family: mono.name
+            font.pixelSize: 11
+            color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.58))
+          }
+        }
+
+        MouseArea {
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onEntered: window.shell.showPointer()
+          onClicked: powerActions.request("poweroff")
+        }
+      }
+
+      Rectangle {
+        width: 132
+        height: 48
+        radius: 10
+        color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.06))
+        border.width: 1
+        border.color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.24))
+
+        Column {
+          anchors.centerIn: parent
+          spacing: 2
+
+          Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: "Reboot"
+            textFormat: Text.PlainText
+            font.family: mono.name
+            font.pixelSize: 14
+            color: window.colors.foreground
+          }
+
+          Text {
+            anchors.horizontalCenter: parent.horizontalCenter
+            text: "Alt+F10"
+            textFormat: Text.PlainText
+            font.family: mono.name
+            font.pixelSize: 11
+            color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.58))
+          }
+        }
+
+        MouseArea {
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onEntered: window.shell.showPointer()
+          onClicked: powerActions.request("reboot")
+        }
+      }
+    }
+
+    Rectangle {
+      visible: powerActions.pending !== ""
+      anchors.fill: parent
+      radius: 14
+      color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.06))
+      border.width: 1
+      border.color: Qt.tint(window.colors.background, Qt.alpha(window.colors.accent, 0.45))
+
+      Text {
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: 16
+        text: powerActions.errorText !== ""
+          ? powerActions.errorText
+          : (powerActions.busy
+            ? (powerActions.pending === "reboot" ? "Rebooting..." : "Shutting down...")
+            : (powerActions.pending === "reboot" ? "Restart this computer?" : "Shut down this computer?"))
+        textFormat: Text.PlainText
+        font.family: mono.name
+        font.pixelSize: 14
+        color: powerActions.errorText !== "" ? window.colors.error : window.colors.foreground
+      }
+
+      Row {
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: 52
+        spacing: 10
+        visible: !powerActions.busy
+
+        Rectangle {
+          width: 112
+          height: 34
+          radius: 8
+          color: Qt.tint(window.colors.background, Qt.alpha(window.colors.accent, 0.22))
+          border.width: 1
+          border.color: Qt.tint(window.colors.background, Qt.alpha(window.colors.accent, 0.55))
+
+          Text {
+            anchors.centerIn: parent
+            text: "Confirm"
+            textFormat: Text.PlainText
+            font.family: mono.name
+            font.pixelSize: 13
+            color: window.colors.foreground
+          }
+
+          MouseArea {
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onEntered: window.shell.showPointer()
+            onClicked: powerActions.runPending()
+          }
+        }
+
+        Rectangle {
+          width: 112
+          height: 34
+          radius: 8
+          color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.06))
+          border.width: 1
+          border.color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.24))
+
+          Text {
+            anchors.centerIn: parent
+            text: "Cancel"
+            textFormat: Text.PlainText
+            font.family: mono.name
+            font.pixelSize: 13
+            color: window.colors.foreground
+          }
+
+          MouseArea {
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onEntered: window.shell.showPointer()
+            onClicked: powerActions.cancel()
+          }
+        }
+      }
+
+      Text {
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 8
+        visible: !powerActions.busy
+        text: "Enter confirms / Esc cancels"
+        textFormat: Text.PlainText
+        font.family: mono.name
+        font.pixelSize: 11
+        color: Qt.tint(window.colors.background, Qt.alpha(window.colors.foreground, 0.55))
+      }
+    }
+  }
+"""
 
 if old_message not in text:
-    print("omarchy-earlyboot: Splash.qml message block not found; skipping UI patch", file=sys.stderr)
+    print("omarchy-earlyboot: Splash.qml message block not found; checklist UI patch skipped (update earlyboot-unlock.sh for this Omarchy version)", file=sys.stderr)
     raise SystemExit(0)
 
 text = text.replace(old_message, new_message, 1)
+old_keys = """    Keys.onPressed: event => {
+      event.accepted = true
+      const action = window.password.actionForKey("""
+new_keys = """    Keys.onPressed: event => {
+      event.accepted = true
+      if (powerActions.handleKey(event.key, event.modifiers, event.isAutoRepeat)) return
+      const action = window.password.actionForKey("""
+if old_keys not in text:
+    print("omarchy-earlyboot: Splash.qml key handler not found; shutdown/reboot hotkeys skipped", file=sys.stderr)
+else:
+    text = text.replace(old_keys, new_keys, 1)
+if "import Quickshell.Io" not in text:
+    text = text.replace("import Quickshell\n", "import Quickshell\nimport Quickshell.Io\n", 1)
 qml_path.write_text(text)
 PATCH_SPLASH
         else
@@ -1100,7 +1502,7 @@ PATCH_SPLASH
     add_runscript
 }
 help() {
-    echo "Provides the Omarchy lockscreen remote-unlock panel, QR codes, resilient cryptsetup_shell, and hook helpers."
+    echo "Provides the Omarchy lockscreen remote-unlock checklist, resilient cryptsetup_shell, and hook helpers."
 }
 EOF
 
@@ -1113,6 +1515,9 @@ EOF
         -e "s|{{TS_PORT_FLAG}}|${ts_port_flag}|g" \
         -e "s|{{LAN_IP}}|${STATIC_IP:-}|g" \
         -e "s|{{TS_IP}}|${TS_INITRD_IP:-}|g" \
+        -e "s|{{SSH_PORT_HEX}}|$(printf '%04X' "${SSH_PORT}")|g" \
+        -e "s|{{LAN_ENABLED_NUM}}|$([[ "$lan_enabled" == true ]] && echo 1 || echo 0)|g" \
+        -e "s|{{TS_ENABLED_NUM}}|$([[ "$ts_enabled" == true ]] && echo 1 || echo 0)|g" \
         "${HOOK_REMOTE_UNLOCK_RUN}" "${HOOK_REMOTE_UNLOCK_INSTALL}"
 
     chmod +x "${HOOK_REMOTE_UNLOCK_RUN}" "${HOOK_REMOTE_UNLOCK_INSTALL}"
@@ -1206,6 +1611,10 @@ rebuild_boot_image() {
 
 # Clean Uninstall
 uninstall() {
+    if ! confirm_action "Remove early-boot remote unlock files and rebuild the boot image?"; then
+        printf "${YELLOW}Cancelled.${NC}\n"
+        return 1
+    fi
     printf "${YELLOW}▷ Removing all custom files, hooks, and drop-ins...${NC}\n"
 
     systemctl disable remote-unlock-no-autologin.service 2>/dev/null || true
@@ -1231,9 +1640,78 @@ uninstall() {
     printf "${GREEN}================================================================${NC}\n"
 }
 
+# --- Read-only status helpers ---------------------------------------------
+
+# Use passwordless sudo non-interactively for root-only boot inspection.
+status_can_sudo() {
+    [[ "$EUID" -eq 0 ]] && return 0
+    sudo -n true 2>/dev/null
+}
+
+path_mtime() {
+    local path="$1"
+    if [[ -e "$path" && -r "$path" ]]; then
+        stat -c %Y "$path" 2>/dev/null && return 0
+    fi
+    if [[ "$EUID" -ne 0 ]] && status_can_sudo; then
+        sudo -n stat -c %Y "$path" 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+path_exists_status() {
+    local path="$1"
+    [[ -e "$path" ]] && return 0
+    if [[ "$EUID" -ne 0 ]] && status_can_sudo; then
+        sudo -n test -e "$path" 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+dir_has_entries_status() {
+    local path="$1"
+    if [[ -d "$path" && -r "$path" ]]; then
+        [[ -n "$(ls -A "$path" 2>/dev/null || true)" ]]
+        return $?
+    fi
+    if [[ "$EUID" -ne 0 ]] && status_can_sudo; then
+        local out
+        out="$(sudo -n sh -c 'ls -A "$1" 2>/dev/null' sh "$path" 2>/dev/null || true)"
+        [[ -n "$out" ]]
+        return $?
+    fi
+    return 2
+}
+
+list_boot_images() {
+    if [[ "$EUID" -eq 0 || -r /boot ]]; then
+        local f
+        for f in /boot/EFI/Linux/*.efi /boot/initramfs-linux*.img; do
+            [[ -f "$f" ]] && printf '%s\n' "$f"
+        done
+        return 0
+    fi
+    if status_can_sudo; then
+        sudo -n sh -c 'for f in /boot/EFI/Linux/*.efi /boot/initramfs-linux*.img; do [ -f "$f" ] && printf "%s\n" "$f"; done' 2>/dev/null || true
+    fi
+}
+
+list_image_contents() {
+    local image="$1"
+    command -v lsinitcpio >/dev/null 2>&1 || return 1
+    if [[ "$EUID" -eq 0 ]]; then
+        lsinitcpio "$image" 2>/dev/null
+    elif status_can_sudo; then
+        sudo -n lsinitcpio "$image" 2>/dev/null
+    else
+        return 1
+    fi
+}
+
 # Read-only status report
 status_patch() {
     detect_profile
+    detect_tailscale_initrd_ip
 
     local rc=0
     local installed_mode=""
@@ -1241,10 +1719,12 @@ status_patch() {
     local path
 
     printf "${BLUE}Early-boot remote unlock${NC} (${PROFILE} profile, TinySSH port ${SSH_PORT})\n"
+    printf "  Profile: %s | Interface: %s | IP: %s | Port: %s\n" \
+        "$PROFILE" "$INTERFACE" "${STATIC_IP:-DHCP}" "$SSH_PORT"
 
     for path in "$HOOKS_CONF" "$MODULES_CONF" "$LIMINE_CONF" "$AUTOLOGIN_SERVICE" \
                 "$NO_AUTOLOGIN_HELPER" "$HOOK_REMOTE_UNLOCK_INSTALL" "$HOOK_REMOTE_UNLOCK_RUN"; do
-        [[ -e "$path" ]] && any_present=1
+        path_exists_status "$path" && any_present=1
     done
 
     if [[ "$any_present" -eq 0 ]]; then
@@ -1252,43 +1732,32 @@ status_patch() {
         return 1
     fi
 
-    if [[ -f "$HOOKS_CONF" ]]; then
-        local has_tinyssh=0 has_tailscale=0
-        grep -q 'tinyssh' "$HOOKS_CONF" && has_tinyssh=1
-        grep -q 'tailscale' "$HOOKS_CONF" && has_tailscale=1
-        if [[ "$has_tinyssh" -eq 1 && "$has_tailscale" -eq 1 ]]; then
-            installed_mode="hybrid"
-        elif [[ "$has_tinyssh" -eq 1 ]]; then
-            installed_mode="lan"
-        elif [[ "$has_tailscale" -eq 1 ]]; then
-            installed_mode="tailscale"
-        fi
-    fi
-
+    installed_mode="$(current_installed_mode || true)"
     if [[ -n "$installed_mode" ]]; then
-        printf "  ${GREEN}✓${NC} mode: %s\n" "$installed_mode"
+        printf "  ${GREEN}✓${NC} installed mode: %s\n" "$installed_mode"
     else
-        printf "  ${RED}✗${NC} mode: hooks drop-in missing or unrecognized\n"
+        printf "  ${RED}✗${NC} installed mode: hooks drop-in missing or unrecognized\n"
         rc=1
     fi
 
-    check_path() {
-        if [[ -e "$2" ]]; then
-            printf "  ${GREEN}✓${NC} %s\n" "$1"
+    check_file() {
+        local label="$1" file="$2"
+        if path_exists_status "$file"; then
+            printf "  ${GREEN}✓${NC} %s\n" "$label"
         else
-            printf "  ${RED}✗${NC} %s missing\n" "$1"
+            printf "  ${RED}✗${NC} %s missing (%s)\n" "$label" "$file"
             return 1
         fi
     }
 
-    check_path "$HOOKS_CONF" "$HOOKS_CONF" || rc=1
-    check_path "$MODULES_CONF" "$MODULES_CONF" || rc=1
-    check_path "$LIMINE_CONF" "$LIMINE_CONF" || rc=1
-    check_path "$HOOK_REMOTE_UNLOCK_RUN" "$HOOK_REMOTE_UNLOCK_RUN" || rc=1
-    check_path "$HOOK_REMOTE_UNLOCK_INSTALL" "$HOOK_REMOTE_UNLOCK_INSTALL" || rc=1
-    check_path "$HOOK_NETCONF_RUN" "$HOOK_NETCONF_RUN" || rc=1
-    check_path "$NO_AUTOLOGIN_HELPER" "$NO_AUTOLOGIN_HELPER" || rc=1
-    check_path "$AUTOLOGIN_SERVICE" "$AUTOLOGIN_SERVICE" || rc=1
+    check_file "mkinitcpio hooks drop-in" "$HOOKS_CONF" || rc=1
+    check_file "network driver drop-in" "$MODULES_CONF" || rc=1
+    check_file "Limine network drop-in" "$LIMINE_CONF" || rc=1
+    check_file "remote-unlock runtime hook" "$HOOK_REMOTE_UNLOCK_RUN" || rc=1
+    check_file "remote-unlock install hook" "$HOOK_REMOTE_UNLOCK_INSTALL" || rc=1
+    check_file "netconf carrier hook" "$HOOK_NETCONF_RUN" || rc=1
+    check_file "autologin guard helper" "$NO_AUTOLOGIN_HELPER" || rc=1
+    check_file "autologin guard service" "$AUTOLOGIN_SERVICE" || rc=1
 
     if command -v systemctl >/dev/null 2>&1; then
         if systemctl is-enabled remote-unlock-no-autologin.service >/dev/null 2>&1; then
@@ -1301,21 +1770,16 @@ status_patch() {
 
     case "$installed_mode" in
         lan|hybrid)
-            check_path "/etc/initcpio/hooks/tinyssh" "/etc/initcpio/hooks/tinyssh" || rc=1
-            check_path "${TINYSSH_DIR}/root_key" "${TINYSSH_DIR}/root_key" || rc=1
-            if [[ -d "${TINYSSH_DIR}/sshkeydir" ]]; then
-                if [[ -r "${TINYSSH_DIR}/sshkeydir" ]]; then
-                    if [[ -n "$(ls -A "${TINYSSH_DIR}/sshkeydir" 2>/dev/null)" ]]; then
-                        printf "  ${GREEN}✓${NC} ${TINYSSH_DIR}/sshkeydir\n"
-                    else
-                        printf "  ${RED}✗${NC} ${TINYSSH_DIR}/sshkeydir empty\n"
-                        rc=1
-                    fi
-                else
-                    printf "  ${GREEN}✓${NC} ${TINYSSH_DIR}/sshkeydir (root-only; contents not verifiable)\n"
-                fi
+            check_file "TinySSH hook" "/etc/initcpio/hooks/tinyssh" || rc=1
+            check_file "TinySSH authorized keys" "${TINYSSH_DIR}/root_key" || rc=1
+            local keydir_state=0
+            dir_has_entries_status "${TINYSSH_DIR}/sshkeydir" || keydir_state=$?
+            if [[ "$keydir_state" -eq 0 ]]; then
+                printf "  ${GREEN}✓${NC} TinySSH host keys present\n"
+            elif [[ "$keydir_state" -eq 2 ]]; then
+                printf "  ${YELLOW}!${NC} TinySSH host keys present (root-only; not verifiable without sudo)\n"
             else
-                printf "  ${RED}✗${NC} ${TINYSSH_DIR}/sshkeydir missing\n"
+                printf "  ${RED}✗${NC} TinySSH host keys empty or missing\n"
                 rc=1
             fi
             ;;
@@ -1323,33 +1787,158 @@ status_patch() {
 
     case "$installed_mode" in
         tailscale|hybrid)
-            if [[ -d /etc/initcpio/tailscale ]]; then
-                if [[ -r /etc/initcpio/tailscale ]]; then
-                    if [[ -n "$(ls -A /etc/initcpio/tailscale 2>/dev/null)" ]]; then
-                        printf "  ${GREEN}✓${NC} /etc/initcpio/tailscale registration key\n"
-                    else
-                        printf "  ${RED}✗${NC} /etc/initcpio/tailscale empty\n"
-                        rc=1
-                    fi
-                else
-                    printf "  ${GREEN}✓${NC} /etc/initcpio/tailscale (root-only; contents not verifiable)\n"
-                fi
-            else
+            if [[ ! -d /etc/initcpio/tailscale ]]; then
                 printf "  ${RED}✗${NC} /etc/initcpio/tailscale registration key missing\n"
                 rc=1
+            else
+                local reg_state=0
+                dir_has_entries_status /etc/initcpio/tailscale || reg_state=$?
+                if [[ "$reg_state" -eq 0 ]]; then
+                    printf "  ${GREEN}✓${NC} Tailscale initrd registration key present\n"
+                elif [[ "$reg_state" -eq 2 ]]; then
+                    printf "  ${YELLOW}!${NC} Tailscale initrd registration dir present (root-only; not verifiable without sudo)\n"
+                else
+                    printf "  ${RED}✗${NC} Tailscale initrd registration key empty\n"
+                    rc=1
+                fi
             fi
+            printf "  ${GREEN}✓${NC} Tailscale initrd node: %s (%s)\n" "${HOSTNAME}-initrd" "${TS_INITRD_IP:-unknown}"
             if command -v pacman >/dev/null 2>&1 && pacman -Q mkinitcpio-tailscale >/dev/null 2>&1; then
-                check_path "$PACMAN_HOOK" "$PACMAN_HOOK" || rc=1
+                check_file "pacman tailscale rebuild hook" "$PACMAN_HOOK" || rc=1
             else
                 printf "  ${YELLOW}!${NC} mkinitcpio-tailscale package not installed\n"
+                rc=1
             fi
             ;;
     esac
 
-    if [[ "$rc" -eq 0 ]]; then
-        printf "  ${GREEN}Status: INSTALLED${NC} (%s)\n" "$installed_mode"
+    # Cross-check the port and keyfile expected by wk.
+    local user_home wk_path wk_port key_file
+    user_home="$(get_user_home)"
+    user_home="${user_home:-$HOME}"
+    wk_path="${user_home}/.config/scripts/wk"
+    if [[ -f "$wk_path" ]]; then
+        wk_port="$(sed -n 's/^UNLOCK_PORT="\${UNLOCK_PORT:-\([0-9][0-9]*\)}".*/\1/p' "$wk_path" | head -n1)"
+        if [[ -z "$wk_port" ]]; then
+            wk_port="$(sed -n 's/^UNLOCK_PORT="${UNLOCK_PORT:-\([0-9][0-9]*\)}".*/\1/p' "$wk_path" | head -n1)"
+        fi
+        if [[ -n "$wk_port" && "$wk_port" != "$SSH_PORT" ]]; then
+            printf "  ${RED}✗${NC} port mismatch: wk expects %s, installer configured %s\n" "$wk_port" "$SSH_PORT"
+            rc=1
+        elif [[ -n "$wk_port" ]]; then
+            printf "  ${GREEN}✓${NC} port matches wk (%s)\n" "$wk_port"
+        else
+            printf "  ${YELLOW}!${NC} could not read UNLOCK_PORT from %s\n" "$wk_path"
+        fi
     else
-        printf "  ${YELLOW}Status: INCOMPLETE${NC} (re-run: cm patch earlyboot-unlock)\n"
+        printf "  ${YELLOW}!${NC} wk script not found at %s\n" "$wk_path"
+    fi
+
+    if [[ "$PROFILE" == home || "$PROFILE" == work ]]; then
+        key_file="${user_home}/.ssh/secrets/${PROFILE}-unlock.key"
+        if [[ -s "$key_file" && -r "$key_file" ]]; then
+            printf "  ${GREEN}✓${NC} unlock keyfile present (%s)\n" "$key_file"
+        elif [[ -e "$key_file" ]]; then
+            printf "  ${YELLOW}!${NC} unlock keyfile present but not readable (%s)\n" "$key_file"
+        else
+            printf "  ${RED}✗${NC} unlock keyfile missing (%s)\n" "$key_file"
+            rc=1
+        fi
+    fi
+
+    # Verify the most recent boot image is newer than the installed config.
+    local image="" newest_mtime=0 img img_mtime newest_image=""
+    local -a images=()
+    while IFS= read -r img; do
+        [[ -n "$img" ]] && images+=("$img")
+    done < <(list_boot_images || true)
+
+    if [[ "${#images[@]}" -eq 0 ]]; then
+        if [[ "$EUID" -ne 0 ]] && ! status_can_sudo && [[ ! -r /boot ]]; then
+            printf "  ${YELLOW}!${NC} boot image check skipped: /boot needs root (run: sudo %s status)\n" "$0"
+        else
+            printf "  ${RED}✗${NC} boot image not found\n"
+            rc=1
+        fi
+    else
+        for img in "${images[@]}"; do
+            img_mtime="$(path_mtime "$img" || true)"
+            if [[ -n "$img_mtime" ]] && (( img_mtime > newest_mtime )); then
+                newest_mtime="$img_mtime"
+                image="$img"
+            fi
+        done
+        newest_image="$image"
+
+        local newest_config=0 cfg cfg_mtime
+        local -a configs=("$HOOKS_CONF" "$MODULES_CONF" "$LIMINE_CONF" \
+            "$HOOK_REMOTE_UNLOCK_RUN" "$HOOK_REMOTE_UNLOCK_INSTALL" "$HOOK_NETCONF_RUN" \
+            "${TINYSSH_DIR}/root_key")
+        if [[ -d /etc/initcpio/tailscale ]]; then
+            configs+=(/etc/initcpio/tailscale/default.env)
+        fi
+        for cfg in "${configs[@]}"; do
+            cfg_mtime="$(path_mtime "$cfg" || true)"
+            [[ -n "$cfg_mtime" ]] || continue
+            if (( cfg_mtime > newest_config )); then
+                newest_config="$cfg_mtime"
+            fi
+        done
+
+        if [[ -z "$newest_image" || -z "$newest_mtime" || "$newest_mtime" -eq 0 ]]; then
+            printf "  ${YELLOW}!${NC} could not read boot image timestamp\n"
+            rc=1
+        elif (( newest_config > newest_mtime )); then
+            printf "  ${RED}✗${NC} boot image is stale (config changed after %s)\n" "$(basename "$newest_image")"
+            printf "    Rebuild required: cm patch earlyboot-unlock install ${installed_mode:-hybrid}\n"
+            rc=1
+        else
+            printf "  ${GREEN}✓${NC} boot image newer than config (%s)\n" "$(basename "$newest_image")"
+        fi
+
+        # Deep check of the newest image when lsinitcpio is usable.
+        if [[ -n "$newest_image" ]]; then
+            local image_list=""
+            image_list="$(list_image_contents "$newest_image" || true)"
+            if [[ -z "$image_list" ]]; then
+                printf "  ${YELLOW}!${NC} image content check skipped (needs root; run with sudo for deep check)\n"
+            else
+                if grep -qx 'hooks/remote-unlock' <<< "$image_list"; then
+                    printf "  ${GREEN}✓${NC} image contains remote-unlock hook\n"
+                else
+                    printf "  ${RED}✗${NC} image is missing remote-unlock hook\n"
+                    rc=1
+                fi
+                if [[ "$installed_mode" == lan || "$installed_mode" == hybrid ]]; then
+                    if grep -qx 'hooks/tinyssh' <<< "$image_list" && grep -qE '(^|/)tinysshd$' <<< "$image_list"; then
+                        printf "  ${GREEN}✓${NC} image contains TinySSH listener\n"
+                    else
+                        printf "  ${RED}✗${NC} image is missing TinySSH listener\n"
+                        rc=1
+                    fi
+                fi
+                if [[ "$installed_mode" == tailscale || "$installed_mode" == hybrid ]]; then
+                    if grep -qx 'hooks/tailscale' <<< "$image_list" && grep -qE '(^|/)tailscaled$' <<< "$image_list"; then
+                        printf "  ${GREEN}✓${NC} image contains Tailscale initrd daemon\n"
+                    else
+                        printf "  ${RED}✗${NC} image is missing Tailscale initrd daemon\n"
+                        rc=1
+                    fi
+                fi
+                if grep -q 'remote-unlock-qr' <<< "$image_list"; then
+                    printf "  ${YELLOW}!${NC} image still contains old QR assets; rebuild required\n"
+                    rc=1
+                fi
+            fi
+        fi
+    fi
+
+    printf "  ${CYAN}Note:${NC} the running system booted from the previous image; reboot to activate initramfs/Splash changes.\n"
+
+    if [[ "$rc" -eq 0 ]]; then
+        printf "  ${GREEN}Status: INSTALLED${NC} (%s) ${YELLOW}- reboot required to activate${NC}\n" "$installed_mode"
+    else
+        printf "  ${YELLOW}Status: INCOMPLETE / REBUILD NEEDED${NC} (re-run: cm patch earlyboot-unlock install)\n"
     fi
     return "$rc"
 }
@@ -1372,29 +1961,40 @@ install_patch() {
     detect_tailscale_initrd_ip
     show_banner
 
-    if [ -z "$selected_mode" ]; then
-        if [ -t 0 ]; then
-            printf "${WHITE}Select a remote unlock method:${NC}\n"
-            printf "  ${GREEN}1)${NC} Standard local network method with TinySSH (LAN default)\n"
-            printf "  ${GREEN}2)${NC} Tailscale SSH (unlock securely over the internet)\n"
-            printf "  ${GREEN}3)${NC} Hybrid smart method (TinySSH on port %s and Tailscale together)\n" "${SSH_PORT}"
-            printf "Your choice [1-3] (default 3 - hybrid): "
-            local method_choice=""
-            read -r method_choice || true
-            method_choice="${method_choice:-3}"
-            case "$method_choice" in
-                1|lan) selected_mode="lan" ;;
-                2|tailscale) selected_mode="tailscale" ;;
-                3|hybrid) selected_mode="hybrid" ;;
+    if [[ -z "$selected_mode" ]]; then
+        if [[ "$IS_TTY" == true ]]; then
+            local current_mode header
+            current_mode="$(current_installed_mode || true)"
+            header="Select a remote unlock mode"
+            [[ -n "$current_mode" ]] && header+=" (current: ${current_mode})"
+            selected_mode="$(choose_tag "$header" \
+                "hybrid Hybrid - TinySSH LAN + Tailscale (recommended)" \
+                "lan LAN - TinySSH only" \
+                "tailscale Tailscale - internet only")" || {
+                printf "${YELLOW}Cancelled.${NC}\n"
+                return 0
+            }
+            case "$selected_mode" in
+                lan|tailscale|hybrid) ;;
                 *)
-                    printf "${RED}[✗] Invalid choice: %s${NC}\n" "$method_choice"
-                    exit 1
+                    printf "${RED}[✗] Invalid mode: %s${NC}\n" "$selected_mode"
+                    return 1
                     ;;
             esac
         else
             selected_mode="hybrid"
-            printf "${YELLOW}▷ Non-interactive input; defaulting to hybrid mode.${NC}\n"
+            printf "${YELLOW}▷ Non-interactive input; defaulting to hybrid mode (use --yes to apply).${NC}\n"
         fi
+    fi
+
+    printf "\n${CYAN}Plan:${NC}\n"
+    printf "  Mode:    %s\n" "$selected_mode"
+    printf "  Profile: %s (%s, %s)\n" "$PROFILE" "$INTERFACE" "${STATIC_IP:-DHCP}"
+    printf "  Port:    %s\n" "$SSH_PORT"
+    printf "  Changes: initcpio hooks, Limine netcmdline, TinySSH keys/tailscale initrd, autologin guard, UKI rebuild\n"
+    if ! confirm_action "Apply early-boot remote unlock (${selected_mode}) and rebuild the boot image?"; then
+        printf "${YELLOW}Cancelled.${NC}\n"
+        return 0
     fi
 
     # Clean up previous names and conflicting legacy network/encryptssh configs if present
@@ -1429,28 +2029,109 @@ install_patch() {
 }
 
 usage() {
-    printf "Usage: %s [install [lan|tailscale|hybrid]|uninstall|status]\n" "$0"
-    printf "  install [mode] : install or update Early-Boot Remote Unlock (default; prompts for mode)\n"
+    printf "Usage: %s [--yes] [--port N] [install [lan|tailscale|hybrid]|uninstall|status]\n" "$0"
+    printf "  install [mode] : install or update Early-Boot Remote Unlock\n"
     printf "                   modes: lan (TinySSH LAN), tailscale, hybrid (default)\n"
-    printf "  uninstall      : 100%% clean uninstall and restore Omarchy defaults\n"
-    printf "  status         : report installed files and mode\n"
+    printf "  uninstall      : clean uninstall and restore Omarchy defaults\n"
+    printf "  status         : report installed files, port/key consistency, boot image state\n"
+    printf "  --yes, -y      : skip confirmation prompts (required for non-interactive changes)\n"
+    printf "  --port N       : TinySSH/unlock port (default 22456, or EARLYBOOT_SSH_PORT)\n"
 }
 
 main() {
-    case "${1:-install}" in
+    local -a positional=()
+    while (( $# > 0 )); do
+        case "$1" in
+            -y|--yes)
+                ASSUME_YES=true
+                shift
+                ;;
+            --port)
+                if (( $# < 2 )); then
+                    printf "${RED}[✗] --port requires a value${NC}\n" >&2
+                    exit 1
+                fi
+                SSH_PORT="$2"
+                shift 2
+                ;;
+            --port=*)
+                SSH_PORT="${1#*=}"
+                shift
+                ;;
+            -h|--help|help)
+                usage
+                return 0
+                ;;
+            --)
+                shift
+                positional+=("$@")
+                break
+                ;;
+            -*)
+                printf "${RED}[✗] Unknown option: %s${NC}\n" "$1" >&2
+                usage >&2
+                exit 1
+                ;;
+            *)
+                positional+=("$1")
+                shift
+                ;;
+        esac
+    done
+
+    validate_port
+
+    if (( ${#positional[@]} > 2 )); then
+        printf "${RED}[✗] Too many arguments${NC}\n" >&2
+        usage >&2
+        exit 1
+    fi
+
+    local cmd="${positional[0]:-}"
+    local mode="${positional[1]:-}"
+
+    if [[ -z "$cmd" ]]; then
+        if [[ "$IS_TTY" == true ]]; then
+            cmd="$(choose_tag "Early-boot remote unlock manager" \
+                "status Show installation status and verify boot image" \
+                "install Install or update early-boot remote unlock" \
+                "uninstall Remove remote unlock and restore Omarchy defaults")" || {
+                printf "${YELLOW}Cancelled.${NC}\n"
+                return 0
+            }
+        else
+            cmd="install"
+        fi
+    fi
+
+    case "$cmd" in
         install|apply)
-            require_root "$@"
-            install_patch "${2:-}"
+            if [[ -n "$mode" ]]; then
+                case "$mode" in
+                    lan|tailscale|hybrid) ;;
+                    *)
+                        printf "${RED}[✗] Unknown mode: %s${NC}\n" "$mode" >&2
+                        printf "Use one of: lan, tailscale, hybrid\n" >&2
+                        exit 1
+                        ;;
+                esac
+            fi
+            local -a elevated=("install")
+            [[ -n "$mode" ]] && elevated+=("$mode")
+            [[ "$ASSUME_YES" == true ]] && elevated+=("--yes")
+            elevated+=("--port" "$SSH_PORT")
+            require_root "${elevated[@]}"
+            install_patch "$mode"
             ;;
         uninstall|revert|remove)
-            require_root "$@"
+            local -a elevated=("uninstall")
+            [[ "$ASSUME_YES" == true ]] && elevated+=("--yes")
+            elevated+=("--port" "$SSH_PORT")
+            require_root "${elevated[@]}"
             uninstall
             ;;
         status|check)
             status_patch
-            ;;
-        help|-h|--help)
-            usage
             ;;
         *)
             usage >&2
