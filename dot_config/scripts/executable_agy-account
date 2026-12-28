@@ -18,13 +18,11 @@ import json
 import os
 import pwd
 import re
+import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
-import time
-import urllib.parse
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -430,127 +428,113 @@ def account_signed_in(account: dict) -> bool:
     return False
 
 
-def login_proxy_url(env: dict[str, str]) -> str:
-    """Proxy for this sign-in: current environment first, then proxy_state."""
-    for key in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
-        value = env.get(key, "").strip()
-        if value:
-            return value
-    state_file = REAL_HOME / ".config" / "proxy_state"
+def default_browser_command() -> tuple[str, list[str]]:
+    """Resolve Omarchy's default browser desktop entry to its Exec command."""
+    tool = shutil.which("omarchy-cmd-default-browser")
+    if not tool:
+        return "", []
     try:
-        value = state_file.read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
-    return value if "\n" not in value else ""
-
-
-def chrome_proxy_arg(proxy: str) -> str:
-    parsed = urllib.parse.urlsplit(proxy if "://" in proxy else f"http://{proxy}")
-    host = parsed.hostname or ""
-    if not host:
-        return ""
-    scheme = (parsed.scheme or "http").lower()
-    if scheme.startswith("socks"):
-        scheme = "socks5"
-    default_port = 1080 if scheme == "socks5" else 80
+        proc = subprocess.run(
+            [tool], env=os.environ.copy(), capture_output=True, text=True, timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "", []
+    if proc.returncode != 0:
+        return "", []
+    output = proc.stdout.strip()
+    desktop_id = output.splitlines()[0].strip() if output else ""
+    if not desktop_id:
+        return "", []
+    data_home = os.environ.get("XDG_DATA_HOME") or str(REAL_HOME / ".local" / "share")
+    data_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    executable = ""
+    for directory in [data_home] + [part for part in data_dirs.split(":") if part]:
+        entry = Path(directory) / "applications" / desktop_id
+        if not entry.is_file():
+            continue
+        try:
+            lines = entry.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        section = ""
+        for raw in lines:
+            line = raw.strip()
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1]
+            elif section == "Desktop Entry" and line.startswith("Exec="):
+                executable = line[5:].strip()
+                break
+        if executable:
+            break
+    if not executable:
+        return desktop_id, []
     try:
-        port = parsed.port or default_port
+        command = shlex.split(executable)
     except ValueError:
-        return ""
-    host_part = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    auth = ""
-    if parsed.username:
-        auth = urllib.parse.unquote(parsed.username)
-        if parsed.password:
-            auth += ":" + urllib.parse.unquote(parsed.password)
-        auth += "@"
-    return f"{scheme}://{auth}{host_part}:{port}"
+        command = executable.split()
+    command = [part for part in command if not re.fullmatch(r"%[fFuUdDnNickvm]", part)]
+    if not command:
+        return desktop_id, []
+    resolved = shutil.which(command[0])
+    if resolved:
+        command[0] = resolved
+    elif not os.access(command[0], os.X_OK):
+        return desktop_id, []
+    return desktop_id, command
 
 
-def login_browser_binary() -> str:
-    for candidate in (
-        shutil.which("google-chrome-stable"),
-        shutil.which("google-chrome"),
-        shutil.which("chromium"),
-        shutil.which("chromium-browser"),
-    ):
-        if candidate and os.access(candidate, os.X_OK):
-            return candidate
-    return ""
+def browser_environment_prefix() -> list[str]:
+    """Restore the real user's home/XDG vars for the browser process only."""
+    prefix: list[str] = []
+    for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        value = os.environ.get(key)
+        if value:
+            prefix.append(f"{key}={value}")
+    return ["env", *prefix] if prefix else []
 
 
 def cleanup_login_browser(pidfile: Path, temp_root: Path) -> None:
-    try:
-        pid = int(pidfile.read_text(encoding="utf-8").strip())
-    except (OSError, ValueError):
-        pid = 0
-    if pid > 1:
-        try:
-            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace")
-            if str(temp_root) in cmdline:
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGTERM)
-                except OSError:
-                    try:
-                        os.kill(pid, signal.SIGTERM)
-                    except OSError:
-                        pass
-                for _ in range(10):
-                    try:
-                        os.kill(pid, 0)
-                    except OSError:
-                        break
-                    time.sleep(0.05)
-        except OSError:
-            pass
     shutil.rmtree(temp_root, ignore_errors=True)
 
 
 def prepare_login_browser(env: dict[str, str], passthrough: list[str]):
-    """Make agy's xdg-open launch a browser that actually uses the proxy.
+    """Open agy's sign-in in the main window/tab of Omarchy's default browser.
 
-    Browsers do not all honour http_proxy (and an already-running browser may
-    keep stale system proxy settings). Chromium/Chrome support --proxy-server,
-    so a temporary profile plus an xdg-open shim sends the entire Google
-    sign-in page through proxy_state without touching the user's browser.
+    The token still lands in this account's isolated HOME. The browser keeps
+    using the user's normal profile and signed-in Google accounts, so the
+    account chooser and "Add another account" work there.
     """
     if "--no-browser" in passthrough:
         return None, None, None
-    browser = login_browser_binary()
-    proxy = chrome_proxy_arg(login_proxy_url(env))
-    if not browser or not proxy:
-        return None, None, None
+    launcher = shutil.which("omarchy-launch-browser")
+    if launcher:
+        label = "Omarchy default browser"
+        launch = browser_environment_prefix() + [launcher]
+    else:
+        desktop_id, command = default_browser_command()
+        if not command:
+            return None, None, None
+        label = desktop_id or Path(command[0]).name
+        launch = browser_environment_prefix() + command
     temp_root = Path(tempfile.mkdtemp(prefix="agy-login-"))
     chmod_private(temp_root, 0o700)
-    profile = temp_root / "profile"
-    profile.mkdir(mode=0o700)
     shim_dir = temp_root / "bin"
     shim_dir.mkdir(mode=0o700)
     pidfile = temp_root / "browser.pid"
     shim = shim_dir / "xdg-open"
+    launch_line = " ".join(shlex.quote(part) for part in launch)
     shim.write_text(
         "#!/usr/bin/env bash\n"
         "url=\"${1:-}\"\n"
-        "if [ -z \"$url\" ] || [ -z \"${AGY_LOGIN_BROWSER:-}\" ]; then\n"
-        "  exec /usr/bin/xdg-open \"$@\"\n"
-        "fi\n"
-        "setsid \"$AGY_LOGIN_BROWSER\" \\\n"
-        "  --user-data-dir=\"$AGY_LOGIN_PROFILE\" \\\n"
-        "  --proxy-server=\"$AGY_LOGIN_PROXY\" \\\n"
-        "  --no-first-run --no-default-browser-check \\\n"
-        "  --disable-search-engine-choice-screen --password-store=basic \\\n"
-        "  \"$url\" >/dev/null 2>&1 &\n"
-        "echo $! > \"$AGY_LOGIN_PIDFILE\"\n",
+        "[ -n \"$url\" ] || exit 1\n"
+        f"setsid {launch_line} \"$url\" >/dev/null 2>&1 &\n",
         encoding="utf-8",
     )
     os.chmod(shim, 0o700)
     env["PATH"] = str(shim_dir) + os.pathsep + env.get("PATH", "")
-    env["AGY_LOGIN_BROWSER"] = browser
-    env["AGY_LOGIN_PROFILE"] = str(profile)
-    env["AGY_LOGIN_PROXY"] = proxy
-    env["AGY_LOGIN_PIDFILE"] = str(pidfile)
+    env["BROWSER"] = str(shim)
     print(
-        f"agy-account: opening sign-in in a temporary {Path(browser).name} profile via proxy",
+        f"agy-account: opening sign-in in {label} (main profile)",
         file=sys.stderr,
     )
     return temp_root, pidfile, env

@@ -307,11 +307,17 @@ Panel {
   }
 
   function proxiedCommand(inner) {
-    // withproxy prefers proxy variables already in the environment. Clear them
-    // first so it always reads the current ~/.config/proxy_state file.
-    return root.shellQuote("env")
-      + " -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY "
-      + root.shellQuote(root.scriptsDir + "withproxy") + " " + inner
+    // Use withproxy only when ~/.config/proxy_state actually has a proxy.
+    // Otherwise run directly (still clearing inherited proxy variables so a
+    // stale Quickshell environment cannot leak in either way).
+    var home = Quickshell.env("HOME") || ""
+    var state = root.shellQuote(home + "/.config/proxy_state")
+    var clean = root.shellQuote("env")
+      + " -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY"
+    var withProxy = root.shellQuote(root.scriptsDir + "withproxy")
+    return "if [ -s " + state + " ] && [ -n \"$(tr -d '[:space:]' < " + state + ")\" ]; then "
+      + clean + " " + withProxy + " " + inner + "; else "
+      + clean + " " + inner + "; fi"
   }
 
   function openAgent(row) {
