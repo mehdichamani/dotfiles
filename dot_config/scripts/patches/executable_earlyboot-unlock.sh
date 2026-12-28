@@ -36,6 +36,7 @@ fi
 HOOKS_CONF="/etc/mkinitcpio.conf.d/remote-unlock.conf"
 MODULES_CONF="/etc/mkinitcpio.conf.d/remote-unlock-driver.conf"
 LIMINE_CONF="/etc/limine-entry-tool.d/remote-unlock.conf"
+CMDLINE_CONF="/etc/cmdline.d/remote-unlock.conf"
 AUTOLOGIN_SERVICE="/etc/systemd/system/remote-unlock-no-autologin.service"
 NO_AUTOLOGIN_HELPER="/usr/lib/omarchy-earlyboot/no-autologin"
 HOOK_REMOTE_UNLOCK_INSTALL="/etc/initcpio/install/remote-unlock"
@@ -400,8 +401,16 @@ setup_tinyssh_keys() {
     fi
 }
 
-# Configure Kernel network parameters via Limine Entry Tool drop-in
+# Configure kernel network parameters via Omarchy's boot-stack helper
+# (writes /etc/limine-entry-tool.d or /etc/cmdline.d depending on backend)
 setup_limine_network() {
+    if command -v omarchy-boot-cmdline >/dev/null 2>&1; then
+        printf "${CYAN}▷ Setting kernel network parameters via omarchy-boot-cmdline...${NC}\n"
+        omarchy-boot-cmdline set remote-unlock "${KERNEL_NET_CMD}"
+        printf "${GREEN}[✓] Kernel command line settings registered.${NC}\n"
+        return 0
+    fi
+
     printf "${CYAN}▷ Creating kernel network parameter drop-in at ${LIMINE_CONF}...${NC}\n"
     mkdir -p "$(dirname "${LIMINE_CONF}")"
     cat > "${LIMINE_CONF}" << EOF
@@ -1592,12 +1601,16 @@ EOF
     fi
 }
 
-# Rebuild UKI and strip Limine verification hash mismatches
+# Rebuild boot images through Omarchy's boot stack and strip Limine hash mismatches
 rebuild_boot_image() {
-    printf "\n${YELLOW}▷ Rebuilding boot image (UKI) with limine-mkinitcpio...${NC}\n"
-    if command -v limine-mkinitcpio >/dev/null 2>&1; then
+    if command -v omarchy-boot-rebuild >/dev/null 2>&1; then
+        printf "\n${YELLOW}▷ Rebuilding boot images (omarchy-boot-rebuild)...${NC}\n"
+        omarchy-boot-rebuild
+    elif command -v limine-mkinitcpio >/dev/null 2>&1; then
+        printf "\n${YELLOW}▷ Rebuilding boot image (UKI) with limine-mkinitcpio...${NC}\n"
         limine-mkinitcpio
     else
+        printf "\n${YELLOW}▷ Rebuilding boot image with mkinitcpio -P...${NC}\n"
         mkinitcpio -P
     fi
 
@@ -1606,7 +1619,7 @@ rebuild_boot_image() {
         sed -i -E 's|^( +path: +boot\(\):/[^#]+)#[a-f0-9]+|\1|g' /boot/limine.conf
     fi
 
-    printf "${GREEN}[✓] Boot image and Limine configuration rebuilt successfully.${NC}\n"
+    printf "${GREEN}[✓] Boot image and boot configuration rebuilt successfully.${NC}\n"
 }
 
 # Clean Uninstall
@@ -1623,7 +1636,7 @@ uninstall() {
     rmdir "$(dirname "${NO_AUTOLOGIN_HELPER}")" 2>/dev/null || true
     rm -f "${HOOKS_CONF}" /etc/mkinitcpio.conf.d/99-earlyboot-unlock.conf
     rm -f "${MODULES_CONF}" /etc/mkinitcpio.conf.d/99-earlyboot-driver.conf /etc/mkinitcpio.conf.d/omarchy_network.conf
-    rm -f "${LIMINE_CONF}" /etc/limine-entry-tool.d/99-earlyboot-unlock.conf /etc/limine-entry-tool.d/omarchy-network.conf
+    rm -f "${LIMINE_CONF}" "${CMDLINE_CONF}" /etc/limine-entry-tool.d/99-earlyboot-unlock.conf /etc/limine-entry-tool.d/omarchy-network.conf
     rm -f "${HOOK_REMOTE_UNLOCK_INSTALL}"
     rm -f "${HOOK_REMOTE_UNLOCK_RUN}"
     rm -f "${HOOK_NETCONF_RUN}"
@@ -1722,7 +1735,7 @@ status_patch() {
     printf "  Profile: %s | Interface: %s | IP: %s | Port: %s\n" \
         "$PROFILE" "$INTERFACE" "${STATIC_IP:-DHCP}" "$SSH_PORT"
 
-    for path in "$HOOKS_CONF" "$MODULES_CONF" "$LIMINE_CONF" "$AUTOLOGIN_SERVICE" \
+    for path in "$HOOKS_CONF" "$MODULES_CONF" "$LIMINE_CONF" "$CMDLINE_CONF" "$AUTOLOGIN_SERVICE" \
                 "$NO_AUTOLOGIN_HELPER" "$HOOK_REMOTE_UNLOCK_INSTALL" "$HOOK_REMOTE_UNLOCK_RUN"; do
         path_exists_status "$path" && any_present=1
     done
@@ -1752,7 +1765,12 @@ status_patch() {
 
     check_file "mkinitcpio hooks drop-in" "$HOOKS_CONF" || rc=1
     check_file "network driver drop-in" "$MODULES_CONF" || rc=1
-    check_file "Limine network drop-in" "$LIMINE_CONF" || rc=1
+    if path_exists_status "$CMDLINE_CONF" || path_exists_status "$LIMINE_CONF"; then
+        printf "  ${GREEN}✓${NC} network cmdline drop-in\n"
+    else
+        printf "  ${RED}✗${NC} network cmdline drop-in missing (%s or %s)\n" "$CMDLINE_CONF" "$LIMINE_CONF"
+        rc=1
+    fi
     check_file "remote-unlock runtime hook" "$HOOK_REMOTE_UNLOCK_RUN" || rc=1
     check_file "remote-unlock install hook" "$HOOK_REMOTE_UNLOCK_INSTALL" || rc=1
     check_file "netconf carrier hook" "$HOOK_NETCONF_RUN" || rc=1
@@ -1871,7 +1889,7 @@ status_patch() {
         newest_image="$image"
 
         local newest_config=0 cfg cfg_mtime
-        local -a configs=("$HOOKS_CONF" "$MODULES_CONF" "$LIMINE_CONF" \
+        local -a configs=("$HOOKS_CONF" "$MODULES_CONF" "$LIMINE_CONF" "$CMDLINE_CONF" \
             "$HOOK_REMOTE_UNLOCK_RUN" "$HOOK_REMOTE_UNLOCK_INSTALL" "$HOOK_NETCONF_RUN" \
             "${TINYSSH_DIR}/root_key")
         if [[ -d /etc/initcpio/tailscale ]]; then
