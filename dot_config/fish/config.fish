@@ -33,6 +33,19 @@ if status is-interactive
         set -e http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY GIT_SSH_COMMAND
     end
 
+    # Load last-set Private DNS (termux-dot) state for the prompt
+    set -l dot_state_file "$HOME/.config/dot_state"
+    if test -s "$dot_state_file"
+        set -l _d_val (string trim < "$dot_state_file" 2>/dev/null)
+        if test -n "$_d_val"
+            set -gx dot_state "$_d_val"
+        else
+            set -e dot_state
+        end
+    else
+        set -e dot_state
+    end
+
     # Detect Termius on Android (connecting locally to Termux OpenSSH via 127.0.0.1)
     set -l is_termius 0
     if test -n "$TERMUX_VERSION" -a -n "$SSH_CLIENT"

@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""tdns — manage Android Private DNS (DoT) providers.
+
+Providers live in the sm secret vault (not hardcoded):
+    ~/.ssh/secrets/private_dns.toml   ([candidates] provider = "host")
+Last-set state is written outside the repo (like proxy_state):
+    ~/.config/dot_state
+The device is changed through Shizuku's rish (settings put global ...).
+
+Usage:
+    tdns                interactive menu (like `px`): status + numbered list + prompt
+    tdns list           print status + numbered list (no prompt)
+    tdns <number>       set the numbered provider (hostname mode)
+    tdns 0              turn Private DNS off
+    tdns set <provider> set by provider name or DoT host
+    tdns next           switch to the next provider (cycles)
+    tdns off            turn Private DNS off
+    tdns status         show device settings and saved state
+    tdns aliases        bare provider names (for fish completion)
+"""
+from __future__ import annotations
+
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+VAULT = Path.home() / ".ssh" / "secrets" / "private_dns.toml"
+STATE = Path.home() / ".config" / "dot_state"
+
+# ANSI colors (same palette as px.sh)
+C_CYAN = "\033[36m"
+C_GREEN = "\033[32m"
+C_YELLOW = "\033[33m"
+C_DIM = "\033[90m"
+C_RESET = "\033[0m"
+
+
+def die(msg: str, code: int = 1) -> "NoReturn":  # noqa: F821
+    print(f"tdns: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def rish(cmd: str) -> tuple[bool, str]:
+    """Run one command in the Shizuku shell. Returns (ok, last output line)."""
+    try:
+        # stdin=DEVNULL: rish must never consume the interactive prompt's input.
+        p = subprocess.run(["rish", "-c", cmd], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=20)
+    except FileNotFoundError:
+        die("rish not found — this command needs Termux with Shizuku running")
+    except subprocess.TimeoutExpired:
+        die("rish timed out — is Shizuku running?")
+    # rish prints "Entering shell..." and may send the command's output to
+    # stderr instead of stdout (observed on Termux) — merge both streams.
+    combined = (p.stdout or "") + "\n" + (p.stderr or "")
+    lines = [ln.strip() for ln in combined.splitlines()
+             if ln.strip() and "Entering shell" not in ln]
+    out = lines[-1] if lines else ""
+    return p.returncode == 0, out
+
+
+def get(key: str) -> str:
+    ok, val = rish(f"settings get global private_dns_{key}")
+    return val if ok else ""
+
+
+def load() -> list[tuple[str, str]]:
+    """Read providers from the vault: [candidates] provider = "DoT host"."""
+    if not VAULT.is_file():
+        die(f"vault file missing: {VAULT}\n"
+            "  create it (providers TOML), or run `sm pull` if it lives on another device")
+    try:
+        with VAULT.open("rb") as f:
+            data = tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        die(f"bad TOML in {VAULT}: {e}")
+    cands: list[tuple[str, str]] = []
+    for provider, value in (data.get("candidates") or {}).items():
+        host = value if isinstance(value, str) else (
+            str(value.get("host", "")) if isinstance(value, dict) else "")
+        host = host.strip()
+        if host:
+            cands.append((provider, host))
+    if not cands:
+        die(f"no providers in [candidates] of {VAULT}")
+    return cands
+
+
+def read_state() -> str:
+    try:
+        return STATE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def write_state(value: str) -> None:
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    STATE.write_text(value + "\n", encoding="utf-8")
+
+
+def apply(provider: str, host: str) -> None:
+    rish(f"settings put global private_dns_specifier {host}")
+    rish("settings put global private_dns_mode hostname")
+    mode, spec = get("mode"), get("specifier")
+    if mode != "hostname" or spec != host:
+        die(f"device did not take the settings (mode={mode!r} specifier={spec!r})"
+            " — is Shizuku/rish working?")
+    write_state(provider)
+    print(f"{C_GREEN}✓ Private DNS: {host}  [{provider}]{C_RESET}")
+
+
+def cmd_off() -> None:
+    rish("settings put global private_dns_mode off")
+    if get("mode") != "off":
+        die("device did not switch to off — is Shizuku/rish working?")
+    write_state("off")
+    print(f"{C_YELLOW}✓ Private DNS: off{C_RESET}")
+
+
+def cmd_set(arg: str) -> None:
+    cands = load()
+    for provider, host in cands:
+        if arg == provider or arg == host:
+            apply(provider, host)
+            return
+    names = ", ".join(p for p, _ in cands)
+    die(f"unknown provider {arg!r} — available: {names}")
+
+
+def cmd_number(num: int) -> None:
+    cands = load()
+    if num < 1 or num > len(cands):
+        die(f"number out of range: {num} (1..{len(cands)}, 0 = off)")
+    provider, host = cands[num - 1]
+    apply(provider, host)
+
+
+def cmd_next() -> None:
+    cands = load()
+    spec = get("specifier") if get("mode") == "hostname" else ""
+    idx = next((i for i, (_, h) in enumerate(cands) if h == spec), -1)
+    provider, host = cands[(idx + 1) % len(cands)]
+    apply(provider, host)
+
+
+def print_status_line(mode: str, spec: str, state: str) -> None:
+    if mode == "off":
+        cur = f"{C_YELLOW}off{C_RESET}"
+    elif mode == "hostname":
+        cur = f"{C_GREEN}{spec}{C_RESET}"
+    else:
+        cur = f"{mode} {spec}".strip() or "unset"
+    saved = f"   {C_DIM}saved: {state}{C_RESET}" if state else ""
+    print(f"{C_CYAN}Private DNS:{C_RESET} {cur}{saved}")
+
+
+def print_list_only() -> tuple[str, str]:
+    cands = load()
+    mode, spec = get("mode"), get("specifier")
+    print_status_line(mode, spec, read_state())
+    wp = max(len(p) for p, _ in cands)
+    for i, (provider, host) in enumerate(cands, 1):
+        active = mode == "hostname" and host == spec
+        mark = f"{C_GREEN}*{C_RESET}" if active else " "
+        num = f"{C_GREEN}{i}{C_RESET}" if active else str(i)
+        print(f"  {mark}[{num}] {provider:<{wp}}  {host}")
+    return mode, spec
+
+
+def cmd_list() -> None:
+    print_list_only()
+    print(f"  {C_DIM}tdns <number>  |  0 = off{C_RESET}")
+
+
+def cmd_interactive() -> None:
+    print(f"{C_CYAN}Current Status:{C_RESET}")
+    mode, spec = print_list_only()
+    print(f"  {C_DIM}[0] Turn Private DNS OFF   |   [q] Cancel{C_RESET}")
+    try:
+        choice = input(f"{C_CYAN}Choice [1-{len(load())}, 0=off, q=quit]: {C_RESET}").strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return
+    if not choice or choice.lower() in ("q", "quit", "exit"):
+        return
+    if choice in ("0", "off"):
+        cmd_off()
+        return
+    if choice.isdigit():
+        cmd_number(int(choice))
+        return
+    cmd_set(choice)
+
+
+def cmd_status() -> None:
+    mode = get("mode") or "?"
+    spec = get("specifier") or "-"
+    print(f"device mode     : {mode}")
+    print(f"device specifier: {spec}")
+    print(f"saved state     : {read_state() or '-'}")
+
+
+def cmd_aliases() -> None:
+    for provider, _host in load():
+        print(provider)
+
+
+def main() -> None:
+    args = sys.argv[1:]
+    if not args:
+        cmd_interactive()
+        return
+    cmd = args[0]
+    if cmd.isdigit():
+        num = int(cmd)
+        if num == 0:
+            cmd_off()
+        else:
+            cmd_number(num)
+    elif cmd in ("list", "ls"):
+        cmd_list()
+    elif cmd == "set" and len(args) == 2:
+        cmd_set(args[1])
+    elif cmd == "set":
+        die("usage: tdns set <provider>")
+    elif cmd == "off":
+        cmd_off()
+    elif cmd == "next":
+        cmd_next()
+    elif cmd == "status":
+        cmd_status()
+    elif cmd == "aliases":
+        cmd_aliases()
+    elif cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+    else:
+        die(f"unknown command {cmd!r} — try: tdns | tdns <number> | tdns 0 | tdns next | tdns status")
+
+
+if __name__ == "__main__":
+    main()

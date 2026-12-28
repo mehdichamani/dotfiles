@@ -29,6 +29,8 @@ projects/cf-ssh-sync/.wrangler/
 # System session states & runtime files
 dot_config/proxy_state
 proxy_state
+dot_config/dot_state
+dot_state
 
 # Python cache & build artifacts
 __pycache__/
