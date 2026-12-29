@@ -53,6 +53,20 @@ set_default_mime() {
     fi
 }
 
+restart_portal() {
+    if ! have systemctl || ! systemctl --user cat xdg-desktop-portal.service >/dev/null 2>&1; then
+        echo -e "${YELLOW}!${NC} xdg-desktop-portal service not available; log out and in to apply file window changes"
+        return 0
+    fi
+
+    echo -e "${BLUE}→ Restarting xdg-desktop-portal...${NC}"
+    if systemctl --user restart xdg-desktop-portal.service; then
+        echo -e "${GREEN}✓${NC} xdg-desktop-portal restarted"
+    else
+        echo -e "${YELLOW}!${NC} could not restart xdg-desktop-portal; log out and in to apply"
+    fi
+}
+
 status() {
     local rc=0 have_ver mime
     have_ver="$(pkg_version)"
@@ -103,6 +117,7 @@ install_patch() {
     if [[ -n "$have_ver" && "${have_ver%-*}" == "$ver" ]]; then
         echo -e "${GREEN}✓${NC} obsidra $have_ver is already installed."
         set_default_mime || return 1
+        restart_portal
         return 0
     fi
 
@@ -140,6 +155,7 @@ install_patch() {
     echo -e "${GREEN}✓${NC} obsidra $(pkg_version) installed"
 
     set_default_mime || return 1
+    restart_portal
 }
 
 uninstall_patch() {
@@ -157,6 +173,7 @@ uninstall_patch() {
         xdg-mime default folio.desktop inode/directory || rc=1
     fi
 
+    restart_portal
     echo -e "${BLUE}i${NC} Obsidra settings in ~/.config/obsidra were left alone"
     return "$rc"
 }
