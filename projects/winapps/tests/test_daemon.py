@@ -46,6 +46,24 @@ class SessionDetectionTests(unittest.TestCase):
             self.assertEqual(daemon.count_established_sessions(paths=(tcp6,)), 1)
             self.assertEqual(daemon.count_established_sessions(paths=(Path(tmp) / "missing",)), 0)
 
+    def test_remote_proxmox_session_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Outgoing connection from 127.0.0.1 ephemeral port to
+            # 192.168.1.103:3389 (the Proxmox VM RDP listener).
+            tcp = self.write_net(tmp, "tcp", [
+                "   0: 0100007F:C350 6701A8C0:0D3D 01 00000000:00000000 00:00000000 00000000",
+                # Same VM IP but unrelated port must not count.
+                "   1: 0100007F:C351 6701A8C0:1F90 01 00000000:00000000 00:00000000 00000000",
+                # Different host on 3389 must not count.
+                "   2: 0100007F:C352 6601A8C0:0D3D 01 00000000:00000000 00:00000000 00000000",
+            ])
+            self.assertEqual(
+                daemon.count_established_sessions_to_hosts({"192.168.1.103"}, paths=(tcp,)), 1
+            )
+            self.assertEqual(
+                daemon.count_established_sessions_to_hosts(set(), paths=(tcp,)), 0
+            )
+
 
 class TimeoutConfigTests(unittest.TestCase):
     def setUp(self):

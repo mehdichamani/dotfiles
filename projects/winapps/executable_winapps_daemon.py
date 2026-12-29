@@ -15,12 +15,18 @@ import sys
 import json
 import time
 import socket
+import struct
 import select
 import signal
 import shutil
 import subprocess
 import threading
 from pathlib import Path
+
+PROJECT_DIR = Path(__file__).resolve().parent
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
+import winapps_backend as wb
 
 DEFAULT_IDLE_TIMEOUT_SECONDS = 1800  # 30 minutes
 WARN_TIMEOUT_SECONDS = 300           # 5 minutes remaining
@@ -43,7 +49,6 @@ CMD_SOCK = CONFIG_DIR / "daemon.sock"
 RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}") / "winapps"
 STATE_FILE = RUNTIME_DIR / "state.json"
 
-PROJECT_DIR = Path(__file__).resolve().parent
 ICON_PATH = PROJECT_DIR / "winapps.png"
 CONTAINER_NAME = "WinApps"
 
@@ -84,6 +89,54 @@ def count_established_sessions(paths=None, ports=None):
     return total
 
 
+def _decode_proc_ip(hex_addr: str, ipv6: bool = False) -> str:
+    """Decode a /proc/net/tcp{,6} address (little-endian words)."""
+    if ipv6:
+        raw = bytes.fromhex(hex_addr)
+        addr = socket.inet_ntop(
+            socket.AF_INET6,
+            b"".join(raw[i:i + 4][::-1] for i in range(0, 16, 4)),
+        )
+        if addr.startswith("::ffff:"):
+            addr = addr[7:]
+        return addr
+    return socket.inet_ntoa(struct.pack("<L", int(hex_addr, 16)))
+
+
+def count_established_sessions_to_hosts(hosts, paths=None, ports=None):
+    """Count established sockets to remote VM addresses (Proxmox backend).
+
+    When the VM runs on a remote Proxmox host, the local socket is an outgoing
+    connection with an ephemeral local port and the VM IP as remote address.
+    """
+    hosts = {str(h) for h in (hosts or []) if h}
+    if not hosts:
+        return 0
+    ports = SESSION_PORTS if ports is None else ports
+    paths = ("/proc/net/tcp", "/proc/net/tcp6") if paths is None else paths
+    total = 0
+    for path in paths:
+        path_str = str(path)
+        is_v6 = path_str.endswith("tcp6")
+        try:
+            lines = Path(path).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 4 or fields[3] != TCP_STATE_ESTABLISHED:
+                continue
+            try:
+                rem_addr, rem_port = fields[2].split(":")
+                if int(rem_port, 16) not in ports:
+                    continue
+                if _decode_proc_ip(rem_addr, is_v6) in hosts:
+                    total += 1
+            except (ValueError, IndexError, OSError):
+                continue
+    return total
+
+
 class WinAppsDaemon:
     def __init__(self):
         self.running = True
@@ -97,6 +150,12 @@ class WinAppsDaemon:
         self.container_status = "none"
         self.paused_by_suspend = False
         self.lock = threading.RLock()
+        try:
+            self.backend = wb.get_backend()
+        except Exception as exc:
+            print(f"[WARN] Failed to initialize backend, using local: {exc}", file=sys.stderr)
+            self.backend = wb.LocalBackend()
+        self.backend_name = self.backend.name
         # Monotonic deadline for the idle countdown (None when not counting).
         self.deadline = None
         # Other threads set this to wake the timer loop immediately on change.
@@ -148,15 +207,10 @@ class WinAppsDaemon:
 
     # ---------------------------------------------------------------- docker
     def get_container_status(self) -> str:
-        """Returns container status: 'running', 'paused', 'exited' or 'none'."""
+        """Returns VM status: 'running', 'paused', 'exited' or 'none'."""
         try:
-            res = subprocess.run(
-                ["docker", "inspect", "-f", "{{.State.Status}}", CONTAINER_NAME],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            return res.stdout.strip().lower() or "none"
+            status = self.backend.main_status()
+            return status or "none"
         except Exception:
             return "none"
 
@@ -164,8 +218,26 @@ class WinAppsDaemon:
         self.container_status = self.get_container_status()
         return self.container_status
 
+    def proxmox_event_loop(self):
+        """Poll the Proxmox VM status periodically (SSH-backed backend)."""
+        while self.running:
+            try:
+                status = self.get_container_status()
+                changed = status != self.container_status
+                self.container_status = status
+                self._last_container_refresh = time.monotonic()
+                if changed:
+                    print(f"[INFO] proxmox status: {status}", flush=True)
+                    self.wakeup.set()
+            except Exception as e:
+                print(f"[WARN] proxmox status poll error: {e}", file=sys.stderr)
+            time.sleep(10)
+
     def docker_event_loop(self):
         """Track container state through `docker events` instead of polling."""
+        if self.backend_name != "local":
+            self.proxmox_event_loop()
+            return
         while self.running:
             proc = None
             try:
@@ -228,12 +300,18 @@ class WinAppsDaemon:
         if self.get_container_status() != "running":
             self.refresh_container_status()
             return
-        print(f"[INFO] Pausing Windows VM container ({reason})...")
-        subprocess.run(["docker", "pause", CONTAINER_NAME], check=False)
+        print(f"[INFO] Pausing Windows VM ({reason})...")
+        try:
+            self.backend.pause_main()
+        except Exception as e:
+            print(f"[WARN] Failed to pause Windows VM: {e}", file=sys.stderr)
+            return
         self.container_status = "paused"
         self.send_notification(
             "Windows VM Paused",
-            "Container paused to free resources. Resume is instantaneous.",
+            "VM paused to free resources. Resume is instantaneous."
+            if self.backend_name != "local"
+            else "Container paused to free resources. Resume is instantaneous.",
             urgency="normal",
         )
         with self.lock:
@@ -246,8 +324,12 @@ class WinAppsDaemon:
         if self.get_container_status() != "paused":
             self.refresh_container_status()
             return False
-        print("[INFO] Resuming paused Windows VM container...")
-        subprocess.run(["docker", "unpause", CONTAINER_NAME], check=False)
+        print("[INFO] Resuming paused Windows VM...")
+        try:
+            self.backend.resume_main()
+        except Exception as e:
+            print(f"[WARN] Failed to resume Windows VM: {e}", file=sys.stderr)
+            return False
         self.container_status = "running"
         self.paused_by_suspend = False
         if notify:
@@ -265,23 +347,16 @@ class WinAppsDaemon:
         return True
 
     def stop_container(self):
-        print("[INFO] Stopping Windows VM container...")
+        print("[INFO] Stopping Windows VM...")
         self.send_notification(
             "Windows VM Stopped",
-            "Windows container stopped.",
+            "Windows VM stopped." if self.backend_name != "local" else "Windows container stopped.",
             urgency="normal",
         )
-        # If paused, unpause first so docker stop/compose down can terminate it cleanly
-        if self.get_container_status() == "paused":
-            subprocess.run(["docker", "unpause", CONTAINER_NAME], check=False)
-        subprocess.run(
-            [
-                "docker", "compose", "-f", str(PROJECT_DIR / "compose.yml"),
-                "stop", "-t", "120",
-            ],
-            cwd=str(PROJECT_DIR),
-            check=False,
-        )
+        try:
+            self.backend.stop_main()
+        except Exception as e:
+            print(f"[WARN] Failed to stop Windows VM: {e}", file=sys.stderr)
         self.container_status = "exited"
         with self.lock:
             self.state = "stopped"
@@ -416,13 +491,19 @@ class WinAppsDaemon:
         if sleeping:
             if self.container_status == "running":
                 print("[INFO] Host is going to sleep; pausing Windows VM...")
-                subprocess.run(["docker", "pause", CONTAINER_NAME], check=False)
+                try:
+                    self.backend.pause_main()
+                except Exception as e:
+                    print(f"[WARN] Failed to pause Windows VM on sleep: {e}", file=sys.stderr)
                 self.container_status = "paused"
                 self.paused_by_suspend = True
         else:
             if self.paused_by_suspend:
                 print("[INFO] Host woke up; resuming Windows VM...")
-                subprocess.run(["docker", "unpause", CONTAINER_NAME], check=False)
+                try:
+                    self.backend.resume_main()
+                except Exception as e:
+                    print(f"[WARN] Failed to resume Windows VM on wake: {e}", file=sys.stderr)
                 self.container_status = "running"
                 self.paused_by_suspend = False
                 with self.lock:
@@ -617,8 +698,19 @@ class WinAppsDaemon:
                 self.refresh_container_status()
                 self._last_container_refresh = now
 
-            self.sessions = count_established_sessions()
             status = self.container_status
+            if status == "running":
+                if self.backend_name == "local":
+                    self.sessions = count_established_sessions()
+                else:
+                    try:
+                        self.sessions = count_established_sessions_to_hosts(
+                            self.backend.session_ips()
+                        )
+                    except Exception:
+                        self.sessions = 0
+            else:
+                self.sessions = 0
 
             if status == "paused":
                 with self.lock:
@@ -701,6 +793,16 @@ def main():
 
     def handle_sig(sig, frame):
         daemon.running = False
+        # Save a final accurate state so utilities do not show a stale
+        # "running" container after `down` stops the VM and the daemon.
+        try:
+            status = daemon.backend.main_status() or "none"
+            daemon.container_status = status
+            if status != "running" and daemon.state not in ("disabled",):
+                daemon.state = "paused" if status == "paused" else "stopped"
+            daemon.write_state()
+        except Exception:
+            pass
         sys.exit(0)
 
     signal.signal(signal.SIGINT, handle_sig)
@@ -715,7 +817,7 @@ def main():
     for thread in threads:
         thread.start()
 
-    print("[INFO] WinApps Hyprland Socket2 Daemon initialized successfully.")
+    print(f"[INFO] WinApps Hyprland Socket2 Daemon initialized (backend: {daemon.backend_name}).")
     daemon.hyprland_event_loop()
 
 

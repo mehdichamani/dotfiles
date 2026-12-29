@@ -45,6 +45,13 @@ end
 
 load_local_env
 
+# True when the local .env selects the native Proxmox VE backend instead of
+# Docker on this machine. Backend-specific lifecycle commands are delegated to
+# winapps_pve_cli.py; the Docker code paths below stay untouched.
+function _is_proxmox_backend
+    test (string lower -- "$WINAPPS_BACKEND") = "proxmox"
+end
+
 # --- First-run local configuration -------------------------------------------
 # Machine-local paths and passwords are NEVER stored in chezmoi/git: paths go
 # to the local (ignored) .env next to this script, and passwords are generated
@@ -126,12 +133,19 @@ function _write_local_env
         set keep_user (grep '^USERNAME=' "$ENV_FILE" 2>/dev/null | cut -d= -f2-)
         set keep_pass (grep '^PASSWORD=' "$ENV_FILE" 2>/dev/null | cut -d= -f2-)
     end
+    set -l extra ""
+    if test -f "$ENV_FILE"
+        set extra (grep -v -E '^(WINAPPS_ISO_PATH|WINAPPS_TEMP_ISO_PATH|WINAPPS_PROGRAMS_DIR|WINAPPS_USERNAME|USERNAME|PASSWORD)=' "$ENV_FILE" 2>/dev/null)
+    end
     printf "WINAPPS_ISO_PATH=%s\nWINAPPS_TEMP_ISO_PATH=%s\nWINAPPS_PROGRAMS_DIR=%s\nWINAPPS_USERNAME=%s\n" $argv[1] $argv[2] $argv[3] $argv[4] >"$ENV_FILE"
     if test -n "$keep_user"
         printf "USERNAME=%s\n" "$keep_user" >>"$ENV_FILE"
     end
     if test -n "$keep_pass"
         printf "PASSWORD=%s\n" "$keep_pass" >>"$ENV_FILE"
+    end
+    for line in $extra
+        printf "%s\n" "$line" >>"$ENV_FILE"
     end
     chmod 600 "$ENV_FILE"
     load_local_env
@@ -206,6 +220,12 @@ end
 
 # 1. Install prerequisites and configure groups
 function install_deps
+    if _is_proxmox_backend
+        _log_info "Installing Proxmox backend prerequisites on Omarchy/Arch (no Docker/KVM needed locally)..."
+        sudo pacman -S --needed --noconfirm freerdp libnotify jq python openssh
+        _log_success "Proxmox backend prerequisites installed."
+        return 0
+    end
     _log_info "Checking and installing prerequisites on Omarchy/Arch..."
     sudo pacman -S --needed --noconfirm docker freerdp libnotify jq python
 
@@ -1120,6 +1140,24 @@ end
 # CLI entry point
 set -l action $argv[1]
 
+# Proxmox backend: delegate lifecycle commands to the Proxmox CLI handler.
+# Local machine only needs FreeRDP, the idle daemon and the bar widget.
+if _is_proxmox_backend
+    switch "$action"
+        case "init" "configure" "setup-env"
+            check_secrets
+            _log_success "Proxmox backend configured in $ENV_FILE (Windows credentials only; no local ISO paths needed)."
+            exit 0
+        case "check" "up" "start" "down" "stop" "stop-main" "pause" "unpause" "resume" \
+             "reboot" "clean-reboot" "shutdown" "poweroff" "clean-shutdown" \
+             "status" "logs" "web" "rdp" \
+             "temp-up" "temp-start" "temp-down" "temp-stop" "temp-reset" "temp-recreate" \
+             "temp-snapshot" "temp-status" "temp-logs" "temp-web" "temp-rdp"
+            python3 "$SCRIPT_DIR/winapps_pve_cli.py" "$action" $argv[2..-1]
+            exit $status
+    end
+end
+
 switch "$action"
     case "init" "configure" "setup-env"
         init_env --force
@@ -1207,6 +1245,7 @@ switch "$action"
         echo "  ./setup.fish daemon             Enable the monitoring daemon service"
         echo "  ./setup.fish stop-daemon        Stop the monitoring daemon"
         echo "  ./setup.fish install-launchers  Install icons and refresh the desktop database"
-        echo "  ./setup.fish test               Run the daemon unit tests"
+        echo "  ./setup.fish test               Run the backend and daemon unit tests"
         echo ""
+        echo "Backend: set WINAPPS_BACKEND=proxmox in .env to manage native Proxmox VMs (see README.md)."
 end

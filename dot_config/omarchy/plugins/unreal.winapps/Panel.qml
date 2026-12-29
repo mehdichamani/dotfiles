@@ -36,8 +36,10 @@ Panel {
     return Math.max(0, svc.stateRemaining - age);
   }
 
+  readonly property string backendLabel: svc.backend === "proxmox" ? "Proxmox" : "Docker"
+
   readonly property string mainSubtitle: {
-    if (!svc.dockerAvailable) return "Docker daemon unreachable";
+    if (!svc.dockerAvailable) return svc.backend === "proxmox" ? "Proxmox host unreachable" : "Docker daemon unreachable";
     if (svc.mode === "temp") return "Disposable VM · " + svc.tempContainer;
     if (svc.mode === "off") return "Both VMs off";
     switch (svc.daemonState) {
@@ -124,7 +126,7 @@ Panel {
     anchors.fill: parent
     bar: root.bar
     useActiveColor: false
-    tooltipText: "WinApps: " + (svc.mode === "off" ? "off" : (svc.mode === "temp" ? "disposable VM " + svc.tempContainer : Helper.stateLabel(svc.daemonState).toLowerCase()))
+    tooltipText: "WinApps (" + root.backendLabel + "): " + (svc.mode === "off" ? "off" : (svc.mode === "temp" ? "disposable VM " + svc.tempContainer : Helper.stateLabel(svc.daemonState).toLowerCase()))
 
     iconComponent: Component {
       WinAppsIcon {
@@ -175,7 +177,7 @@ Panel {
         Column {
           id: panelColumn
           width: panelFlick.width
-          spacing: Style.space(12)
+          spacing: Style.space(8)
 
           // Header
           RowLayout {
@@ -191,15 +193,50 @@ Panel {
 
             ColumnLayout {
               Layout.fillWidth: true
-              spacing: 1
+              spacing: 2
 
-              Text {
-                text: "WinApps"
-                textFormat: Text.PlainText
-                color: root.foreground
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.title
-                font.bold: true
+              RowLayout {
+                spacing: Style.space(6)
+
+                Text {
+                  text: "WinApps"
+                  textFormat: Text.PlainText
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.title
+                  font.bold: true
+                }
+
+                Rectangle {
+                  Layout.alignment: Qt.AlignVCenter
+                  implicitWidth: backendRow.implicitWidth + Style.space(10)
+                  implicitHeight: Style.space(18)
+                  radius: height / 2
+                  color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.12)
+                  border.color: Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.35)
+                  border.width: 1
+
+                  RowLayout {
+                    id: backendRow
+                    anchors.centerIn: parent
+                    spacing: Style.space(4)
+
+                    Rectangle {
+                      width: Style.space(5)
+                      height: width
+                      radius: width / 2
+                      color: svc.dockerAvailable ? root.accent : root.urgent
+                    }
+
+                    Text {
+                      text: "Backend: " + root.backendLabel
+                      textFormat: Text.PlainText
+                      color: root.dim
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+                  }
+                }
               }
 
               Text {
@@ -231,7 +268,7 @@ Panel {
             wrapMode: Text.WordWrap
           }
 
-          // Docker daemon unreachable
+          // Backend unreachable
           Rectangle {
             width: parent.width
             implicitHeight: errText.implicitHeight + Style.space(12)
@@ -244,7 +281,7 @@ Panel {
             Text {
               id: errText
               anchors.centerIn: parent
-              text: "Docker daemon is not running or not reachable."
+              text: svc.backend === "proxmox" ? "Proxmox host unreachable" : "Docker daemon unreachable"
               textFormat: Text.PlainText
               color: root.urgent
               font.family: root.fontFamily
@@ -268,7 +305,7 @@ Panel {
               anchors.centerIn: parent
               width: parent.width - Style.space(16)
               horizontalAlignment: Text.AlignHCenter
-              text: "WinApps idle daemon appears offline — timer details may be stale."
+              text: "Idle daemon offline — timer may be stale."
               textFormat: Text.PlainText
               color: root.urgent
               font.family: root.fontFamily
@@ -280,42 +317,50 @@ Panel {
           // Main VM section
           Column {
             width: parent.width
-            spacing: Style.space(6)
+            spacing: Style.space(4)
 
             PanelSeparator { foreground: root.foreground }
 
             PanelSectionHeader {
-              text: "WINDOWS VM (MAIN)"
+              text: "MAIN VM"
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
 
-            StatusRow { label: "Container"; value: svc.mainContainer }
-            StatusRow {
-              label: "Idle daemon"
-              value: Helper.stateLabel(svc.daemonState) + (svc.daemonOnline ? "" : " (offline)")
+            GridLayout {
+              width: parent.width
+              columns: 2
+              columnSpacing: Style.space(14)
+              rowSpacing: Style.space(2)
+
+              StatCell { label: "Container"; value: svc.mainContainer }
+              StatCell {
+                label: "Daemon"
+                value: Helper.stateLabel(svc.daemonState) + (svc.daemonOnline ? "" : " (offline)")
+              }
+              StatCell { label: "Windows"; value: String(svc.activeWindows) }
+              StatCell { label: "Sessions"; value: String(svc.sessions) }
+              StatCell {
+                label: "Countdown"
+                value: svc.daemonState === "idle" ? Helper.formatRemaining(root.remainingNow)
+                  : (svc.daemonState === "disabled" ? "∞ (disabled)" : "—")
+              }
+              StatCell { label: "Timeout"; value: Math.round(svc.baseTimeout / 60) + "m" }
             }
-            StatusRow { label: "Open windows"; value: String(svc.activeWindows) }
-            StatusRow { label: "Sessions (RDP/VNC)"; value: String(svc.sessions) }
-            StatusRow {
-              label: "Idle countdown"
-              value: svc.daemonState === "idle" ? Helper.formatRemaining(root.remainingNow)
-                : (svc.daemonState === "disabled" ? "∞ (disabled)" : "—")
-            }
-            StatusRow { label: "Base timeout"; value: Math.round(svc.baseTimeout / 60) + "m" }
 
             Text {
               textFormat: Text.PlainText
               visible: svc.tempPresent
               width: parent.width
-              text: "Disposable WinAppsTemp is running — the main VM is unavailable (exclusive mode)."
+              text: "Disposable VM is running (exclusive)."
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               wrapMode: Text.WordWrap
             }
 
-            Row {
+            Flow {
+              width: parent.width
               spacing: Style.space(6)
 
               LabeledButton {
@@ -335,10 +380,6 @@ Panel {
                 enabled: svc.mainPresent
                 onClicked: svc.stopMain()
               }
-            }
-
-            Row {
-              spacing: Style.space(6)
 
               LabeledButton {
                 label: "Reset timer"
@@ -352,69 +393,65 @@ Panel {
                 enabled: svc.daemonOnline && svc.mainContainer === "running"
                 onClicked: svc.toggleKeepAwake()
               }
-            }
 
-            // Idle timeout stepper (±5m, Apply) — same controls the Docker
-            // widget used to carry for the winapps project.
-            Row {
-              spacing: Style.space(2)
-              visible: svc.daemonOnline
+              // Idle timeout stepper (±5m, Apply) — same controls the Docker
+              // widget used to carry for the winapps project.
+              Row {
+                spacing: Style.space(2)
+                visible: svc.daemonOnline
 
-              PanelActionButton {
-                iconText: "󰍴"
-                tooltipText: "Decrease 5 min"
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: root.stepMinutes = Math.max(5, root.stepMinutes - 5)
-              }
+                PanelActionButton {
+                  iconText: "󰍴"
+                  tooltipText: "Decrease 5 min"
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  onClicked: root.stepMinutes = Math.max(5, root.stepMinutes - 5)
+                }
 
-              Rectangle {
-                implicitWidth: stepValText.implicitWidth + Style.space(10)
-                implicitHeight: Style.space(22)
-                radius: Style.cornerRadius
-                anchors.verticalCenter: parent.verticalCenter
-                color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.1)
+                Rectangle {
+                  implicitWidth: stepValText.implicitWidth + Style.space(10)
+                  implicitHeight: Style.space(22)
+                  radius: Style.cornerRadius
+                  anchors.verticalCenter: parent.verticalCenter
+                  color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.1)
+
+                  Text {
+                    id: stepValText
+                    anchors.centerIn: parent
+                    text: root.stepMinutes + "m"
+                    textFormat: Text.PlainText
+                    color: root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+                }
+
+                PanelActionButton {
+                  iconText: "󰐕"
+                  tooltipText: "Increase 5 min"
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  onClicked: root.stepMinutes = root.stepMinutes + 5
+                }
+
+                PanelActionButton {
+                  iconText: "󰄬"
+                  tooltipText: "Apply " + root.stepMinutes + "m timeout"
+                  foreground: root.accent
+                  fontFamily: root.fontFamily
+                  onClicked: svc.applyTimeout(root.stepMinutes, svc.mainContainer === "running")
+                }
 
                 Text {
-                  id: stepValText
-                  anchors.centerIn: parent
-                  text: root.stepMinutes + "m"
+                  text: "idle timeout"
                   textFormat: Text.PlainText
-                  color: root.foreground
+                  color: root.dim
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
-                  font.bold: true
+                  anchors.verticalCenter: parent.verticalCenter
                 }
               }
-
-              PanelActionButton {
-                iconText: "󰐕"
-                tooltipText: "Increase 5 min"
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: root.stepMinutes = root.stepMinutes + 5
-              }
-
-              PanelActionButton {
-                iconText: "󰄬"
-                tooltipText: "Apply (" + root.stepMinutes + "m to base timeout" + (svc.mainContainer === "running" ? " and current countdown" : "") + ")"
-                foreground: root.accent
-                fontFamily: root.fontFamily
-                onClicked: svc.applyTimeout(root.stepMinutes, svc.mainContainer === "running")
-              }
-
-              Text {
-                text: "idle timeout"
-                textFormat: Text.PlainText
-                color: root.dim
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                anchors.verticalCenter: parent.verticalCenter
-              }
-            }
-
-            Row {
-              spacing: Style.space(6)
 
               LabeledButton {
                 label: "RDP"
@@ -439,28 +476,36 @@ Panel {
           // Disposable VM section
           Column {
             width: parent.width
-            spacing: Style.space(6)
+            spacing: Style.space(4)
 
             PanelSeparator { foreground: root.foreground }
 
             PanelSectionHeader {
-              text: "DISPOSABLE VM (WINAPPSTEMP)"
+              text: "TEMP VM"
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
 
-            StatusRow { label: "Container"; value: svc.tempContainer }
-            StatusRow {
-              label: "Golden image"
-              value: svc.goldenPresent
-                ? Qt.formatDateTime(new Date(svc.goldenCapturedAt * 1000), "yyyy-MM-dd HH:mm") + (svc.goldenIso !== "" ? " · " + svc.goldenIso : "")
-                : "not captured"
+            Column {
+              width: parent.width
+              spacing: Style.space(2)
+
+              StatCell { width: parent.width; label: "Container"; value: svc.tempContainer }
+              StatCell {
+                width: parent.width
+                label: "Golden"
+                value: svc.goldenPresent
+                  ? Qt.formatDateTime(new Date(svc.goldenCapturedAt * 1000), "yyyy-MM-dd HH:mm") + (svc.goldenIso !== "" ? " · " + svc.goldenIso : "")
+                  : "not captured"
+              }
             }
 
             Text {
               textFormat: Text.PlainText
               width: parent.width
-              text: "Restores the golden image when one is captured (seconds); otherwise installs fresh from ISO (~6 min). Disk is wiped on stop. No idle auto-pause — stop it manually."
+              text: svc.backend === "proxmox"
+                ? "Linked clone · destroyed on stop · no auto-pause."
+                : "Golden: seconds · ISO: ~6 min · wiped on stop · no auto-pause."
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
@@ -471,14 +516,15 @@ Panel {
               textFormat: Text.PlainText
               visible: svc.mainPresent
               width: parent.width
-              text: "Main WinApps VM is running — the disposable VM is unavailable (exclusive mode)."
+              text: "Main VM is running (exclusive)."
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               wrapMode: Text.WordWrap
             }
 
-            Row {
+            Flow {
+              width: parent.width
               spacing: Style.space(6)
 
               LabeledButton {
@@ -488,33 +534,29 @@ Panel {
               }
 
               LabeledButton {
-                label: root.tempReinstallArmed ? "Click again — reinstalls (~6 min)!" : "Reinstall OS"
+                label: svc.backend === "proxmox"
+                  ? (root.tempReinstallArmed ? "Confirm recreate" : "Recreate clone")
+                  : (root.tempReinstallArmed ? "Confirm reinstall (~6 min)" : "Reinstall OS")
                 armed: root.tempReinstallArmed
                 enabled: svc.dockerAvailable && !svc.mainPresent && !svc.tempPresent
                 onClicked: root.armTempReinstall()
               }
-            }
-
-            Row {
-              spacing: Style.space(6)
 
               LabeledButton {
-                label: root.tempSnapshotArmed ? "Click again — stops VM & overwrites golden!" : "Snapshot golden"
+                label: svc.backend === "proxmox"
+                  ? (root.tempSnapshotArmed ? "Confirm promotion" : "Promote to golden")
+                  : (root.tempSnapshotArmed ? "Confirm snapshot" : "Snapshot golden")
                 armed: root.tempSnapshotArmed
                 enabled: svc.dockerAvailable && svc.tempPresent
                 onClicked: root.armTempSnapshot()
               }
 
               LabeledButton {
-                label: root.tempDownArmed ? "Click again — deletes disk!" : "Stop & wipe"
+                label: root.tempDownArmed ? "Confirm wipe" : "Stop & wipe"
                 armed: root.tempDownArmed
                 enabled: svc.tempPresent
                 onClicked: root.armTempDown()
               }
-            }
-
-            Row {
-              spacing: Style.space(6)
 
               LabeledButton {
                 label: "RDP"
@@ -540,24 +582,24 @@ Panel {
     }
   }
 
-  component StatusRow: RowLayout {
-    id: row
+  component StatCell: RowLayout {
+    id: cell
     required property string label
     required property string value
-    width: parent.width
-    spacing: Style.space(8)
+    Layout.fillWidth: true
+    spacing: Style.space(6)
 
     Text {
-      text: row.label
+      text: cell.label
       textFormat: Text.PlainText
       color: root.dim
       font.family: root.fontFamily
       font.pixelSize: Style.font.bodySmall
-      Layout.preferredWidth: Style.space(130)
+      Layout.preferredWidth: Style.space(62)
     }
 
     Text {
-      text: row.value
+      text: cell.value
       textFormat: Text.PlainText
       color: root.foreground
       font.family: root.fontFamily
@@ -577,7 +619,7 @@ Panel {
     readonly property color btnFg: !btn.enabled ? root.dim
       : (btn.armed ? root.urgent : (btn.emphasized ? root.accent : root.foreground))
 
-    implicitWidth: btnText.implicitWidth + Style.space(16)
+    implicitWidth: btnText.implicitWidth + Style.space(10)
     implicitHeight: Style.space(26)
     radius: Style.cornerRadius
     color: btn.armed

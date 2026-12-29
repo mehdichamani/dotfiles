@@ -10,11 +10,17 @@
 ├── compose.yml              # کانفیگ ماشین دائمی WinApps (سکرت و ISO اصلی از .env محلی)
 ├── compose.temp.yml         # کانفیگ ماشین موقت WinAppsTemp (پروژه/پورت/والیوم جدا)
 ├── setup.fish               # اسکریپت جامع کنترلی (پیش‌نیازها، راه‌اندازی، RDP و کنترل Idle)
+├── winapps_backend.py       # لایه انتزاع بک‌اند (local داکر / proxmox بومی) + CLI وضعیت و اکشن
+├── winapps_pve_cli.py       # پیاده‌سازی دستورات چرخه عمر برای بک‌اند Proxmox
 ├── winapps_daemon.py        # دیمن رویدادمحور پایش پنجره‌ها و نشست‌ها از طریق سوکت ۲ هایپرلند
-├── tests/                   # تست‌های واحد دیمن (بدون نیاز به داکر)
+├── tests/                   # تست‌های واحد دیمن و بک‌اند (بدون نیاز به داکر/SSH)
 ├── oem/                     # تنظیمات خودکار ویندوز
 │   ├── RDPApps.reg          # فعال‌ساز رجیستری RemoteApp و اتصال RDP
 │   └── install.bat          # اسکریپت اعمال خودکار تنظیمات پس از بوت اولیه
+├── proxmox/                 # ساخت VM طلایی روی Proxmox (قالب‌ها و ISO پاسخ)
+│   ├── answer/              # autounattend و اسکریپت‌های firstlogon (بدون رمز واقعی)
+│   ├── build-answer-iso.sh  # ساخت ISO پاسخ با تزریق اعتبارنامه از .env
+│   └── README.md            # مستندات راه‌اندازی بک‌اند Proxmox
 └── README.md                # همین مستند
 ```
 
@@ -105,6 +111,81 @@
 ```
 
 > خروجی‌های ترمینال `setup.fish` کامل انگلیسی‌اند. شورتکات `Super+Shift+W` (در `bindings.lua` chezmoi) بدون هیچ تغییری همچنان `setup.fish rdp`، یعنی ماشین **اصلی** را اجرا می‌کند.
+
+---
+
+## 🖥️ بک‌اند Proxmox (VM بومی روی Proxmox VE)
+
+همان اسکریپت‌ها، دیمن و ویجت می‌توانند به‌جای کانتینر Docker محلی، یک VM بومی روی سرور Proxmox را مدیریت کنند. با این تنظیم، روی سیستم محلی (Omarchy) فقط FreeRDP، دیمن idle و ویجت اجرا می‌شوند و خود ویندوز روی Proxmox می‌ماند.
+
+### فعال‌سازی
+
+در فایل محلی `.env` کنار `setup.fish`:
+
+```fish
+WINAPPS_BACKEND=proxmox
+PVE_SSH_HOST=proxmox          # alias یا IP سرور در ~/.ssh/config (ورود با کلید)
+PVE_PERM_VMID=110             # VM دائمی (کلون کامل از تمپلیت)
+PVE_TEMP_VMID=111             # VM موقت/یکبارمصرف (لینکد کلون؛ با temp-down حذف می‌شود)
+PVE_TEMPLATE_IDS=9000,9001    # زوج شناسه چرخشی برای تمپلیت Golden
+# اختیاری: PVE_TEMPLATE_VMID (مقدار اولیه)، PVE_HOST_IP، PVE_MAIN_IP، PVE_TEMP_IP
+```
+
+- نبودن `WINAPPS_BACKEND` یا مقدار `local` یعنی رفتار قبلی Docker و بدون هیچ تغییری.
+- شناسه تمپلیت فعال بعد از هر `temp-snapshot` در `~/.local/state/winapps/pve-state.json` ذخیره می‌شود و بر مقدار `.env` اولویت دارد؛ IPهای کش‌شده هم همان‌جا نگه داشته می‌شوند.
+- اعتبارنامه ویندوز همان `USERNAME`/`PASSWORD` در `.env` است؛ هیچ رمزی در مخزن یا اسکریپت‌ها ذخیره نمی‌شود.
+
+### ساختار VMها
+
+| نقش | VMID | نام | نوع |
+| :--- | :---: | :--- | :--- |
+| Golden (تمپلیت) | `9000`/`9001` (چرخشی) | `winapps-golden` | تمپلیت Proxmox؛ بعداً `qm template` |
+| دائمی | `110` | `winapps` | کلون کامل از تمپلیت (`qm clone --full 1`) |
+| موقت (یکبارمصرف) | `111` | `winapps-temp` | لینکد کلون سریع؛ بعد از هر جلسه حذف می‌شود |
+
+- سخت‌افزار: ۳ هسته، ۵۱۲۰ مگابایت رم (balloon 2048)، دیسک ۶۴ گیگ روی `local-lvm` (thin)، `q35`، OVMF با Secure Boot و TPM 2.0، `cpu: host`، `vga: std`.
+- شبکه: `net0` از نوع `e1000` روی `vmbr0` (LAN) و `net1` از نوع `e1000` با `tag=400` (VLAN دوربین‌ها/iVMS). هر دو DHCP می‌گیرند و متریک LAN پایین‌تر است.
+- مهمان: Windows 11 (Tiny11 25H2) با نصب خودکار از ISO؛ QEMU Guest Agent، درایورهای VirtIO، OpenSSH Server و دسترسی RDP فعال. IP با Guest Agent (`qm guest cmd ... network-get-interfaces`) پیدا می‌شود و در نبود آن از ARP/nmap روی خود Proxmox استفاده می‌شود.
+- هارد اکسترنال ۲ ترابایتی (`UromShisheSachi`) با USB Passthrough فقط به VM دائمی 110 وصل است و در ویندوز روی درایو `Y:` دیده می‌شود؛ VM موقت و تمپلیت دسترسی ندارند. انتقال فایل بین VM و سیستم محلی با LocalSend انجام می‌شود (جزئیات در `proxmox/README.md`).
+- خاموشی تمیز با اجرای `shutdown /s /t 0 /f` از طریق Guest Agent (معمولاً حدود ۱۰ ثانیه) و در صورت نبود Agent با ACPI + `forceStop` انجام می‌شود.
+- حالت exclusive مثل قبل: VM دائمی و موقت هیچ‌وقت هم‌زمان روشن نیستند.
+
+### دستورات
+
+تمام دستورات قبلی `setup.fish` بدون تغییر کار می‌کنند و در حالت Proxmox به `winapps_pve_cli.py` واگذار می‌شوند:
+
+```fish
+./setup.fish check        # بررسی SSH، FreeRDP، اعتبارنامه، تمپلیت و وضعیت VMها
+./setup.fish up           # ساخت (در صورت نبود) و روشن‌کردن VM دائمی + انتظار RDP + دیمن
+./setup.fish down         # خاموشی تمیز VM دائمی و توقف دیمن
+./setup.fish pause        # suspend کردن VM در Proxmox (ادامه فوری)
+./setup.fish unpause      # resume کردن VM
+./setup.fish rdp          # اتصال FreeRDP به IP همان VM (رمز از stdin)
+./setup.fish web          # باز کردن کنسول وب Proxmox
+./setup.fish temp-up      # ساخت لینکد کلون تازه از تمپلیت و روشن‌کردن آن
+./setup.fish temp-down    # خاموشی و حذف کامل VM موقت (دیسک و کانفیگ)
+./setup.fish temp-snapshot # تبدیل VM موقت فعلی به تمپلیت Golden تازه (چرخش 9000/9001)
+./setup.fish status / temp-status / logs / temp-logs / idle-status
+```
+
+- `temp-snapshot` ابتدا VM موقت را تمیز خاموش می‌کند، از آن یک کلون کامل با شناسه دیگر می‌سازد و به تمپلیت تبدیل می‌کند، سپس VM موقت و تمپلیت قدیمی را حذف می‌کند؛ تمپلیت VM دائمی (`110`) کلون کامل است و به تمپلیت وابسته نیست.
+- دیمن idle در حالت Proxmox به‌جای `docker events` وضعیت VM را هر ۱۰ ثانیه از طریق SSH می‌خواند و نشست فعال را از اتصال‌های TCP محلیِ برقرارشده به `IP-VM:3389` تشخیص می‌دهد. `pause` روی Proxmox معادل `qm suspend` است.
+- ویجت نوار بالا هم وضعیت و Golden را از `winapps_backend.py status --json` می‌خواند و دکمه‌هایش را به `setup.fish` می‌سپارد؛ بنابراین با هر دو بک‌اند کار می‌کند.
+
+### ساخت مجدد ISO پاسخ (اختیاری)
+
+فایل‌های قابل‌انتشار در `proxmox/answer/` هستند و رمز واقعی ندارند (جای‌نگهدار `__WINAPPS_USERNAME__`/`__WINAPPS_PASSWORD__`):
+
+```fish
+./proxmox/build-answer-iso.sh \
+  --virtio-iso /path/to/virtio-win.iso \
+  --openssh-zip /path/to/OpenSSH-Win64.zip
+```
+
+اسکریپت اعتبارنامه را از `.env` و کلید عمومی `~/.ssh/id_ed25519.pub` را می‌خواند، درایورهای `w11` را از ISO ویرتیو استخراج می‌کند و ISO پاسخ (~۱۰۶ مگابایت) را می‌سازد. ISO نهایی را در Proxmox در `/var/lib/vz/template/iso/winapps-answer.iso` بگذارید و هنگام نصب اولیه به‌عنوان CD-ROM دوم (`sata1`) به VM بدهید. جزئیات کامل ساخت VM طلایی در `proxmox/README.md` آمده است.
+
+> [!WARNING]
+> ISO پاسخ شامل رمز ویندوز و کلید عمومی SSH است؛ آن را امن نگه دارید و در مخزن/چت جایی کپی نکنید. فایل‌های `/tmp` ساخت را بعد از انتقال پاک کنید.
 
 ---
 

@@ -8,11 +8,11 @@ import "WinAppsHelper.js" as Helper
 //
 // There is deliberately no daemon/collector process of our own: the existing
 // winapps-idle daemon (projects/winapps) already maintains state.json and
-// accepts commands on ~/.config/winapps/daemon.sock, and docker inspect is
-// the ground truth for both VM containers (the disposable WinAppsTemp has
-// no idle daemon). This service only spawns short-lived reader processes on
-// a timer (10s closed, 3s while the panel is open) plus one refresh shortly
-// after every action.
+// accepts commands on ~/.config/winapps/daemon.sock, and the winapps backend
+// probe (winapps_backend.py status --json) is the ground truth for both VMs
+// (local Docker containers or Proxmox VMs). This service only spawns
+// short-lived reader processes on a timer (15s closed, 5s while the panel is
+// open) plus one refresh shortly after every action.
 Item {
   id: root
 
@@ -23,10 +23,11 @@ Item {
   property var winappsState: ({})
   property bool daemonOnline: false
 
-  // Docker container states: "running" | "paused" | "restarting" | "exited" | "none".
+  // VM states: "running" | "paused" | "exited" | "none" (backend-normalized).
   property string mainContainer: "none"
   property string tempContainer: "none"
   property bool dockerAvailable: true
+  property string backend: "local"
   property bool isRefreshing: false
   property string actionStatus: ""
   property string lastError: ""
@@ -58,7 +59,6 @@ Item {
   function refresh() {
     if (!stateProc.running) stateProc.running = true;
     if (!inspectProc.running) inspectProc.running = true;
-    if (!goldenProc.running) goldenProc.running = true;
   }
 
   function runCmd(cmd, statusText) {
@@ -99,7 +99,7 @@ Item {
   }
 
   function stopMain() {
-    runCmd("docker unpause WinApps >/dev/null 2>&1; docker stop -t 120 WinApps >/dev/null 2>&1", "Stopping Windows VM…");
+    runCmd(Util.shellQuote(setupFish) + " down", "Stopping Windows VM…");
   }
 
   function pauseMain() { sendDaemonCmd("pause"); }
@@ -111,35 +111,40 @@ Item {
   }
 
   function rdpMain() { runCmd(Util.shellQuote(setupFish) + " rdp", "Connecting RDP…"); }
-  function webMain() { runCmd("xdg-open http://127.0.0.1:8006 >/dev/null 2>&1"); }
+  function webMain() { runCmd(Util.shellQuote(setupFish) + " web", "Opening console…"); }
   function logsMain() {
-    runCmd("omarchy-launch-floating-terminal-with-presentation \"docker logs -f --tail 100 WinApps\"");
+    runCmd("omarchy-launch-floating-terminal-with-presentation \"" + setupFish + " logs\"");
   }
 
   // --- disposable VM (WinAppsTemp; golden restore by default) ---
   function tempStartGolden() {
     if (mainPresent) return; // exclusive mode; also enforced by setup.fish
-    runCmd(Util.shellQuote(setupFish) + " temp-up", goldenPresent ? "Restoring disposable VM from golden image…" : "No golden image yet — installing Windows from ISO (a few minutes)…");
+    var msg = backend === "proxmox"
+      ? "Creating disposable linked clone…"
+      : (goldenPresent ? "Restoring disposable VM from golden image…" : "No golden image yet — installing Windows from ISO (a few minutes)…");
+    runCmd(Util.shellQuote(setupFish) + " temp-up", msg);
   }
 
   function tempReinstall() {
     if (mainPresent) return;
-    runCmd(Util.shellQuote(setupFish) + " temp-up --from-iso", "Reinstalling disposable VM from ISO (a few minutes)…");
+    runCmd(Util.shellQuote(setupFish) + " temp-up --from-iso",
+      backend === "proxmox" ? "Recreating disposable linked clone…" : "Reinstalling disposable VM from ISO (a few minutes)…");
   }
 
   function tempSnapshot() {
-    runCmd(Util.shellQuote(setupFish) + " temp-snapshot --force", "Saving golden image (stops the disposable VM first)…");
+    runCmd(Util.shellQuote(setupFish) + " temp-snapshot --force",
+      backend === "proxmox" ? "Promoting disposable VM to golden template…" : "Saving golden image (stops the disposable VM first)…");
   }
 
   function tempDown() { runCmd(Util.shellQuote(setupFish) + " temp-down", "Stopping disposable VM and wiping its disk…"); }
   function tempRdp() { runCmd(Util.shellQuote(setupFish) + " temp-rdp", "Connecting RDP…"); }
-  function tempWeb() { runCmd("xdg-open http://127.0.0.1:8007 >/dev/null 2>&1"); }
+  function tempWeb() { runCmd(Util.shellQuote(setupFish) + " temp-web", "Opening console…"); }
   function tempLogs() {
-    runCmd("omarchy-launch-floating-terminal-with-presentation \"docker logs -f --tail 100 WinAppsTemp\"");
+    runCmd("omarchy-launch-floating-terminal-with-presentation \"" + setupFish + " temp-logs\"");
   }
 
   Timer {
-    interval: root.opened ? 3000 : 10000
+    interval: root.opened ? 5000 : 15000
     running: true
     repeat: true
     triggeredOnStart: true
@@ -169,49 +174,24 @@ Item {
     onExited: function(code) { root.isRefreshing = false; }
   }
 
-  // Ground truth for both containers. If inspect fails entirely, a
-  // `docker version` probe distinguishes "daemon down" from "no containers".
+  // Ground truth for both VMs (Docker containers or Proxmox VMs) and the
+  // golden image/template metadata, all in one backend probe.
   Process {
     id: inspectProc
-    command: ["bash", "-c", "docker inspect -f '{{.Name}} {{.State.Status}}' WinApps WinAppsTemp 2>/dev/null || { docker version >/dev/null 2>&1 || echo DOCKER_DOWN; }"]
+    command: ["bash", "-c", "python3 \"$HOME/projects/winapps/winapps_backend.py\" status --json 2>/dev/null || echo BACKEND_DOWN"]
     running: false
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
-        var parsed = Helper.parseInspectOutput(String(text || ""));
+        var parsed = Helper.parseBackendStatus(String(text || ""));
+        root.backend = parsed.backend;
         root.mainContainer = parsed.main;
         root.tempContainer = parsed.temp;
-        root.dockerAvailable = !parsed.dockerDown;
-      }
-    }
-  }
-
-  // Golden-image metadata written by `setup.fish temp-snapshot`
-  // (machine-local; absent until the first snapshot).
-  Process {
-    id: goldenProc
-    command: ["bash", "-c", "cat \"$HOME/.local/state/winapps/temp-golden/meta.json\" 2>/dev/null || true"]
-    running: false
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var t = String(text || "").trim();
-        var ok = false;
-        if (t) {
-          try {
-            var m = JSON.parse(t);
-            root.goldenCapturedAt = parseInt(m.captured_at, 10) || 0;
-            root.goldenIso = String(m.iso || "");
-            root.goldenCopyMode = String(m.copy_mode || "");
-            ok = root.goldenCapturedAt > 0;
-          } catch (e) { ok = false; }
-        }
-        root.goldenPresent = ok;
-        if (!ok) {
-          root.goldenCapturedAt = 0;
-          root.goldenIso = "";
-          root.goldenCopyMode = "";
-        }
+        root.dockerAvailable = parsed.available;
+        root.goldenPresent = parsed.goldenPresent;
+        root.goldenCapturedAt = parsed.goldenCapturedAt;
+        root.goldenIso = parsed.goldenIso;
+        root.goldenCopyMode = parsed.goldenCopyMode;
       }
     }
   }

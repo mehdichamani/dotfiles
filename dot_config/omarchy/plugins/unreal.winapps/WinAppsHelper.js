@@ -22,9 +22,38 @@ function parseStateOutput(text, nowSec) {
     }
 }
 
-// Parse `docker inspect` output for the WinApps / WinAppsTemp containers.
+// Parse `winapps_backend.py status --json` output (local Docker or Proxmox
+// backend). Returns the same fields the widget already used plus backend
+// metadata and golden-image info (Proxmox template or local meta.json).
+function parseBackendStatus(text) {
+    var res = {
+        backend: "local", available: false, main: "none", temp: "none",
+        goldenPresent: false, goldenCapturedAt: 0, goldenIso: "", goldenCopyMode: ""
+    };
+    var t = String(text || "").trim();
+    if (!t || t === "BACKEND_DOWN") return res;
+    try {
+        var obj = JSON.parse(t);
+        if (!obj || typeof obj !== "object") return res;
+        res.backend = String(obj.backend || "local");
+        res.available = obj.available === true;
+        res.main = String(obj.main || "none").toLowerCase();
+        res.temp = String(obj.temp || "none").toLowerCase();
+        var g = obj.golden || {};
+        res.goldenPresent = g.present === true;
+        res.goldenCapturedAt = parseInt(g.captured_at, 10) || 0;
+        res.goldenIso = String(g.iso || "");
+        res.goldenCopyMode = String(g.copy_mode || "");
+        if (res.goldenCapturedAt <= 0) res.goldenPresent = false;
+    } catch (e) {
+        res.available = false;
+    }
+    return res;
+}
+
+// Parse legacy `docker inspect` output (kept for compatibility).
 // Lines look like "/WinApps running"; a literal DOCKER_DOWN line means the
-// docker daemon itself did not answer (see Service.qml for the probe).
+// docker daemon itself did not answer.
 function parseInspectOutput(text) {
     var res = { main: "none", temp: "none", dockerDown: false };
     var lines = String(text || "").split("\n");

@@ -1,0 +1,95 @@
+$ErrorActionPreference = 'Continue'
+$media = $PSScriptRoot
+$log = 'C:\winapps-firstlogon.log'
+function Log($m) { Add-Content -Path $log -Value ("[PS] " + $m) }
+
+try {
+  Log "Importing RDPApps.reg"
+  & reg.exe import "$media\oem\RDPApps.reg" | Out-Null
+
+  Log "Running OEM install.bat"
+  & cmd.exe /c "`"$media\oem\install.bat`""
+
+  Log "Configuring firewall"
+  Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True
+  Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
+  New-NetFirewallRule -Name 'WinApps-ICMPv4' -DisplayName 'WinApps ICMPv4' -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Allow -ErrorAction SilentlyContinue | Out-Null
+  New-NetFirewallRule -Name 'WinApps-SADP' -DisplayName 'WinApps SADP UDP 37020' -Direction Inbound -Protocol UDP -LocalPort 37020 -Action Allow -ErrorAction SilentlyContinue | Out-Null
+  New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -ErrorAction SilentlyContinue | Out-Null
+
+  Log "Installing VirtIO drivers (w11)"
+  $drvRoot = Join-Path $media 'drivers'
+  if (Test-Path $drvRoot) {
+    $infs = Get-ChildItem -Path $drvRoot -Recurse -Filter '*.inf' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\w11\\' }
+    foreach ($inf in $infs) {
+      $res = & pnputil.exe /add-driver $inf.FullName /install 2>&1
+      Log ("pnputil " + $inf.Name + " -> " + ($res -join ' '))
+    }
+  } else {
+    Log "No drivers directory on answer media; skipping VirtIO driver install"
+  }
+
+  Log "Installing QEMU Guest Agent"
+  $gaMsi = Join-Path $media 'qemu-ga-x86_64.msi'
+  if (Test-Path $gaMsi) {
+    $p = Start-Process msiexec.exe -ArgumentList "/i `"$gaMsi`" /qn /norestart" -Wait -PassThru
+    Log ("msiexec qemu-ga exit=" + $p.ExitCode)
+    Get-Service -Name 'QEMU-GA' -ErrorAction SilentlyContinue | ForEach-Object { Log ("QEMU-GA service=" + $_.Status + "/" + $_.StartType) }
+  } else {
+    Log "qemu-ga-x86_64.msi not present on answer media"
+  }
+
+  Log "Setting network metrics"
+  Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -like '172.20.*' } | ForEach-Object {
+    Log ("VLAN400 ifIndex=" + $_.InterfaceIndex + " alias=" + $_.InterfaceAlias)
+    Set-NetIPInterface -InterfaceIndex $_.InterfaceIndex -InterfaceMetric 100 -ErrorAction SilentlyContinue
+  }
+
+  Log "Configuring power and sleep"
+  & powercfg.exe /hibernate off | Out-Null
+  & powercfg.exe /change standby-timeout-ac 0 | Out-Null
+  & powercfg.exe /change monitor-timeout-ac 0 | Out-Null
+  & powercfg.exe /setactive SCHEME_MIN | Out-Null
+  & tzutil.exe /s "Iran Standard Time" | Out-Null
+
+  Log "Setting autologon"
+  $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+  Set-ItemProperty -Path $key -Name AutoAdminLogon -Value '1' -ErrorAction SilentlyContinue
+  Set-ItemProperty -Path $key -Name DefaultUserName -Value '__WINAPPS_USERNAME__' -ErrorAction SilentlyContinue
+  Set-ItemProperty -Path $key -Name DefaultPassword -Value '__WINAPPS_PASSWORD__' -ErrorAction SilentlyContinue
+  Set-ItemProperty -Path $key -Name DefaultDomainName -Value $env:COMPUTERNAME -ErrorAction SilentlyContinue
+
+  Log "Installing OpenSSH Server"
+  $sshDir = 'C:\Program Files\OpenSSH'
+  if (-not (Test-Path "$sshDir\sshd.exe")) {
+    $zip = Join-Path $media 'OpenSSH-Win64.zip'
+    $tmp = 'C:\OpenSSH-tmp'
+    if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
+    Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
+    $inner = Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1
+    if (Test-Path $sshDir) { Remove-Item -Recurse -Force $sshDir -ErrorAction SilentlyContinue }
+    Move-Item -LiteralPath $inner.FullName -Destination $sshDir -Force
+    Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+  }
+  if (Test-Path "$sshDir\install-sshd.ps1") {
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$sshDir\install-sshd.ps1" | Out-Null
+  }
+  Set-Service -Name sshd -StartupType Automatic -ErrorAction SilentlyContinue
+  Start-Service -Name sshd -ErrorAction SilentlyContinue
+  Restart-Service -Name sshd -Force -ErrorAction SilentlyContinue
+  if (-not (Test-Path 'HKLM:\SOFTWARE\OpenSSH')) { New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null }
+  Set-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -Value 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Type String -Force -ErrorAction SilentlyContinue
+
+  Log "Installing authorized key"
+  $progDataSsh = 'C:\ProgramData\ssh'
+  if (-not (Test-Path $progDataSsh)) { New-Item -Path $progDataSsh -ItemType Directory -Force | Out-Null }
+  $adminKeys = Join-Path $progDataSsh 'administrators_authorized_keys'
+  Copy-Item -LiteralPath "$media\authorized_keys" -Destination $adminKeys -Force
+  & icacls.exe $adminKeys /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
+
+  Log "NETWORK CONFIG"
+  Get-NetIPConfiguration | ForEach-Object { Log ("if=" + $_.InterfaceAlias + " ip=" + ($_.IPv4Address.IPAddress -join ',') + " gw=" + ($_.IPv4DefaultGateway.NextHop -join ',')) }
+  Log "DONE"
+} catch {
+  Log ("ERROR: " + $_.Exception.Message)
+}
