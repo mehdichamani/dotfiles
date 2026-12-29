@@ -1,5 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
+  "instructions": ["~/.agents/AGENTS.md"],
 
   // FreeModel — OpenAI-compatible gateway (free-tier models only).
   // Docs: https://freemodel.in/docs/getting-started

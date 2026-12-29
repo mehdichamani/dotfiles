@@ -8,7 +8,37 @@
 - **Network / Metered Data**: Home network (`home`, `s24` on home Wi-Fi) is **metered**; work network is **unlimited**. On metered links, estimate size and **ask before any download >100 MB** (or >500 MB per task). Prefer shallow clones, cached/quantized assets, and offer to defer large downloads to `work`.
 - **WireGuard counts as metered**: `work-500` is reached over WireGuard, not a LAN, even though its IP looks like `192.168.x`. Every byte transferred to/from it crosses the home (metered) link. Always estimate the **whole path** (remote download + transfer across the tunnel) and **ask before moving >100 MB over the tunnel**. Prefer int8/quantized models to halve the bytes. Never start a large download or cross-machine transfer without explicit approval.
 
+## Consent & Safe Operations (Universal)
+
+### Core principle
+- Ask for explicit user approval before any action that installs or downloads software, touches the browser or the user's device/screen, or affects sensitive or irreversible state.
+- If unsure whether approval is needed, ask. Never assume consent.
+- Approval is scoped to the exact action, target, tool, package, and task described. Ask again before extra steps, a new target, or an expanded scope.
+- A refusal is final for that action; do not bypass it through another tool, script, background job, auto-install hook, or subagent.
+- These rules apply across every OS, shell, language, package manager, project, and agent; examples below are illustrative, not exhaustive.
+
+### Installations and downloads
+- Always ask before installing, adding, upgrading, removing, enabling, or registering any OS package, language package or dependency, CLI tool, extension, plugin, SDK, driver, font, or service.
+- Always ask before running build/package tools or setup commands that may install dependencies, update lockfiles, or trigger auto-install hooks.
+- Ask before downloading any library, archive, model, dataset, image, binary, or other file that is larger than 100 MB, whose size is unknown or unbounded, or that is being fetched over a metered or slow connection.
+- First check whether the required tool or dependency is already installed or available locally, and prefer existing tools, caches, or lightweight alternatives.
+- In the permission request, state: what you want to do, the exact command or source, why it is needed, estimated size/disk/time, system changes, rollback or cleanup, and a lighter alternative.
+- Never pipe a remote script into a shell or execute downloaded code before approval.
+
+### Browser and user environment
+- Ask before starting any browser work: opening a visible or headless browser, creating tabs/windows, navigating, clicking, typing, logging in, submitting forms, downloading/uploading files, changing browser settings/extensions/profiles, or reading browser data.
+- Ask before interacting with the user's active device or screen: UI/screen automation, launching/switching/closing apps, simulating input, screenshots or screen recording, clipboard, notifications, accessibility, privileged bridges (such as ADB, Shizuku, SSH, or root/sudo), device/network/system settings, files outside the active workspace, or shared/remote sessions.
+- If the user explicitly requested a specific browser or device action in the current task, proceed only within that exact scope; ask before any additional navigation, login, download, purchase, deletion, send, install, or system change.
+- Never send messages, post, purchase, pay, or perform irreversible external actions on the user's behalf without explicit confirmation for that exact action.
+
+### Sensitive and destructive actions
+- Ask before destructive or irreversible changes: deleting or overwriting files outside the requested scope, formatting, uninstalling, resetting/rewriting version-control history, force-pushing, killing user processes, stopping services, changing shell startup/env/PATH, permissions/ownership, firewall/DNS/VPN/proxy, autostart/cron, or security settings.
+- Ask before reading, printing, copying, or transmitting secrets, credentials, keys, tokens, passwords, or config vaults; never expose them in output, logs, or commits.
+- Ask before sending data or files to external services or remote machines, uploading, or making API calls with side effects.
+- Prefer read-only inspection, dry-run or preview, backups, and the smallest possible scope; report exactly what changed.
+
 {{- if eq .chezmoi.os "android" }}
+
 ## Android / Termux Environment Guidelines (S24)
 - Working directory is Termux home: `/data/data/com.termux/files/home`. Always use absolute paths.
 - Prefer `pkg` / `apt-get` for Termux packages. Non-interactive shell only.
