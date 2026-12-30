@@ -126,7 +126,7 @@ def rdp_launch(backend, env, which="main"):
             backend.qm("resume", backend.perm_vmid)
         elif status != "running":
             log_info("Windows VM is off; starting it first...")
-            if not cmd_up(backend, env):
+            if cmd_up(backend, env) != 0:
                 return 1
         ip = backend.main_ip(refresh=True)
         if not ip:
@@ -144,7 +144,7 @@ def rdp_launch(backend, env, which="main"):
             backend.qm("resume", backend.temp_vmid)
         elif status != "running":
             log_info("Disposable VM is off; starting it (fresh clone)...")
-            if not cmd_temp_up(backend, env, []):
+            if cmd_temp_up(backend, env, []) != 0:
                 return 1
         ip = backend.temp_ip(refresh=True)
         if not ip:
