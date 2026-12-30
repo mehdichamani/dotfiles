@@ -59,134 +59,16 @@ end
 # (disposable VM), mode 600. On a new machine the wizard simply asks again;
 # nothing needs to be synced - keep them out of sm/chezmoi on purpose.
 
-function _ask_validated_path
-    # $argv[1]=label $argv[2]=current value (Enter accepts) $argv[3]=file|dir
-    # Result is returned in $ASKED_PATH; returns 1 on EOF/aborted/invalid input.
-    set -l label $argv[1]
-    set -l current $argv[2]
-    set -l kind $argv[3]
-    set -g ASKED_PATH ""
-    # NOTE: compute the prompt first and keep `read` directly in the loop.
-    # Fish's `read` inside an else-block silently returns an empty value when
-    # stdin is not a TTY, which would break both piped and interactive input.
-    set -l prompt "$label: "
-    if test -n "$current"
-        set prompt "$label [$current]: "
-    end
-    for attempt in (seq 1 3)
-        set -l reply ""
-        if not read -l -P "$prompt" reply
-            _log_error "No input received for $label. Run './setup.fish init' in a terminal to configure paths."
-            return 1
-        end
-        test -z "$reply"; and set reply "$current"
-        if test -z "$reply"
-            _log_warn "A value is required for $label."
-            continue
-        end
-        if test "$kind" = "file"
-            if test -f "$reply"
-                set -g ASKED_PATH "$reply"
-                return 0
-            end
-            _log_warn "File not found: $reply"
-        else
-            if test -d "$reply"
-                set -g ASKED_PATH "$reply"
-                return 0
-            end
-            _log_warn "Directory not found: $reply"
-        end
-    end
-    _log_error "Could not get a valid value for $label after 3 attempts."
-    return 1
-end
-
-function _ask_username
-    # $argv[1]=suggested username (Enter accepts). Result in $ASKED_USERNAME.
-    set -l current $argv[1]
-    test -z "$current"; and set current "$USER"
-    set -g ASKED_USERNAME ""
-    for attempt in (seq 1 3)
-        set -l reply ""
-        if not read -l -P "Windows username [$current]: " reply
-            _log_error "No input received for the Windows username. Run './setup.fish init' in a terminal."
-            return 1
-        end
-        test -z "$reply"; and set reply "$current"
-        if test -n "$reply"
-            set -g ASKED_USERNAME "$reply"
-            return 0
-        end
-        _log_warn "A username is required."
-    end
-    return 1
-end
-
-function _write_local_env
-    # $argv[1]=main ISO $argv[2]=temp ISO $argv[3]=programs dir $argv[4]=username
-    # .env also carries the permanent VM's USERNAME/PASSWORD (SECRETS_FILE is
-    # the same file): preserve them across a rewrite of the path entries.
-    set -l keep_user ""
-    set -l keep_pass ""
-    if test -f "$ENV_FILE"
-        set keep_user (grep '^USERNAME=' "$ENV_FILE" 2>/dev/null | cut -d= -f2-)
-        set keep_pass (grep '^PASSWORD=' "$ENV_FILE" 2>/dev/null | cut -d= -f2-)
-    end
-    set -l extra ""
-    if test -f "$ENV_FILE"
-        set extra (grep -v -E '^(WINAPPS_ISO_PATH|WINAPPS_TEMP_ISO_PATH|WINAPPS_PROGRAMS_DIR|WINAPPS_USERNAME|USERNAME|PASSWORD)=' "$ENV_FILE" 2>/dev/null)
-    end
-    printf "WINAPPS_ISO_PATH=%s\nWINAPPS_TEMP_ISO_PATH=%s\nWINAPPS_PROGRAMS_DIR=%s\nWINAPPS_USERNAME=%s\n" $argv[1] $argv[2] $argv[3] $argv[4] >"$ENV_FILE"
-    if test -n "$keep_user"
-        printf "USERNAME=%s\n" "$keep_user" >>"$ENV_FILE"
-    end
-    if test -n "$keep_pass"
-        printf "PASSWORD=%s\n" "$keep_pass" >>"$ENV_FILE"
-    end
-    for line in $extra
-        printf "%s\n" "$line" >>"$ENV_FILE"
-    end
-    chmod 600 "$ENV_FILE"
+# The interactive wizard in winapps_config.py is the single setup path. It
+# asks for the backend (Docker or Proxmox) and writes all machine-local values,
+# including the fixed Proxmox VM IPs, to .env. Runtime commands below only read
+# the already-configured backend and never prompt or rediscover its target.
+function setup_config_interactive
+    python3 "$SCRIPT_DIR/winapps_config.py" init
+    or return 1
     load_local_env
-end
-
-function init_env
-    # `init_env --force` re-asks every path (Enter accepts the current value);
-    # plain `init_env` only fills in values that are missing.
-    set -l force 0
-    contains -- --force $argv; and set force 1
-    load_local_env
-
-    set -l iso_path "$ISO_PATH"
-    set -l temp_iso_path "$TEMP_ISO_PATH"
-    set -l programs_dir "$PROGRAMS_DIR"
-
-    if test $force -eq 1 -o -z "$iso_path"
-        _ask_validated_path "Main Windows ISO path" "$iso_path" file; or return 1
-        set iso_path "$ASKED_PATH"
-    end
-    if test $force -eq 1 -o -z "$temp_iso_path"
-        _ask_validated_path "Disposable (temp) Windows ISO path" "$temp_iso_path" file; or return 1
-        set temp_iso_path "$ASKED_PATH"
-    end
-    if test $force -eq 1 -o -z "$programs_dir"
-        _ask_validated_path "Programs directory path" "$programs_dir" dir; or return 1
-        set programs_dir "$ASKED_PATH"
-    end
-
-    set -l win_user "$WINAPPS_USERNAME"
-    test -z "$win_user"; and set win_user "$USER"
-    if not test -f "$SECRETS_FILE"; or not test -f "$TEMP_SECRETS_FILE"
-        _ask_username "$win_user"; or return 1
-        set win_user "$ASKED_USERNAME"
-    end
-
-    _write_local_env "$iso_path" "$temp_iso_path" "$programs_dir" "$win_user"
     check_secrets
-    check_secrets_temp
-    _log_success "Local configuration written to $ENV_FILE (kept outside chezmoi/git)."
-    _log_success "Secrets are stored per-machine in .env / temp.env in this folder (mode 600); passwords were generated randomly where missing and are never printed."
+    and check_secrets_temp
 end
 
 function ensure_local_env
@@ -194,11 +76,7 @@ function ensure_local_env
     if test -n "$ISO_PATH" -a -f "$ISO_PATH" -a -n "$TEMP_ISO_PATH" -a -f "$TEMP_ISO_PATH" -a -n "$PROGRAMS_DIR" -a -d "$PROGRAMS_DIR"
         return 0
     end
-    if test -z "$ISO_PATH" -o -z "$TEMP_ISO_PATH" -o -z "$PROGRAMS_DIR"
-        init_env
-        return $status
-    end
-    _log_error "A path configured in $ENV_FILE no longer exists. Run './setup.fish init' to update it."
+    _log_error "Docker configuration in $ENV_FILE is incomplete or its paths no longer exist. Run './setup.fish init' first."
     return 1
 end
 
@@ -218,16 +96,26 @@ function _log_error
     echo (set_color red)"[ERROR] "(set_color normal)$argv
 end
 
+# Transient bottom-center status toast (Omarchy OSD; notify-send fallback).
+function _show_osd
+    # $argv[1]=message $argv[2]=icon $argv[3]=duration_ms
+    python3 "$SCRIPT_DIR/winapps_osd.py" show -m "$argv[1]" -i "$argv[2]" -d "$argv[3]" &>/dev/null
+end
+
+function _close_osd
+    python3 "$SCRIPT_DIR/winapps_osd.py" close &>/dev/null
+end
+
 # 1. Install prerequisites and configure groups
 function install_deps
     if _is_proxmox_backend
         _log_info "Installing Proxmox backend prerequisites on Omarchy/Arch (no Docker/KVM needed locally)..."
-        sudo pacman -S --needed --noconfirm freerdp libnotify jq python openssh
+        sudo pacman -S --needed --noconfirm remmina libnotify jq python openssh 7zip cdrtools
         _log_success "Proxmox backend prerequisites installed."
         return 0
     end
     _log_info "Checking and installing prerequisites on Omarchy/Arch..."
-    sudo pacman -S --needed --noconfirm docker freerdp libnotify jq python
+    sudo pacman -S --needed --noconfirm docker remmina libnotify jq python
 
     _log_info "Adding the user to the docker and kvm groups..."
     sudo usermod -aG docker,kvm $USER
@@ -321,12 +209,32 @@ function check_environment
         end
     end
 
-    if type -q xfreerdp3
-        echo "  ✔ FreeRDP (xfreerdp3): "(set_color green)"found"(set_color normal)
-    else if type -q xfreerdp
-        echo "  ✔ FreeRDP (xfreerdp): "(set_color green)"found"(set_color normal)
+    set -l requested_client (string lower -- "$WINAPPS_RDP_CLIENT")
+    test -z "$requested_client"; and set requested_client auto
+    set -l has_remmina 0
+    set -l has_freerdp 0
+    type -q remmina; and set has_remmina 1
+    if type -q xfreerdp3; or type -q xfreerdp
+        set has_freerdp 1
+    end
+    set -l client_ok 0
+    if test "$requested_client" = "remmina"
+        test $has_remmina -eq 1; and set client_ok 1
+    else if test "$requested_client" = "freerdp"
+        test $has_freerdp -eq 1; and set client_ok 1
     else
-        echo "  ✘ FreeRDP (xfreerdp/xfreerdp3): "(set_color red)"not found! Please run ./setup.fish deps."(set_color normal)
+        if test $has_remmina -eq 1 -o $has_freerdp -eq 1
+            set client_ok 1
+        end
+    end
+    if test $client_ok -eq 1
+        if test $has_remmina -eq 1 -a "$requested_client" != "freerdp"
+            echo "  ✔ RDP client: Remmina "(set_color green)"found"(set_color normal)" (per-VM profile)"
+        else
+            echo "  ⚠ RDP client: Remmina missing; using FreeRDP "(set_color yellow)"fallback"(set_color normal)" (run ./setup.fish deps to install Remmina)"
+        end
+    else
+        echo "  ✘ RDP client: no usable client for WINAPPS_RDP_CLIENT=$requested_client (run ./setup.fish deps to install Remmina)"(set_color normal)
         set has_error 1
     end
 
@@ -898,6 +806,9 @@ function vm_web
 end
 
 function vm_rdp
+    if python3 "$SCRIPT_DIR/winapps_rdp.py" --which main --focus-existing
+        return 0
+    end
     check_secrets
     set -l user (get_secret USERNAME)
     set -l pass (get_secret PASSWORD)
@@ -906,14 +817,20 @@ function vm_rdp
     set -l cont_status (docker inspect -f '{{.State.Status}}' WinApps 2>/dev/null)
     if test "$cont_status" = "paused"
         _log_info "Container is paused; unfreezing it (unpause)..."
+        _show_osd "Windows VM is suspended — resuming..." "media-play" 180000
         docker unpause WinApps &>/dev/null
     else if test "$cont_status" != "running"
         _log_info "Container is off; starting it first..."
-        vm_up; or return 1
+        _show_osd "Windows VM is off — starting..." "media-play" 180000
+        if not vm_up
+            _close_osd
+            return 1
+        end
+    else
+        _show_osd "Waiting for Windows VM RDP..." "display" 180000
     end
 
     _log_info "Waiting for the Windows RDP service to become ready..."
-    notify-send -a "WinApps" -i "$ICON_FILE" "Windows Starting" "Waiting for RDP service to become ready..."
 
     set -l rdp_ready 0
     for i in (seq 1 60)
@@ -942,42 +859,29 @@ finally:
 
     if test $rdp_ready -eq 0
         _log_error "Timed out waiting for the RDP service to become ready."
+        _close_osd
         notify-send -a "WinApps" -u critical -i "$ICON_FILE" "Connection Failed" "Windows RDP service did not respond in time."
         return 1
     end
 
+    _close_osd
     # Short 1-second pause to stabilise the session
     sleep 1
 
-    _log_info "Connecting via FreeRDP..."
-    set -l rdp_bin
-    if command -v xfreerdp3 &>/dev/null
-        set rdp_bin xfreerdp3
-    else if command -v xfreerdp &>/dev/null
-        set rdp_bin xfreerdp
-    else
-        _log_error "freerdp not found!"
-        return 1
-    end
-
     # The RDP forward is loopback-only to our own VM, and Windows generates
-    # a new self-signed certificate on every reinstall, so the certificate
-    # is ignored entirely instead of kept in a known-hosts file that goes
-    # stale (same as the disposable VM in temp_rdp).
-    set -l rdp_args /v:127.0.0.1:3389 /u:"$user" /sec:nla /cert:ignore /dynamic-resolution /sound /microphone +clipboard
-    mkdir -p "$LOG_DIR"
-    if $rdp_bin /help 2>/dev/null | string match -q '*from-stdin*'
-        # The password is passed via stdin so it never appears in ps output.
-        printf '%s\n' "$pass" | nohup $rdp_bin $rdp_args /from-stdin:force >>"$LOG_DIR/xfreerdp.log" 2>&1 &
-    else
-        _log_warn "This FreeRDP build does not support /from-stdin; the password will be placed on the command line."
-        nohup $rdp_bin $rdp_args /p:"$pass" >>"$LOG_DIR/xfreerdp.log" 2>&1 &
-    end
-    disown
+    # a new self-signed certificate on every reinstall, so the profile ignores
+    # certificates (same as the disposable VM in temp_rdp). winapps_rdp.py
+    # generates the per-VM Remmina profile (or falls back to FreeRDP); the
+    # password is passed via stdin and never appears in ps output.
+    printf '%s\n' "$pass" | python3 "$SCRIPT_DIR/winapps_rdp.py" --which main --host 127.0.0.1 --port 3389 --username "$user" --password-stdin
+    or return 1
     ensure_daemon
 end
 
 function temp_rdp
+    if python3 "$SCRIPT_DIR/winapps_rdp.py" --which temp --focus-existing
+        return 0
+    end
     check_secrets_temp
     set -l user (get_secret USERNAME $TEMP_SECRETS_FILE)
     set -l pass (get_secret PASSWORD $TEMP_SECRETS_FILE)
@@ -985,14 +889,20 @@ function temp_rdp
     set -l cont_status (_container_status $TEMP_CONTAINER)
     if test "$cont_status" = "paused"
         _log_info "Disposable container is paused; resuming (unpause)..."
+        _show_osd "Disposable VM is suspended — resuming..." "media-play" 180000
         docker unpause $TEMP_CONTAINER &>/dev/null
     else if test "$cont_status" != "running"
         _log_info "Disposable VM is off; starting it (fresh)..."
-        temp_up; or return 1
+        _show_osd "Disposable VM is off — starting..." "media-play" 180000
+        if not temp_up
+            _close_osd
+            return 1
+        end
+    else
+        _show_osd "Waiting for disposable VM RDP..." "display" 180000
     end
 
     _log_info "Waiting for the disposable VM RDP service to become ready..."
-    notify-send -a "WinAppsTemp" -i "$ICON_FILE" "Windows Temp Starting" "Waiting for RDP service to become ready..."
 
     set -l rdp_ready 0
     for i in (seq 1 60)
@@ -1020,35 +930,20 @@ finally:
 
     if test $rdp_ready -eq 0
         _log_error "Timed out waiting for the disposable VM RDP service to become ready."
+        _close_osd
         notify-send -a "WinAppsTemp" -u critical -i "$ICON_FILE" "Connection Failed" "Disposable Windows RDP service did not respond in time."
         return 1
     end
 
+    _close_osd
     sleep 1
 
-    _log_info "Connecting to the disposable VM via FreeRDP..."
-    set -l rdp_bin
-    if command -v xfreerdp3 &>/dev/null
-        set rdp_bin xfreerdp3
-    else if command -v xfreerdp &>/dev/null
-        set rdp_bin xfreerdp
-    else
-        _log_error "freerdp not found!"
-        return 1
-    end
-
     # Disposable VM gets a brand-new self-signed RDP certificate on every
-    # reset, and the forward is loopback-only: ignore certificates here
-    # (same as the permanent VM in vm_rdp).
-    set -l rdp_args /v:127.0.0.1:3390 /u:"$user" /sec:nla /cert:ignore /dynamic-resolution /sound /microphone +clipboard
-    mkdir -p "$LOG_DIR"
-    if $rdp_bin /help 2>/dev/null | string match -q '*from-stdin*'
-        printf '%s\n' "$pass" | nohup $rdp_bin $rdp_args /from-stdin:force >>"$LOG_DIR/xfreerdp-temp.log" 2>&1 &
-    else
-        _log_warn "This FreeRDP build does not support /from-stdin; the password will be placed on the command line."
-        nohup $rdp_bin $rdp_args /p:"$pass" >>"$LOG_DIR/xfreerdp-temp.log" 2>&1 &
-    end
-    disown
+    # reset, and the forward is loopback-only: the generated profile ignores
+    # certificates here (same as the permanent VM in vm_rdp). winapps_rdp.py
+    # generates the per-VM Remmina profile (or falls back to FreeRDP).
+    printf '%s\n' "$pass" | python3 "$SCRIPT_DIR/winapps_rdp.py" --which temp --host 127.0.0.1 --port 3390 --username "$user" --password-stdin
+    or return 1
 end
 
 # Idle control commands
@@ -1140,14 +1035,38 @@ end
 # CLI entry point
 set -l action $argv[1]
 
-# Proxmox backend: delegate lifecycle commands to the Proxmox CLI handler.
-# Local machine only needs FreeRDP, the idle daemon and the bar widget.
+# Initial configuration is one backend-agnostic path. All runtime commands use
+# the backend selected here and stored in .env; they never prompt or rediscover
+# the configured target.
+switch "$action"
+    case "init" "configure" "setup-env"
+        setup_config_interactive
+        exit $status
+    case "deps"
+        install_deps
+        exit $status
+    case "build-answer-iso"
+        set -l build_script "$SCRIPT_DIR/proxmox/build-answer-iso.sh"
+        if not test -f "$build_script"
+            _log_error "Proxmox answer ISO builder not found: $build_script"
+            exit 1
+        end
+        bash "$build_script" $argv[2..-1]
+        exit $status
+    case "create-vms" "provision"
+        python3 "$SCRIPT_DIR/winapps_pve_cli.py" create-vms $argv[2..-1]
+        exit $status
+    case "install-launcher" "install-launchers"
+        install_launcher $argv[2..-1]
+        exit $status
+    case "test"
+        python3 -m unittest discover -s "$SCRIPT_DIR/tests" -v
+        exit $status
+end
+
+# Configured Proxmox runtime path: straight to the Proxmox CLI handler.
 if _is_proxmox_backend
     switch "$action"
-        case "init" "configure" "setup-env"
-            check_secrets
-            _log_success "Proxmox backend configured in $ENV_FILE (Windows credentials only; no local ISO paths needed)."
-            exit 0
         case "check" "up" "start" "down" "stop" "stop-main" "pause" "unpause" "resume" \
              "reboot" "clean-reboot" "shutdown" "poweroff" "clean-shutdown" \
              "status" "logs" "web" "rdp" \
@@ -1158,11 +1077,9 @@ if _is_proxmox_backend
     end
 end
 
+# Configured Docker runtime path (also handles backend-neutral idle/daemon
+# commands that share the same fish functions).
 switch "$action"
-    case "init" "configure" "setup-env"
-        init_env --force
-    case "deps"
-        install_deps
     case "check"
         check_environment
     case "up" "start"
@@ -1211,41 +1128,59 @@ switch "$action"
         ensure_daemon
     case "stop-daemon"
         stop_daemon
-    case "install-launcher" "install-launchers"
-        install_launcher $argv[2..-1]
-    case "test"
-        python3 -m unittest discover -s "$SCRIPT_DIR/tests" -v
     case "*"
-        echo (set_color green)"===================================================="(set_color normal)
-        echo (set_color cyan)"       Windows VM connection manager (FreeRDP) on Omarchy"(set_color normal)
-        echo (set_color green)"===================================================="(set_color normal)
-        echo "Commands:"
-        echo "  ./setup.fish init               First-run setup: ask for ISO/Programs paths and create per-machine random secrets (.env and secrets stay outside the repo)"
-        echo "  ./setup.fish deps               Install prerequisites and configure group access"
-        echo "  ./setup.fish check              Full environment health check (Docker image, ISO, KVM, secrets)"
-        echo "  ./setup.fish up                 Start/resume the container and enable monitoring"
-        echo "  ./setup.fish down               Stop the container and the daemon"
-        echo "  ./setup.fish pause              Freeze the container (instant resume)"
-        echo "  ./setup.fish unpause            Resume a frozen container"
-        echo "  ./setup.fish status             Container status and idle timer"
-        echo "  ./setup.fish logs               View container logs"
-        echo "  ./setup.fish web                Open the web console in the browser (http://localhost:8006)"
-        echo "  ./setup.fish rdp                Connect directly to the full desktop via FreeRDP"
-        echo "  ./setup.fish temp-up            Disposable VM (WinAppsTemp): restore the golden image when captured (seconds), else install fresh from the temp ISO (~6 min); --from-iso forces an ISO install"
-        echo "  ./setup.fish temp-down          Stop the disposable VM and wipe its disk completely"
-        echo "  ./setup.fish temp-reset         Same as temp-up (golden restore when available, else fresh ISO install)"
-        echo "  ./setup.fish temp-snapshot      Save the current disposable disk as the golden image (cleanly stops the VM first; --force replaces an existing golden)"
-        echo "  ./setup.fish temp-rdp           RDP connection to the disposable VM (port 3390)"
-        echo "  ./setup.fish temp-web           Disposable VM web console (http://localhost:8007)"
-        echo "  ./setup.fish temp-status        Disposable container and volume status"
-        echo "  ./setup.fish temp-logs          Disposable VM logs"
-        echo "  ./setup.fish idle-status        Show live idle-timer status"
-        echo "  ./setup.fish idle-reset         Reset the idle timer (extend by 30 minutes)"
-        echo "  ./setup.fish idle-cancel        Cancel auto-shutdown (run indefinitely)"
-        echo "  ./setup.fish daemon             Enable the monitoring daemon service"
-        echo "  ./setup.fish stop-daemon        Stop the monitoring daemon"
-        echo "  ./setup.fish install-launchers  Install icons and refresh the desktop database"
-        echo "  ./setup.fish test               Run the backend and daemon unit tests"
+        set -l c_reset (printf '\033[0m')
+        set -l c_cyan (printf '\033[1;36m')
+        set -l c_yellow (printf '\033[1;33m')
+        set -l c_green (printf '\033[32m')
+        set -l c_dim (printf '\033[2m')
+        printf '%s====================================================%s\n' $c_cyan $c_reset
+        printf '%s       Windows VM connection manager (RDP) on Omarchy%s\n' $c_cyan $c_reset
+        printf '%s====================================================%s\n' $c_cyan $c_reset
+        printf '%sUsage: ./setup.fish <command> [options]%s\n\n' $c_dim $c_reset
+        function _help_item --argument-names cmd desc
+            set -l padded (string pad -w 18 --right $cmd)
+            printf '  %s%s%s %s\n' $c_green $padded $c_reset $desc
+        end
+        printf '%sSetup:%s\n' $c_yellow $c_reset
+        _help_item init "Initial setup: choose Docker or Proxmox, set paths/VM IDs/fixed IPs, create secrets"
+        _help_item deps "Install prerequisites and configure group access"
+        _help_item build-answer-iso "Build the Proxmox answer ISO from .env (optional CLI flags override)"
+        _help_item create-vms "Create the Proxmox golden template and permanent VM (uploads missing ISOs)"
+        _help_item check "Full environment health check"
         echo ""
-        echo "Backend: set WINAPPS_BACKEND=proxmox in .env to manage native Proxmox VMs (see README.md)."
+        printf '%sMain VM:%s\n' $c_yellow $c_reset
+        _help_item up "Start/resume the main VM and enable monitoring"
+        _help_item down "Stop the main VM and the daemon"
+        _help_item pause "Freeze/suspend the main VM (instant resume)"
+        _help_item unpause "Resume a frozen/suspended VM"
+        _help_item rdp "Connect to the full desktop via Remmina (FreeRDP fallback)"
+        _help_item status "Main and temp VM status + idle timer"
+        _help_item logs "View main VM logs"
+        _help_item web "Open the main VM web console"
+        echo ""
+        printf '%sDisposable VM:%s\n' $c_yellow $c_reset
+        _help_item temp-up "Start a fresh disposable VM (Golden restore or ISO install)"
+        _help_item temp-down "Stop the disposable VM and wipe its disk completely"
+        _help_item temp-reset "Same as temp-up"
+        _help_item temp-snapshot "Promote the disposable VM to a fresh golden template"
+        _help_item temp-rdp "Connect RDP to the disposable VM"
+        _help_item temp-status "Disposable VM status"
+        _help_item temp-logs "View disposable VM logs"
+        _help_item temp-web "Open the disposable VM web console"
+        echo ""
+        printf '%sIdle daemon:%s\n' $c_yellow $c_reset
+        _help_item idle-status "Show live idle-timer status"
+        _help_item idle-reset "Reset the idle timer (extend by 30 minutes)"
+        _help_item idle-cancel "Cancel auto-shutdown (run indefinitely)"
+        _help_item daemon "Enable the monitoring daemon service"
+        _help_item stop-daemon "Stop the monitoring daemon"
+        echo ""
+        printf '%sPower:%s\n' $c_yellow $c_reset
+        _help_item reboot "Cleanly stop VMs and reboot the host"
+        _help_item shutdown "Cleanly stop VMs and shut down the host"
+        echo ""
+        printf '%sOther:%s\n' $c_yellow $c_reset
+        _help_item install-launchers "Install icons and refresh the desktop database"
+        _help_item test "Run the backend and daemon unit tests"
 end

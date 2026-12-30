@@ -8,12 +8,16 @@ behaviour on machines that stay on Docker is unchanged.
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import winapps_backend as wb
+import winapps_osd as osd
+import winapps_rdp as rdp
 
 BASE_DIR = Path(__file__).resolve().parent
 ICON_FILE = BASE_DIR / "winapps.png"
@@ -61,8 +65,35 @@ def notify(title, body, urgency="normal", app="WinApps"):
     subprocess.run(cmd, check=False)
 
 
+def _daemon_service_ready() -> bool:
+    try:
+        res = subprocess.run(
+            [
+                "systemctl", "--user", "show", "winapps-idle.service",
+                "-p", "ActiveState", "-p", "UnitFileState", "-p", "NeedDaemonReload",
+            ],
+            check=False, capture_output=True, text=True,
+        )
+    except OSError:
+        return False
+    if res.returncode != 0:
+        return False
+    props = {}
+    for line in res.stdout.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            props[key.strip()] = value.strip()
+    return (
+        props.get("ActiveState") == "active"
+        and props.get("UnitFileState") in ("enabled", "enabled-runtime", "static")
+        and props.get("NeedDaemonReload") == "no"
+    )
+
+
 def ensure_daemon():
     if SYSTEMD_UNIT.exists():
+        if _daemon_service_ready():
+            return
         subprocess.run(
             ["systemctl", "--user", "daemon-reload"],
             check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -118,79 +149,430 @@ def require_proxmox(backend):
     return True
 
 
-def rdp_launch(backend, env, which="main"):
+def _launch_vm_rdp(env, which, host, port, label):
+    user, password = credentials(env, temp=(which != "main"))
+    rc = rdp.launch_rdp(
+        which,
+        host=host,
+        port=port,
+        username=user,
+        password=password,
+        env=env,
+        label=label,
+        info=log_info,
+        warn=log_warn,
+        error=log_error,
+    )
+    if rc != 0:
+        return rc
     if which == "main":
-        status = backend.vm_status_raw(backend.perm_vmid)
+        ensure_daemon()
+    return 0
+
+
+def _rdp_target(backend, which, env):
+    """Return the configured fixed target, falling back to the saved profile."""
+    ip = backend.configured_ip(which)
+    if ip:
+        return ip, 3389
+    saved = rdp.read_profile_server(which, env=env)
+    if saved:
+        return saved
+    return None
+
+
+def _vm_action(backend, vmid, action):
+    try:
+        backend.qm(action, vmid)
+        return True
+    except wb.BackendError as exc:
+        log_error(str(exc))
+        return False
+
+
+def rdp_launch(backend, env, which="main"):
+    if rdp.focus_existing_session(which, env=env):
+        log_info("Already connected; focusing existing WinApps window.")
+        return 0
+
+    # Fast path: probe the explicitly configured target (or saved profile if
+    # the machine has no fixed IP). No Proxmox discovery is needed.
+    target = _rdp_target(backend, which, env)
+    if target:
+        host, port = target
+        if host not in ("127.0.0.1", "localhost", "::1") and wb.rdp_probe(host, port):
+            label = "Windows VM" if which == "main" else "Disposable Windows VM"
+            return _launch_vm_rdp(env, which, host, port, label)
+
+    if which == "main":
+        vmid = backend.perm_vmid
+        status = backend.vm_status_raw(vmid)
         if status == "paused":
             log_info("Windows VM is paused; resuming...")
-            backend.qm("resume", backend.perm_vmid)
-        elif status != "running":
-            log_info("Windows VM is off; starting it first...")
-            if cmd_up(backend, env) != 0:
+            osd.show("Windows VM is suspended — resuming...", icon="media-play", duration=180000)
+            if not _vm_action(backend, vmid, "resume"):
+                osd.close()
                 return 1
-        ip = backend.main_ip(refresh=True)
-        if not ip:
-            log_error("Could not determine the Windows VM IP address.")
-            return 1
-        notify("Windows Starting", "Waiting for RDP service to become ready...")
-        if not backend.wait_rdp("main", timeout=180):
-            log_error("Timed out waiting for the RDP service to become ready.")
-            notify("Connection Failed", "Windows RDP service did not respond in time.", "critical")
-            return 1
-        label = "Windows VM"
-    else:
-        status = backend.vm_status_raw(backend.temp_vmid)
-        if status == "paused":
-            backend.qm("resume", backend.temp_vmid)
+        elif status == "stopped":
+            log_info("Windows VM is off; starting it first...")
+            osd.show("Windows VM is off — starting...", icon="media-play", duration=180000)
+            if not _vm_action(backend, vmid, "start"):
+                osd.close()
+                return 1
         elif status != "running":
-            log_info("Disposable VM is off; starting it (fresh clone)...")
+            log_error(
+                f"Main Windows VM ({vmid}) is not available (status: {status}). "
+                "Run './setup.fish check' or './setup.fish init'."
+            )
+            return 1
+        else:
+            osd.show("Waiting for Windows VM RDP...", icon="display", duration=180000)
+
+        try:
+            ip = backend.configured_ip(which) or backend.main_ip(refresh=True)
+            if not ip:
+                log_error("Could not determine the Windows VM IP address.")
+                return 1
+            if not backend.wait_rdp("main", timeout=180):
+                log_error("Timed out waiting for the RDP service to become ready.")
+                notify("Connection Failed", "Windows RDP service did not respond in time.", "critical")
+                return 1
+            return _launch_vm_rdp(env, which, ip, 3389, "Windows VM")
+        finally:
+            osd.close()
+
+    vmid = backend.temp_vmid
+    status = backend.vm_status_raw(vmid)
+    if status == "paused":
+        log_info("Disposable VM is paused; resuming...")
+        osd.show("Disposable VM is suspended — resuming...", icon="media-play", duration=180000)
+        if not _vm_action(backend, vmid, "resume"):
+            osd.close()
+            return 1
+    elif status != "running":
+        log_info("Disposable VM is off; starting it (fresh clone)...")
+        osd.show("Disposable VM is off — starting...", icon="media-play", duration=180000)
+        try:
             if cmd_temp_up(backend, env, []) != 0:
                 return 1
-        ip = backend.temp_ip(refresh=True)
+            ip = backend.configured_ip(which) or backend.temp_ip(refresh=True)
+            if not ip:
+                log_error("Could not determine the disposable VM IP address.")
+                return 1
+            return _launch_vm_rdp(env, which, ip, 3389, "Disposable Windows VM")
+        finally:
+            osd.close()
+    else:
+        osd.show("Waiting for disposable VM RDP...", icon="display", duration=180000)
+
+    try:
+        ip = backend.configured_ip(which) or backend.temp_ip(refresh=True)
         if not ip:
-            log_error("Could not determine the disposable VM IP address.")
+            log_error("Could not determine the disposable Windows VM IP address.")
             return 1
-        notify("Windows Temp Starting", "Waiting for RDP service to become ready...", app="WinAppsTemp")
         if not backend.wait_rdp("temp", timeout=180):
-            log_error("Timed out waiting for the disposable VM RDP service to become ready.")
+            log_error("Timed out waiting for the disposable Windows VM RDP service to become ready.")
             notify("Connection Failed", "Disposable Windows RDP service did not respond in time.",
                    "critical", app="WinAppsTemp")
             return 1
-        label = "Disposable Windows VM"
+        return _launch_vm_rdp(env, which, ip, 3389, "Disposable Windows VM")
+    finally:
+        osd.close()
 
-    user, password = credentials(env, temp=(which != "main"))
-    rdp_bin = shutil.which("xfreerdp3") or shutil.which("xfreerdp")
-    if not rdp_bin:
-        log_error("freerdp not found!")
-        return 1
-    log_info(f"Connecting to {label} at {ip} via FreeRDP...")
-    args = [
-        rdp_bin, f"/v:{ip}:3389", f"/u:{user}", "/sec:nla", "/cert:ignore",
-        "/dynamic-resolution", "/sound", "/microphone", "+clipboard",
+
+# --------------------------------------------------------------- provisioning
+DEFAULT_ANSWER_ISO_NAME = "winapps-answer.iso"
+DEFAULT_PROVISION_TIMEOUT = 3600
+
+
+class ProvisionError(Exception):
+    pass
+
+
+def _iso_dir(env):
+    return (env.get("PVE_ISO_DIR") or "/var/lib/vz/template/iso").rstrip("/")
+
+
+def _iso_storage(env):
+    return (env.get("PVE_ISO_STORAGE") or "local").strip()
+
+
+def _remote_iso_path(env, name):
+    return f"{_iso_dir(env)}/{name}"
+
+
+def _remote_file_exists(backend, path):
+    out = backend.ssh(f"test -f {shlex.quote(path)} && echo yes", timeout=20)
+    return out.strip() == "yes"
+
+
+def _upload_to_proxmox(backend, local_path, remote_path, timeout=3600):
+    local_path = Path(local_path)
+    if not local_path.is_file():
+        raise ProvisionError(f"فایل پیدا نشد: {local_path}")
+    size_gib = local_path.stat().st_size / (1024 ** 3)
+    log_info(f"Uploading {local_path.name} ({size_gib:.1f} GiB) to Proxmox...")
+    cmd = [
+        "scp", "-o", "BatchMode=yes",
+        "-P", str(backend.ssh_port),
+        str(local_path),
+        f"{backend.ssh_host}:{remote_path}",
     ]
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    log_path = LOG_DIR / ("xfreerdp.log" if which == "main" else "xfreerdp-temp.log")
-    rc, help_out, help_err = wb.run([rdp_bin, "/help"], timeout=8)
-    supports_stdin = "from-stdin" in (help_out + help_err)
-    with open(log_path, "ab") as log:
-        if supports_stdin:
-            args.append("/from-stdin:force")
-            proc = subprocess.Popen(
-                args, stdin=subprocess.PIPE, stdout=log, stderr=log, start_new_session=True
-            )
-            try:
-                proc.stdin.write((password + "\n").encode())
-                proc.stdin.close()
-            except OSError:
-                pass
+    rc, _out, err = wb.run(cmd, timeout=timeout)
+    if rc != 0:
+        raise ProvisionError(f"scp failed: {err.strip() or 'unknown error'}")
+
+
+def _build_answer_iso():
+    local = BASE_DIR / "proxmox" / "dist" / "winapps-answer.iso"
+    if local.is_file():
+        return local
+    candidates = [
+        BASE_DIR / "proxmox" / "build-answer-iso.sh",
+        BASE_DIR / "proxmox" / "executable_build-answer-iso.sh",
+    ]
+    script = next((p for p in candidates if p.is_file()), None)
+    if script is None:
+        raise ProvisionError("سازندهٔ ISO پاسخ پیدا نشد؛ ./setup.fish build-answer-iso را بررسی کن.")
+    log_info("Answer ISO not found; building it...")
+    rc, out, err = wb.run(["bash", str(script)], timeout=600, cwd=str(BASE_DIR))
+    if rc != 0 or not local.is_file():
+        detail = (err or out).strip().splitlines()[-1:] or ["unknown error"]
+        raise ProvisionError(f"ساخت ISO پاسخ ناموفق بود: {detail[0]}")
+    return local
+
+
+def _ensure_golden_isos(backend, env, dry_run=False):
+    windows_local = (env.get("WINAPPS_ISO_PATH") or "").strip()
+    if not windows_local:
+        raise ProvisionError("WINAPPS_ISO_PATH در .env تنظیم نشده است؛ ./setup.fish init را اجرا کن.")
+    windows_name = Path(windows_local).name
+    answer_name = (env.get("PVE_ANSWER_ISO") or DEFAULT_ANSWER_ISO_NAME).strip()
+    if not answer_name:
+        answer_name = DEFAULT_ANSWER_ISO_NAME
+
+    for label, local_path, name, is_answer in (
+        ("Windows", Path(windows_local), windows_name, False),
+        ("Answer", BASE_DIR / "proxmox" / "dist" / "winapps-answer.iso", answer_name, True),
+    ):
+        remote_path = _remote_iso_path(env, name)
+        if _remote_file_exists(backend, remote_path):
+            log_info(f"{label} ISO already exists on Proxmox: {remote_path}")
+            continue
+        if dry_run:
+            log_info(f"[dry-run] Would upload {label} ISO to {remote_path}")
+            continue
+        if is_answer:
+            local_path = _build_answer_iso()
+        elif not local_path.is_file():
+            raise ProvisionError(f"فایل ISO ویندوز پیدا نشد: {local_path}")
+        _upload_to_proxmox(backend, local_path, remote_path)
+        log_ok(f"{label} ISO uploaded to {remote_path}")
+    return windows_name, answer_name
+
+
+def _create_golden_vm(backend, env, vmid, windows_iso, answer_iso):
+    storage = _iso_storage(env)
+    backend.qm(
+        "create", vmid,
+        "--name", "winapps-golden",
+        "--ostype", "win11",
+        "--machine", "q35",
+        "--bios", "ovmf",
+        "--cpu", "host",
+        "--cores", "3",
+        "--sockets", "1",
+        "--memory", "5120",
+        "--balloon", "2048",
+        "--vga", "std",
+        "--agent", "enabled=1",
+        "--onboot", "0",
+        "--net0", "e1000,bridge=vmbr0",
+        "--net1", "e1000,bridge=vmbr0,tag=400",
+        "--efidisk0", "local-lvm:0,efitype=4m,ms-cert=2023k,pre-enrolled-keys=1,size=4M",
+        "--tpmstate0", "local-lvm:0,version=v2.0",
+        "--sata0", "local-lvm:64,discard=on,ssd=1",
+        "--ide2", f"{storage}:iso/{windows_iso},media=cdrom",
+        "--sata1", f"{storage}:iso/{answer_iso},media=cdrom",
+        "--boot", "order=ide2;sata0",
+        timeout=180,
+    )
+    backend.qm("start", vmid, timeout=60)
+    log_ok(f"Golden VM {vmid} created and started.")
+
+
+def _firstlogon_done(backend, vmid):
+    command = (
+        f'qm guest exec {int(vmid)} --synchronous 1 -- '
+        f'cmd.exe /c "findstr /C:DONE C:\\winapps-firstlogon.log"'
+    )
+    out = backend.ssh(command, timeout=25).strip()
+    if not out:
+        return False
+    start = out.find("{")
+    if start == -1:
+        return False
+    try:
+        data = json.loads(out[start:])
+    except ValueError:
+        return False
+    return data.get("exitcode") == 0 and "DONE" in str(data.get("out-data", ""))
+
+
+def _wait_for_firstlogon(backend, vmid, timeout):
+    deadline = time.monotonic() + max(1, timeout)
+    next_report = 0.0
+    while True:
+        if _firstlogon_done(backend, vmid):
+            return True
+        now = time.monotonic()
+        if now >= deadline:
+            return False
+        if now >= next_report:
+            status = backend.vm_status_raw(vmid)
+            if status not in ("running", "paused"):
+                log_warn(f"Golden VM {vmid} is not running (status: {status}).")
+                return False
+            remaining = int(deadline - now)
+            log_info(f"Waiting for Windows installation/firstlogon on VM {vmid}... {remaining}s left")
+            next_report = now + 60
+        time.sleep(10)
+
+
+def _finalize_golden(backend, vmid):
+    log_info(f"Stopping golden VM {vmid} cleanly before templating...")
+    backend._stop_vm(vmid, timeout=180)
+    if not backend._wait_stopped(vmid, 30):
+        raise ProvisionError(f"Golden VM {vmid} did not stop; cannot convert to template.")
+    backend.qm(
+        "set", vmid,
+        "--delete", "ide2", "--delete", "sata1",
+        "--boot", "order=sata0",
+        timeout=60,
+    )
+    backend.qm("template", vmid, timeout=60)
+    backend._set_template_vmid(vmid)
+    log_ok(f"Golden template VM {vmid} is ready.")
+
+
+def _provision_golden(backend, env, *, no_wait=False, timeout=DEFAULT_PROVISION_TIMEOUT,
+                      dry_run=False):
+    vmid = backend.template_vmid
+    if backend.vm_is_template(vmid):
+        log_info(f"Golden template VM {vmid} already exists; skipping.")
+        return vmid, True
+    exists = backend.vm_exists(vmid)
+    if dry_run:
+        if exists:
+            log_info(f"[dry-run] Would resume existing golden VM {vmid} and convert it to a template.")
         else:
-            log_warn("This FreeRDP build does not support /from-stdin; the password will be placed on the command line.")
-            args.append(f"/p:{password}")
-            subprocess.Popen(
-                args, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True
+            log_info(
+                f"[dry-run] Would upload missing ISOs, create golden VM {vmid}, "
+                "wait for firstlogon DONE, stop it, remove ISOs and make a template."
             )
-    if which == "main":
-        ensure_daemon()
+        return vmid, False
+
+    if exists:
+        status = backend.vm_status_raw(vmid)
+        if status == "stopped":
+            log_info(f"Golden VM {vmid} exists but is stopped; starting it...")
+            backend.qm("start", vmid, timeout=60)
+        elif status == "paused":
+            log_info(f"Golden VM {vmid} is paused; resuming it...")
+            backend.qm("resume", vmid, timeout=60)
+        log_info(f"Resuming golden VM {vmid}...")
+    else:
+        windows_iso, answer_iso = _ensure_golden_isos(backend, env)
+        _create_golden_vm(backend, env, vmid, windows_iso, answer_iso)
+
+    if no_wait:
+        log_info(
+            "Windows is installing. When C:\\winapps-firstlogon.log reaches DONE, "
+            "run './setup.fish create-vms' again to finish the template."
+        )
+        return vmid, False
+    if not _wait_for_firstlogon(backend, vmid, timeout):
+        raise ProvisionError(
+            "Timed out waiting for Windows installation/firstlogon. "
+            "The VM is left running; rerun './setup.fish create-vms' later."
+        )
+    _finalize_golden(backend, vmid)
+    return vmid, True
+
+
+def _ensure_permanent_vm(backend, env, template_vmid, *, dry_run=False):
+    perm = backend.perm_vmid
+    if backend.vm_exists(perm):
+        log_info(f"Permanent VM {perm} already exists; skipping.")
+        return
+    if dry_run:
+        log_info(f"[dry-run] Would clone template {template_vmid} to permanent VM {perm} (full clone).")
+        return
+    backend.qm(
+        "clone", template_vmid, perm,
+        "--name", "winapps", "--full", "1",
+        timeout=600,
+    )
+    log_ok(f"Permanent VM {perm} created from template {template_vmid}.")
+    mac = backend._net0_mac(perm)
+    ip = (env.get("PVE_MAIN_IP") or "").strip()
+    if mac:
+        hint = f" — reserve {ip} for it in the router" if ip else ""
+        log_info(f"Permanent VM {perm} net0 MAC: {mac}{hint}.")
+
+
+def cmd_create_vms(backend, env, argv):
+    golden_only = "--golden-only" in argv
+    skip_golden = "--skip-golden" in argv
+    no_wait = "--no-wait" in argv
+    dry_run = "--dry-run" in argv
+    timeout = DEFAULT_PROVISION_TIMEOUT
+    if "--timeout" in argv:
+        idx = argv.index("--timeout")
+        try:
+            timeout = int(argv[idx + 1])
+        except (IndexError, ValueError):
+            log_error("--timeout requires a number of seconds.")
+            return 2
+        if timeout <= 0:
+            log_error("--timeout must be greater than zero.")
+            return 2
+    if "-h" in argv or "--help" in argv:
+        print(
+            "usage: ./setup.fish create-vms [--golden-only] [--skip-golden] "
+            "[--no-wait] [--timeout SECONDS] [--dry-run]"
+        )
+        return 0
+    if not backend.reachable():
+        log_error(f"Cannot reach Proxmox host '{backend.ssh_host}' over SSH.")
+        return 1
+
+    template_vmid = backend.template_vmid
+    if skip_golden:
+        if not backend.vm_is_template(template_vmid):
+            log_error(f"Golden template VM {template_vmid} was not found or is not a template.")
+            return 1
+        ready = True
+    else:
+        try:
+            template_vmid, ready = _provision_golden(
+                backend, env, no_wait=no_wait, timeout=timeout, dry_run=dry_run
+            )
+        except ProvisionError as exc:
+            log_error(str(exc))
+            return 1
+    if golden_only:
+        return 0
+    if not ready and not dry_run:
+        log_info("Permanent VM clone is deferred until the golden template is ready.")
+        return 0
+    try:
+        _ensure_permanent_vm(backend, env, template_vmid, dry_run=dry_run)
+    except (ProvisionError, wb.BackendError) as exc:
+        log_error(str(exc))
+        return 1
+    if not dry_run:
+        log_info("VM provisioning complete. Use './setup.fish up' or './setup.fish temp-up'.")
     return 0
 
 
@@ -204,10 +586,22 @@ def cmd_check(backend, env):
         log_error(f"Cannot reach Proxmox host '{backend.ssh_host}' over SSH.")
         return 1
     log_ok(f"SSH to Proxmox host '{backend.ssh_host}' works.")
-    if shutil.which("xfreerdp3") or shutil.which("xfreerdp"):
-        log_ok("FreeRDP client is available.")
+    requested_client = (env.get("WINAPPS_RDP_CLIENT") or "auto").strip().lower()
+    has_remmina = bool(shutil.which("remmina"))
+    has_freerdp = bool(shutil.which("xfreerdp3") or shutil.which("xfreerdp"))
+    if requested_client == "remmina":
+        client_ok = has_remmina
+    elif requested_client == "freerdp":
+        client_ok = has_freerdp
     else:
-        log_error("FreeRDP (xfreerdp3/xfreerdp) not found.")
+        client_ok = has_remmina or has_freerdp
+    if client_ok:
+        if has_remmina and requested_client != "freerdp":
+            log_ok("RDP client: Remmina is available (generated per-VM profiles).")
+        else:
+            log_ok("RDP client: FreeRDP is available (fallback).")
+    else:
+        log_error("No usable RDP client found (run './setup.fish deps' to install Remmina).")
         ok = False
     user, _ = credentials(env)
     if env.get("PASSWORD"):
@@ -376,6 +770,8 @@ def main(argv=None):
 
     if cmd == "check":
         return cmd_check(backend, env)
+    if cmd in ("create-vms", "provision"):
+        return cmd_create_vms(backend, env, rest)
     if cmd in ("up", "start"):
         return cmd_up(backend, env)
     if cmd in ("down", "stop"):

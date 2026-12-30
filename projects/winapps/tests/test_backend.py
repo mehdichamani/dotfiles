@@ -2,13 +2,69 @@
 """Unit tests for the WinApps backend abstraction (no VM/SSH required)."""
 
 import importlib.util
+import socket
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BACKEND_PATH = Path(__file__).resolve().parent.parent / "winapps_backend.py"
 spec = importlib.util.spec_from_file_location("winapps_backend", BACKEND_PATH)
 wb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wb)
+
+
+class RdpProbeTests(unittest.TestCase):
+    def test_probe_accepts_rdp_header(self):
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+
+        def serve():
+            conn, _ = server.accept()
+            conn.recv(1024)
+            conn.sendall(b"\x03\x00\x00\x13")
+            conn.close()
+            server.close()
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        self.assertTrue(wb.rdp_probe("127.0.0.1", port, timeout=1))
+        thread.join(timeout=1)
+
+    def test_probe_rejects_closed_port(self):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        self.assertFalse(wb.rdp_probe("127.0.0.1", port, timeout=0.2))
+
+
+class ConfiguredTargetTests(unittest.TestCase):
+    def test_wait_rdp_uses_fixed_ip_without_discovery(self):
+        backend = wb.ProxmoxBackend({"PVE_MAIN_IP": "192.168.1.91"})
+        calls = []
+
+        def fake_wait(host, port, timeout):
+            calls.append((host, port, timeout))
+            return True
+
+        with mock.patch.object(wb, "_wait_rdp", side_effect=fake_wait), \
+             mock.patch.object(backend, "_discover_ip", side_effect=AssertionError("discovery used")):
+            self.assertTrue(backend.wait_rdp("main", timeout=7))
+            self.assertEqual(backend.main_ip(refresh=True), "192.168.1.91")
+        self.assertEqual(calls, [("192.168.1.91", 3389, 7)])
+
+    def test_empty_fixed_ip_keeps_discovery(self):
+        backend = wb.ProxmoxBackend({})
+        self.assertEqual(backend.configured_ip("main"), "")
+        self.assertEqual(backend.configured_ip("temp"), "")
+
+    def test_template_vmid_uses_first_configured_template_id(self):
+        backend = wb.ProxmoxBackend({"PVE_TEMPLATE_IDS": "9100,9101"})
+        with mock.patch.object(backend, "_load_state", return_value={}):
+            self.assertEqual(backend.template_vmid, 9100)
 
 
 class ProxmoxParsingTests(unittest.TestCase):

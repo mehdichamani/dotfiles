@@ -234,12 +234,11 @@ class ProxmoxBackend:
         # pve-state.json records the template rotated by temp-snapshot, so it
         # takes precedence over the static .env default.
         state = self._load_state()
+        configured = self.env.get("PVE_TEMPLATE_VMID")
+        if not configured:
+            configured = (self.env.get("PVE_TEMPLATE_IDS") or "").split(",")[0].strip()
         try:
-            return int(
-                state.get("template_vmid")
-                or self.env.get("PVE_TEMPLATE_VMID")
-                or 9000
-            )
+            return int(state.get("template_vmid") or configured or 9000)
         except (TypeError, ValueError):
             return 9000
 
@@ -483,9 +482,13 @@ class ProxmoxBackend:
             state["ips"] = ips
             self._save_state(state)
 
+    def configured_ip(self, which: str = "main") -> str:
+        """Fixed per-VM IP from .env (no Proxmox/SSH discovery needed)."""
+        key = "PVE_MAIN_IP" if which == "main" else "PVE_TEMP_IP"
+        return (self.env.get(key) or "").strip()
+
     def _discover_ip(self, vmid: int, which: str, refresh: bool = False) -> str:
-        override_key = "PVE_MAIN_IP" if which == "main" else "PVE_TEMP_IP"
-        override = self.env.get(override_key, "").strip()
+        override = self.configured_ip(which)
         if override:
             return override
         mac = self._net0_mac(vmid)
@@ -501,10 +504,10 @@ class ProxmoxBackend:
         return ip
 
     def main_ip(self, refresh: bool = False) -> str:
-        return self._discover_ip(self.perm_vmid, "main", refresh)
+        return self.configured_ip("main") or self._discover_ip(self.perm_vmid, "main", refresh)
 
     def temp_ip(self, refresh: bool = False) -> str:
-        return self._discover_ip(self.temp_vmid, "temp", refresh)
+        return self.configured_ip("temp") or self._discover_ip(self.temp_vmid, "temp", refresh)
 
     def session_ips(self):
         ips = set()
@@ -759,6 +762,9 @@ class ProxmoxBackend:
 
     # --------------------------------------------------------------- misc
     def wait_rdp(self, which: str = "main", timeout: int = 240) -> bool:
+        ip = self.configured_ip(which)
+        if ip:
+            return _wait_rdp(ip, 3389, timeout)
         vmid = self.perm_vmid if which == "main" else self.temp_vmid
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -790,28 +796,39 @@ class ProxmoxBackend:
         return f"https://{self._host_ip()}:8006/"
 
 
+RDP_PROBE_PAYLOAD = bytes.fromhex("030000130ee000000000000100080003000000")
+RDP_PROBE_TIMEOUT = 0.4
+RDP_PROBE_INTERVAL = 0.25
+
+
+def rdp_probe(host: str, port: int, timeout: float = RDP_PROBE_TIMEOUT) -> bool:
+    """One real RDP protocol probe (TPKT + X.224 handshake)."""
+    sock = socket.socket()
+    sock.settimeout(timeout)
+    try:
+        sock.connect((host, int(port)))
+        sock.send(RDP_PROBE_PAYLOAD)
+        resp = sock.recv(1024)
+        return len(resp) >= 4 and resp[0] == 3
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
 def _wait_rdp(host: str, port: int, timeout: int = 60) -> bool:
     """Wait for a real RDP protocol response (TPKT + X.224 handshake)."""
     deadline = time.monotonic() + timeout
-    probe = bytes.fromhex("030000130ee000000000000100080003000000")
-    while time.monotonic() < deadline:
-        sock = socket.socket()
-        sock.settimeout(1.5)
-        try:
-            sock.connect((host, port))
-            sock.send(probe)
-            resp = sock.recv(1024)
-            if len(resp) >= 4 and resp[0] == 3:
-                return True
-        except OSError:
-            pass
-        finally:
-            try:
-                sock.close()
-            except OSError:
-                pass
-        time.sleep(1.5)
-    return False
+    while True:
+        if rdp_probe(host, port):
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(RDP_PROBE_INTERVAL, remaining))
 
 
 def get_backend(env=None):

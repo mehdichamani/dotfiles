@@ -1,6 +1,6 @@
 # بک‌اند Proxmox برای WinApps
 
-این پوشه ابزار ساخت و مستندات راه‌اندازی VM بومی ویندوز روی Proxmox VE را نگه می‌دارد؛ روی سیستم محلی Omarchy فقط FreeRDP، دیمن idle و ویجت اجرا می‌شوند. بک‌اند Docker محلی همچنان دست‌نخورده و پیش‌فرض است.
+این پوشه ابزار ساخت و مستندات راه‌اندازی VM بومی ویندوز روی Proxmox VE را نگه می‌دارد؛ روی سیستم محلی Omarchy فقط کلاینت RDP (Remmina یا fallback آن FreeRDP)، دیمن idle و ویجت اجرا می‌شوند. بک‌اند Docker محلی همچنان دست‌نخورده و پیش‌فرض است.
 
 ## معماری
 
@@ -24,7 +24,18 @@
 
 ## ساخت ISO پاسخ
 
-پیش‌نیازها: `7z`، `mkisofs`، `python3`، فایل ISO ویرتیو (`virtio-win-0.1.302.iso`) و بسته `OpenSSH-Win64.zip`. فایل `.env` پروژه باید `USERNAME`/`WINAPPS_USERNAME` و `PASSWORD` داشته باشد.
+راهنمای کامل راه‌اندازی از صفر در [SETUP.md](SETUP.md) آمده است.
+
+پیش‌نیازها: `7z`، `mkisofs`، `python3` (بسته‌های `7zip` و `cdrtools` با `./setup.fish deps` نصب می‌شوند)، فایل ISO ویرتیو (`virtio-win-0.1.302.iso`) و بسته `OpenSSH-Win64.zip`. فایل `.env` پروژه باید `USERNAME`/`WINAPPS_USERNAME` و `PASSWORD` داشته باشد.
+
+مسیرهای ISO ویرتیو و OpenSSH در `./setup.fish init` پرسیده و در `.env` به‌صورت
+`WINAPPS_VIRTIO_ISO` و `WINAPPS_OPENSSH_ZIP` ذخیره می‌شوند؛ بعد از آن:
+
+```fish
+./setup.fish build-answer-iso
+```
+
+یا با مسیرهای دستی (فلگ‌ها بر `.env` اولویت دارند):
 
 ```fish
 ./proxmox/build-answer-iso.sh \
@@ -52,7 +63,15 @@ ISO نصب Tiny11 (مثل `tiny11core_25H2_Nov25.iso`) هم باید در `/var/
 
 ## ساخت VM طلایی و نصب ویندوز (از صفر)
 
-روی Proxmox (SSH alias `proxmox`):
+ساخت خودکار تمپلیت Golden و VM دائمی:
+
+```fish
+./setup.fish create-vms
+```
+
+اسکریپت ISOهای لازم را در صورت نبود آپلود می‌کند، VM طلایی را می‌سازد، تا آماده‌شدن نصب و firstlogon صبر می‌کند، ISOها را جدا و آن را تمپلیت می‌کند و VM دائمی `110` را کلون می‌کند. VM موقت `111` را بعداً `temp-up` می‌سازد.
+
+روش دستی روی Proxmox (SSH alias `proxmox`):
 
 ```bash
 qm create 9000 --name winapps-golden --ostype win11 --machine q35 --bios ovmf \
@@ -87,13 +106,18 @@ qm clone 9000 110 --name winapps --full 1
 qm clone 9000 111 --name winapps-temp --full 0
 ```
 
-روی سیستم محلی، `.env` را مطابق بخش Proxmox در `README.md` اصلی تنظیم کنید (`WINAPPS_BACKEND=proxmox` و شناسه‌ها). سپس:
+روی سیستم محلی، `./setup.fish init` را اجرا کنید و بک‌اند `Proxmox VE` را انتخاب کنید؛ ویزارد SSH host، VM IDها و **IP ثابت VM اصلی** (رزرو‌شده در روتر) را در `.env` ذخیره می‌کند. سپس:
 
 ```fish
 ./setup.fish check
 ./setup.fish up       # VM 110 را روشن/کلون می‌کند و دیمن را استارت می‌زند
 ./setup.fish temp-up  # VM 111 را به‌صورت لینکد کلون می‌سازد (فقط وقتی VM دائمی خاموش است)
 ```
+
+- در اجرای `rdp`، IP اصلی مستقیم از `PVE_MAIN_IP` خوانده می‌شود؛ تا وقتی مقدار ثابت تنظیم شده باشد،
+  IP discovery با Guest Agent/ARP/nmap انجام نمی‌شود.
+- اگر VM خاموش/در suspend باشد یا RDP آماده نباشد، حین انتظار یک toast از OSD ام‌آرچی (یا
+  `notify-send` در دسکتاپ دیگر) وضعیت را نشان می‌دهد و بعد از بازشدن پنجره بسته می‌شود.
 
 - `temp-snapshot` ابتدا VM موقت را خاموش می‌کند، از آن کلون کامل می‌سازد و به تمپلیت تبدیل می‌کند، سپس VM موقت و تمپلیت قبلی را حذف می‌کند و شناسه جدید را در `pve-state.json` می‌نویسد؛ هر دو شناسه `9000`/`9001` به‌صورت چرخشی استفاده می‌شوند.
 - خاموش‌کردن تمیز VMها از طریق Guest Agent انجام می‌شود (`shutdown /s /t 0 /f`)؛ اگر Agent در دسترس نباشد، ACPI و سپس `forceStop` استفاده می‌شود.

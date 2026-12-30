@@ -3,8 +3,13 @@
 # برای نصب خودکار VM طلایی WinApps روی Proxmox.
 #
 # استفاده:
-#   ./build-answer-iso.sh --virtio-iso /path/to/virtio-win.iso \
-#       --openssh-zip /path/to/OpenSSH-Win64.zip [--out dist/winapps-answer.iso]
+#   ./build-answer-iso.sh [--virtio-iso /path/to/virtio-win.iso] \
+#       [--openssh-zip /path/to/OpenSSH-Win64.zip] [--out dist/winapps-answer.iso]
+#
+# اگر مسیر VirtIO ISO یا OpenSSH zip پاس نشود، از WINAPPS_VIRTIO_ISO و
+# WINAPPS_OPENSSH_ZIP داخل .env همین پروژه خوانده می‌شوند (همان‌هایی که
+# ./setup.fish init پر می‌کند). خلاصه از ./setup.fish build-answer-iso هم
+# قابل اجراست.
 #
 # اعتبارنامه‌ها و کلید عمومی SSH از .env همین پروژه (WINAPPS_USERNAME/USERNAME
 # و PASSWORD) و ~/.ssh/id_ed25519.pub خوانده می‌شوند و فقط داخل ISO قرار می‌گیرند؛
@@ -23,18 +28,47 @@ OUT_FILE="$SCRIPT_DIR/dist/winapps-answer.iso"
 
 die() { echo "خطا: $*" >&2; exit 1; }
 
+env_value() {
+  python3 - "$ENV_FILE" "$1" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+key = sys.argv[2]
+value = ""
+try:
+    lines = path.read_text(encoding="utf-8").splitlines()
+except OSError:
+    lines = []
+for raw in lines:
+    line = raw.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        continue
+    k, v = line.split("=", 1)
+    if k.strip() != key:
+        continue
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1]
+    value = v
+print(value)
+PY
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --virtio-iso) VIRTIO_ISO="$2"; shift 2 ;;
     --openssh-zip) OPENSSH_ZIP="$2"; shift 2 ;;
     --authorized-keys) AUTHORIZED_KEYS="$2"; shift 2 ;;
     --out) OUT_FILE="$2"; shift 2 ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
     *) die "گزینه ناشناخته: $1" ;;
   esac
 done
 
 [[ -f "$ENV_FILE" ]] || die "فایل .env پیدا نشد: $ENV_FILE"
+[[ -n "$VIRTIO_ISO" ]] || VIRTIO_ISO="$(env_value WINAPPS_VIRTIO_ISO)"
+[[ -n "$OPENSSH_ZIP" ]] || OPENSSH_ZIP="$(env_value WINAPPS_OPENSSH_ZIP)"
 [[ -n "$VIRTIO_ISO" && -f "$VIRTIO_ISO" ]] || die "مسیر --virtio-iso (یا WINAPPS_VIRTIO_ISO) معتبر نیست"
 [[ -n "$OPENSSH_ZIP" && -f "$OPENSSH_ZIP" ]] || die "مسیر --openssh-zip (یا WINAPPS_OPENSSH_ZIP) معتبر نیست"
 [[ -f "$AUTHORIZED_KEYS" ]] || die "فایل کلید عمومی SSH پیدا نشد: $AUTHORIZED_KEYS"
