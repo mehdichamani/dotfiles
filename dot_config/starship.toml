@@ -15,7 +15,6 @@ format = """
 [](#89b4fa)${env_var.STARSHIP_ENV}$shell$sudo[](#89b4fa) \
 $git_branch$git_status\
 ${env_var.http_proxy}\
-${env_var.dot_state}\
 $jobs\
 $cmd_duration\
 $line_break\
@@ -61,13 +60,6 @@ format = "[$all_status$ahead_behind]($style)[](#fab387) "
 style = "bg:#f5c2e7 fg:#1e1e2e bold"
 format = "[](#f5c2e7)[󰒄 $env_value]($style)[](#f5c2e7) "
 variable = "http_proxy"
-disabled = false
-
-# 3b. Private DNS state (Green)
-[env_var.dot_state]
-style = "bg:#a6e3a1 fg:#1e1e2e bold"
-format = "[](#a6e3a1)[󰟵 $env_value]($style)[](#a6e3a1) "
-variable = "dot_state"
 disabled = false
 
 # 4. Background Jobs (Teal)
