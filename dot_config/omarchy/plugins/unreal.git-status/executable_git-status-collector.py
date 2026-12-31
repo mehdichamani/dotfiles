@@ -1,108 +1,166 @@
 #!/usr/bin/env python3
-import os
-import sys
+"""Collect Git repository status for the sources listed in the user's vault config.
+
+Configuration lives in the secrets vault (~/.ssh/secrets/git-status.json), or
+the path given by GIT_STATUS_CONFIG. There are no built-in repository paths,
+source fallbacks, or ignored directory lists in this script.
+"""
+
 import json
+import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
-def get_configured_repos():
-    repos = []
-    nongit_repos = []
-    # 1. Config file if exists (~/.config/omarchy/git-repos.json)
-    config_file = os.path.expanduser("~/.config/omarchy/git-repos.json")
-    if os.path.isfile(config_file):
+DEFAULT_CONFIG_PATH = "~/.ssh/secrets/git-status.json"
+
+
+def config_path():
+    return os.path.expanduser(os.environ.get("GIT_STATUS_CONFIG") or DEFAULT_CONFIG_PATH)
+
+
+def load_config():
+    path = config_path()
+    if not os.path.isfile(path):
+        return None, "Git status config not found: %s" % path
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        return None, "Invalid Git status config (%s): %s" % (path, e)
+    if not isinstance(data, dict):
+        return None, "Invalid Git status config: expected a JSON object"
+    sources = data.get("sources")
+    if not isinstance(sources, list) or not sources:
+        return None, "Invalid Git status config: 'sources' must be a non-empty list"
+    if not isinstance(data.get("ignoreDirs", []), list):
+        return None, "Invalid Git status config: 'ignoreDirs' must be a list"
+    return data, None
+
+
+def is_git_repo(path):
+    # .git may be a directory (normal clone) or a file (worktree/submodule).
+    return os.path.exists(os.path.join(path, ".git"))
+
+
+def scan_directory(directory, depth, max_depth, nongit_depth, ignored, add):
+    try:
+        entries = sorted(os.scandir(directory), key=lambda e: e.name.lower())
+    except OSError:
+        return
+    for entry in entries:
         try:
-            with open(config_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, list):
-                    for r in data:
-                        p = os.path.expanduser(r) if isinstance(r, str) else os.path.expanduser(r.get("path", ""))
-                        if p and os.path.isdir(p) and p not in repos:
-                            repos.append(p)
-        except Exception:
-            pass
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        name = entry.name
+        if name.startswith(".") or name in ignored:
+            continue
+        path = entry.path
+        if is_git_repo(path):
+            add(path, False)
+            # A repository is a leaf: never descend into its subdirectories.
+            continue
+        if nongit_depth is not None and depth == nongit_depth:
+            add(path, True)
+        if depth < max_depth:
+            scan_directory(path, depth + 1, max_depth, nongit_depth, ignored, add)
 
-    # 2. Defaults if empty or complementary
-    chezmoi_path = os.path.expanduser("~/.local/share/chezmoi")
-    if os.path.isdir(os.path.join(chezmoi_path, ".git")) and chezmoi_path not in repos:
-        repos.append(chezmoi_path)
 
-    projects_dir = os.path.expanduser("~/projects")
-    if os.path.isdir(projects_dir):
-        ignored_dirs = {".git", "node_modules", ".venv", "venv", "__pycache__", "target", "build", "dist", ".cache"}
+def collect_entries(config):
+    ignored = {d for d in config.get("ignoreDirs", []) if isinstance(d, str) and d}
+    ignored.add(".git")
+    entries = []
+    seen = set()
+    problems = []
+
+    def add(path, no_git):
         try:
-            # Top-level project folders without a .git dir are flagged as needing attention
-            for entry in sorted(os.listdir(projects_dir)):
-                if entry in ignored_dirs or entry.startswith("."):
-                    continue
-                p = os.path.join(projects_dir, entry)
-                if os.path.isdir(p) and not os.path.isdir(os.path.join(p, ".git")):
-                    nongit_repos.append(p)
-            for root, dirs, _ in os.walk(projects_dir):
-                # Calculate depth relative to projects_dir (depth 0 is projects_dir itself)
-                rel_path = os.path.relpath(root, projects_dir)
-                depth = 0 if rel_path == "." else len(rel_path.split(os.sep))
-                
-                # Check if current directory is a git repo
-                if depth > 0 and os.path.isdir(os.path.join(root, ".git")) and root not in repos:
-                    repos.append(root)
+            real = os.path.realpath(path)
+        except OSError:
+            return
+        if real in seen:
+            return
+        seen.add(real)
+        label = os.path.relpath(path, os.path.expanduser("~"))
+        if label.startswith(".."):
+            label = path
+        entries.append((path, no_git, label))
 
-                # Stop descending deeper than max depth 2
-                if depth >= 2:
-                    dirs.clear()
-                    continue
+    for src in config["sources"]:
+        if not isinstance(src, dict) or not isinstance(src.get("path"), str) or not src["path"].strip():
+            problems.append("Invalid source entry: %s" % json.dumps(src))
+            continue
+        mode = src.get("mode", "repo")
+        raw_path = src["path"].strip()
+        root = os.path.abspath(os.path.expanduser(raw_path))
+        if not os.path.isdir(root):
+            problems.append("Source path not found: %s" % raw_path)
+            continue
+        if mode == "repo":
+            add(root, not is_git_repo(root))
+            continue
+        if mode != "scan":
+            problems.append("Unknown source mode '%s' for %s" % (mode, raw_path))
+            continue
+        max_depth = src.get("maxDepth", 1)
+        nongit_depth = src.get("nonGitDepth")
+        if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
+            problems.append("Invalid maxDepth for %s" % raw_path)
+            continue
+        if nongit_depth is not None and (isinstance(nongit_depth, bool) or not isinstance(nongit_depth, int) or nongit_depth < 1):
+            problems.append("Invalid nonGitDepth for %s" % raw_path)
+            continue
+        scan_directory(root, 1, max_depth, nongit_depth, ignored, add)
 
-                # Prune unwanted directories
-                dirs[:] = [d for d in dirs if d not in ignored_dirs and not d.startswith(".")]
-        except Exception:
-            pass
+    return entries, problems
 
-    return repos, nongit_repos
 
-def inspect_repo(repo_path, no_git=False):
-    p = os.path.expanduser(repo_path)
-    name = os.path.basename(p)
-    if no_git or not os.path.isdir(os.path.join(p, ".git")):
-        return {
-            "name": name,
-            "path": p,
-            "branch": "",
-            "error": "No git repository",
-            "isError": True,
-            "isNoGit": True,
-            "isDirty": False,
-            "hasSync": False,
-            "isClean": False,
-            "ahead": 0,
-            "behind": 0,
-            "staged": 0,
-            "unstaged": 0,
-            "untracked": 0
-        }
+def base_result(name, path, label=""):
+    return {
+        "name": name,
+        "path": path,
+        "label": label,
+        "branch": "",
+        "error": "",
+        "isError": False,
+        "isNoGit": False,
+        "isDirty": False,
+        "hasSync": False,
+        "isClean": False,
+        "ahead": 0,
+        "behind": 0,
+        "staged": 0,
+        "unstaged": 0,
+        "untracked": 0,
+    }
+
+
+def error_item(name, path, error, no_git=False, label=""):
+    item = base_result(name, path, label)
+    item["error"] = error
+    item["isError"] = True
+    item["isNoGit"] = no_git
+    return item
+
+
+def inspect_repo(repo_path, no_git=False, label=""):
+    p = os.path.abspath(os.path.expanduser(repo_path))
+    name = os.path.basename(p) or p
+    if no_git or not is_git_repo(p):
+        return error_item(name, p, "No git repository", no_git=True, label=label)
 
     try:
         res = subprocess.run(
             ["git", "-C", p, "status", "--porcelain=v2", "--branch"],
             capture_output=True,
             text=True,
-            timeout=3
+            timeout=3,
         )
         if res.returncode != 0:
-            return {
-                "name": name,
-                "path": p,
-                "branch": "?",
-                "error": res.stderr.strip() or "git error",
-                "isError": True,
-                "isDirty": False,
-                "hasSync": False,
-                "isClean": False,
-                "ahead": 0,
-                "behind": 0,
-                "staged": 0,
-                "unstaged": 0,
-                "untracked": 0
-            }
+            r = error_item(name, p, res.stderr.strip() or "git error", label=label)
+            r["branch"] = "?"
+            return r
 
         branch = "HEAD"
         ahead = 0
@@ -135,12 +193,11 @@ def inspect_repo(repo_path, no_git=False):
             elif line.startswith("u "):
                 unstaged += 1
 
-        is_dirty = (staged > 0 or unstaged > 0 or untracked > 0)
-        has_sync = (ahead > 0 or behind > 0)
+        is_dirty = staged > 0 or unstaged > 0 or untracked > 0
+        has_sync = ahead > 0 or behind > 0
 
-        return {
-            "name": name,
-            "path": p,
+        r = base_result(name, p, label)
+        r.update({
             "branch": branch,
             "ahead": ahead,
             "behind": behind,
@@ -150,62 +207,60 @@ def inspect_repo(repo_path, no_git=False):
             "isDirty": is_dirty,
             "hasSync": has_sync,
             "isClean": not is_dirty and not has_sync,
-            "isError": False
-        }
+        })
+        return r
     except Exception as e:
-        return {
-            "name": name,
-            "path": p,
-            "branch": "?",
-            "error": str(e),
-            "isError": True,
-            "isDirty": False,
-            "hasSync": False,
-            "isClean": False,
-            "ahead": 0,
-            "behind": 0,
-            "staged": 0,
-            "unstaged": 0,
-            "untracked": 0
-        }
+        r = error_item(name, p, str(e), label=label)
+        r["branch"] = "?"
+        return r
+
+
+def summarize(repos, error=""):
+    dirty_count = sum(1 for r in repos if r["isDirty"])
+    sync_count = sum(1 for r in repos if r["hasSync"])
+    clean_count = sum(1 for r in repos if r["isClean"])
+    error_count = sum(1 for r in repos if r.get("isError"))
+    attention_count = sum(
+        1 for r in repos if r["isDirty"] or r["hasSync"] or r.get("isError") or r.get("isNoGit")
+    )
+    return {
+        "error": error,
+        "repos": repos,
+        "totalCount": len(repos),
+        "dirtyCount": dirty_count,
+        "syncCount": sync_count,
+        "cleanCount": clean_count,
+        "errorCount": error_count,
+        "attentionCount": attention_count,
+    }
+
 
 def main():
-    repos, nongit_repos = get_configured_repos()
+    config, config_error = load_config()
+    if config_error:
+        print(json.dumps(summarize([], config_error)))
+        return
+
+    entries, problems = collect_entries(config)
     results = []
-    max_workers = min(12, max(len(repos) + len(nongit_repos), 1))
+    max_workers = min(12, max(len(entries) + len(problems), 1))
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(inspect_repo, p) for p in repos]
-        futures += [executor.submit(inspect_repo, p, True) for p in nongit_repos]
+        futures = [executor.submit(inspect_repo, p, no_git, label) for p, no_git, label in entries]
+        futures += [executor.submit(error_item, "Source", "", msg) for msg in problems]
         for f in futures:
             r = f.result()
             if r:
                 results.append(r)
 
-    # Sort repos: dirty/sync first, then name
     def sort_key(item):
-        dirty_priority = 0 if item["isDirty"] else (1 if item["hasSync"] else (3 if item["isClean"] else 2))
+        dirty_priority = 0 if item["isDirty"] else (
+            1 if item["hasSync"] else (3 if item["isClean"] else 2)
+        )
         return (dirty_priority, item["name"].lower())
 
     results.sort(key=sort_key)
+    print(json.dumps(summarize(results)))
 
-    total_count = len(results)
-    dirty_count = sum(1 for r in results if r["isDirty"])
-    sync_count = sum(1 for r in results if r["hasSync"])
-    clean_count = sum(1 for r in results if r["isClean"])
-    error_count = sum(1 for r in results if r.get("isError"))
-    # A repo counted once, even if it is both dirty and out of sync
-    attention_count = sum(1 for r in results if r["isDirty"] or r["hasSync"] or r.get("isError"))
-
-    output = {
-        "repos": results,
-        "totalCount": total_count,
-        "dirtyCount": dirty_count,
-        "syncCount": sync_count,
-        "cleanCount": clean_count,
-        "errorCount": error_count,
-        "attentionCount": attention_count
-    }
-    print(json.dumps(output))
 
 if __name__ == "__main__":
     main()

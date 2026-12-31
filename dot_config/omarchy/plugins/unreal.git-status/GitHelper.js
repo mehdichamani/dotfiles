@@ -3,6 +3,7 @@
 // Parse collector JSON output safely
 function parseGitOutput(stdoutText) {
   var emptyState = {
+    error: "",
     repos: [],
     totalCount: 0,
     dirtyCount: 0,
@@ -17,6 +18,7 @@ function parseGitOutput(stdoutText) {
   try {
     var data = JSON.parse(stdoutText.trim());
     return {
+      error: data.error || "",
       repos: data.repos || [],
       totalCount: data.totalCount || 0,
       dirtyCount: data.dirtyCount || 0,
@@ -26,6 +28,7 @@ function parseGitOutput(stdoutText) {
       attentionCount: data.attentionCount || 0
     };
   } catch (e) {
+    emptyState.error = "Collector returned invalid JSON";
     return emptyState;
   }
 }

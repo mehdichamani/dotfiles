@@ -13,7 +13,7 @@ Panel {
   ipcTarget: "unreal.git-status"
   manageIpc: true
 
-  property var gitData: ({ repos: [], totalCount: 0, dirtyCount: 0, syncCount: 0, cleanCount: 0, errorCount: 0, attentionCount: 0 })
+  property var gitData: ({ error: "", repos: [], totalCount: 0, dirtyCount: 0, syncCount: 0, cleanCount: 0, errorCount: 0, attentionCount: 0 })
   property bool isRefreshing: false
 
   readonly property int barSize: bar ? bar.barSize : Style.bar.sizeHorizontal
@@ -27,6 +27,7 @@ Panel {
   readonly property int syncCount: gitData ? (gitData.syncCount || 0) : 0
   readonly property int attentionCount: gitData ? (gitData.attentionCount || 0) : 0
   readonly property int totalCount: gitData ? (gitData.totalCount || 0) : 0
+  readonly property string configError: gitData ? (gitData.error || "") : ""
 
   function refresh() {
     if (!gitProc.running) {
@@ -63,11 +64,6 @@ Panel {
   function fetchRepo(repoPath) {
     var p = repoPath || "$HOME";
     runCmd("git -C '" + p + "' fetch --all && notify-send -a 'Git Status' -u low 'Git Fetch' 'Fetched remote for " + p + "'")
-  }
-
-  function fetchAll() {
-    runCmd("python3 -c \"import subprocess, json, os; from concurrent.futures import ThreadPoolExecutor; repos = [r['path'] for r in json.loads(open(os.path.expanduser('~/.config/omarchy/plugins/unreal.git-status/git-status-collector.py')).read().split('def inspect_repo')[0].split('def get_configured_repos')[0] or '[]')]\" || true")
-    refresh()
   }
 
   // Background Git Status poller
@@ -123,6 +119,7 @@ Panel {
     fixedHeight: root.barSize
     useActiveColor: false
     tooltipText: {
+      if (root.configError.length > 0) return root.configError;
       if (root.totalCount === 0) return "Git Repositories";
       if (root.attentionCount === 0) return "All " + root.totalCount + " Git repositories clean";
       return root.attentionCount + " Git repositories need attention (" + root.dirtyCount + " dirty, " + root.syncCount + " sync)";
@@ -142,7 +139,7 @@ Panel {
         text: "󰊢"
         fontFamily: root.fontFamily
         fontSize: Style.bar.iconFont
-        color: root.attentionCount > 0 ? root.foreground : root.dim
+        color: root.configError.length > 0 ? root.urgent : (root.attentionCount > 0 ? root.foreground : root.dim)
       }
 
       Text {
@@ -216,7 +213,7 @@ Panel {
 
                 Text {
                   text: "󰊢"
-                  color: root.attentionCount > 0 ? root.accent : root.foreground
+                  color: root.configError.length > 0 ? root.urgent : (root.attentionCount > 0 ? root.accent : root.foreground)
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.display
                   Layout.alignment: Qt.AlignVCenter
@@ -236,6 +233,7 @@ Panel {
 
                   Text {
                     text: {
+                      if (root.configError.length > 0) return root.configError
                       if (root.totalCount === 0) return "No repositories found"
                       if (root.attentionCount === 0) return "All " + root.totalCount + " repositories clean"
                       var parts = []
@@ -244,9 +242,11 @@ Panel {
                       if (parts.length === 0) return root.attentionCount + " repositories with issues · " + root.totalCount + " Total"
                       return root.attentionCount + " need attention (" + parts.join(", ") + ") · " + root.totalCount + " Total"
                     }
-                    color: root.attentionCount > 0 ? root.accent : root.dim
+                    color: root.configError.length > 0 ? root.urgent : (root.attentionCount > 0 ? root.accent : root.dim)
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
+                    textFormat: Text.PlainText
+                    wrapMode: Text.Wrap
                   }
                 }
               }
@@ -442,18 +442,22 @@ Panel {
               spacing: Style.space(4)
 
               Text {
-                text: "󰊢"
-                color: root.dim
+                text: root.configError.length > 0 ? "⚠" : "󰊢"
+                color: root.configError.length > 0 ? root.urgent : root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.display
                 Layout.alignment: Qt.AlignHCenter
               }
 
               Text {
-                text: "No Git repositories monitored"
-                color: root.dim
+                text: root.configError.length > 0 ? root.configError : "No Git repositories monitored"
+                color: root.configError.length > 0 ? root.urgent : root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.bodySmall
+                textFormat: Text.PlainText
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+                Layout.fillWidth: true
                 Layout.alignment: Qt.AlignHCenter
               }
             }
