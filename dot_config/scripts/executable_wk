@@ -931,6 +931,18 @@ home_flow() {
         exit 0
     fi
 
+    if (( rc != 0 )) && [[ "$IS_TTY" == true ]]; then
+        log_warn "Keyfile unlock failed; falling back to manual passphrase prompt."
+        if [[ "$mode" == "lan" ]]; then
+            connect_interactive "$UNLOCK_HOST"
+        elif [[ "$mode" == "wg-jump" ]]; then
+            connect_interactive "$UNLOCK_HOST_WG"
+        else
+            connect_interactive "" "$TS_INITRD_IP" "$TS_SSH_PORT"
+        fi
+        exit $?
+    fi
+
     log_err "Unlock failed (exit ${rc})."
     if [[ "$mode" == "wg-jump" ]]; then
         log_info "The jump path to tinyssh failed, or the key was rejected."
@@ -1175,6 +1187,18 @@ work_flow() {
         log_ok "System is already booted (OpenSSH)."
         handoff_to_target work
         exit 0
+    fi
+
+    if (( rc != 0 )) && [[ "$IS_TTY" == true ]]; then
+        log_warn "Keyfile unlock failed; falling back to manual passphrase prompt."
+        if [[ "$W_STATE" == "TS_READY" ]]; then
+            connect_interactive "" "$W_IP" "$TS_SSH_PORT"
+        elif [[ "$W_PATH" == "lan" ]]; then
+            connect_interactive "$UNLOCK_HOST"
+        else
+            connect_interactive "" "$W_IP"
+        fi
+        exit $?
     fi
 
     log_err "Unlock failed (exit ${rc})."
