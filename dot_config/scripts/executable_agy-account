@@ -50,6 +50,8 @@ SHARED_CACHE_ITEMS = ("marketplaces",)
 DEFAULT_THRESHOLD = 95
 DEFAULT_HUB_PORT = 4400
 RESERVED_IDS = {"next", "add", "list", "remove", "use", "run", "exec", "info", "login", "logout", "main", "agy", "gemini"}
+TOKEN_NAMES = ("antigravity-oauth-token-unified", "antigravity-oauth-token")
+KEYRING_USERNAMES = ("antigravity-unified", "antigravity")
 
 
 def chmod_private(path: Path, mode: int = 0o700) -> None:
@@ -106,14 +108,17 @@ def keyring_token() -> str:
     tool = shutil.which("secret-tool")
     if not tool:
         return ""
-    try:
-        proc = subprocess.run(
-            [tool, "lookup", "service", "gemini", "username", "antigravity"],
-            capture_output=True, text=True, timeout=3,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    return proc.stdout if proc.returncode == 0 else ""
+    for username in KEYRING_USERNAMES:
+        try:
+            proc = subprocess.run(
+                [tool, "lookup", "service", "gemini", "username", username],
+                capture_output=True, text=True, timeout=3,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout
+    return ""
 
 
 def token_email(data) -> str:
@@ -160,7 +165,12 @@ def default_primary() -> dict:
 def default_registry() -> dict:
     primary = default_primary()
     if not primary["email"]:
-        primary["email"] = token_email(read_json(PRIMARY_CLI / "antigravity-oauth-token")) or token_email(_safe_keyring_json())
+        for name in TOKEN_NAMES:
+            primary["email"] = token_file_email(PRIMARY_CLI / name)
+            if primary["email"]:
+                break
+        if not primary["email"]:
+            primary["email"] = token_email(_safe_keyring_json())
     return {"active": primary["id"], "threshold": DEFAULT_THRESHOLD, "accounts": [primary]}
 
 
@@ -233,8 +243,49 @@ def account_home(account: dict) -> Path:
     return ACCOUNTS_ROOT / str(account["id"])
 
 
+def token_paths(account: dict) -> list[Path]:
+    cli = account_home(account) / ".gemini" / "antigravity-cli"
+    return [cli / name for name in TOKEN_NAMES]
+
+
 def token_path(account: dict) -> Path:
-    return account_home(account) / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+    paths = token_paths(account)
+    for path in paths:
+        if path.is_file() and path.stat().st_size > 0:
+            return path
+    return paths[0]
+
+
+def ensure_token_alias(account: dict) -> None:
+    """Bridge agy's token files with the legacy and --hub Web UI names."""
+    home = account_home(account)
+    gemini = home / ".gemini"
+    cli = gemini / "antigravity-cli"
+    unified, legacy = cli / TOKEN_NAMES[0], cli / TOKEN_NAMES[1]
+    hub_unified = gemini / "jetski-standalone-oauth-token-unified"
+    hub_legacy = gemini / "jetski-standalone-oauth-token"
+    # The CLI stores credentials in antigravity-cli/antigravity-oauth-token-unified,
+    # while the --hub server reads jetski-standalone-oauth-token-unified from the
+    # .gemini root. Link both names to whichever file already holds the token.
+    if not unified.exists() and hub_unified.is_file():
+        try:
+            unified.symlink_to(os.path.relpath(hub_unified, cli))
+        except OSError:
+            pass
+    source = unified if unified.is_file() else (legacy if legacy.is_file() else None)
+    if source is None:
+        return
+    if source == unified and not legacy.exists() and not legacy.is_symlink():
+        try:
+            legacy.symlink_to(unified.name)
+        except OSError:
+            pass
+    for path in (hub_unified, hub_legacy):
+        if not path.exists() and not path.is_symlink():
+            try:
+                path.symlink_to(os.path.relpath(source, gemini))
+            except OSError:
+                pass
 
 
 def link_shared(account: dict) -> None:
@@ -284,6 +335,7 @@ def link_shared(account: dict) -> None:
         if target.exists() or target.is_symlink() or not source.exists():
             continue
         target.symlink_to(source)
+    ensure_token_alias(account)
 
 
 def remove_links(account: dict) -> None:
@@ -349,6 +401,7 @@ def env_for_account(account: dict) -> dict[str, str]:
     home = account_home(account)
     if not home.exists():
         link_shared(account)
+    ensure_token_alias(account)
     env["HOME"] = str(home)
     env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
     # Isolated homes use their own XDG defaults, not the primary account's
@@ -409,9 +462,10 @@ def next_hub_port(reg: dict) -> int:
 
 
 def read_account_email(account: dict) -> str:
-    email = token_file_email(token_path(account))
-    if email:
-        return email
+    for path in token_paths(account):
+        email = token_file_email(path)
+        if email:
+            return email
     if account.get("primary"):
         email = token_email(_safe_keyring_json())
         if email:
@@ -421,8 +475,10 @@ def read_account_email(account: dict) -> str:
 
 
 def account_signed_in(account: dict) -> bool:
-    if token_path(account).is_file():
-        return bool(token_file_email(token_path(account))) or token_path(account).stat().st_size > 0
+    for path in token_paths(account):
+        if path.is_file():
+            if token_file_email(path) or path.stat().st_size > 0:
+                return True
     if account.get("primary"):
         return bool(keyring_token().strip())
     return False
@@ -565,9 +621,10 @@ def run_login(account: dict, passthrough: list[str]) -> int:
     if proc.returncode != 0:
         print("agy-account: sign-in did not finish", file=sys.stderr)
         return proc.returncode
-    token = token_path(account)
-    if token.is_file():
-        chmod_private(token, 0o600)
+    ensure_token_alias(account)
+    for token in token_paths(account):
+        if token.is_file():
+            chmod_private(token, 0o600)
     email = read_account_email(account)
     if not email:
         print("agy-account: signed in, but the account email could not be read yet", file=sys.stderr)

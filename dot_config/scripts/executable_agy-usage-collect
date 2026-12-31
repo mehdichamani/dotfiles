@@ -14,12 +14,17 @@ import fcntl
 import json
 import os
 import pwd
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
+
+def shlex_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+
 
 REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or (REAL_HOME / ".local" / "state"))
@@ -90,12 +95,29 @@ def account_home(account: dict) -> Path:
 
 
 def token_email(account: dict) -> str:
-    home = account_home(account)
-    data = read_json(home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token")
-    if not isinstance(data, dict):
-        return ""
-    email = data.get("id_token_email") or data.get("email")
-    return email.strip() if isinstance(email, str) else ""
+    cli = account_home(account) / ".gemini" / "antigravity-cli"
+    for name in ("antigravity-oauth-token-unified", "antigravity-oauth-token"):
+        data = read_json(cli / name)
+        if not isinstance(data, dict):
+            continue
+        email = data.get("id_token_email") or data.get("email")
+        if isinstance(email, str) and email.strip():
+            return email.strip()
+    return ""
+
+
+def ensure_token_alias(account: dict) -> None:
+    """Link the legacy token name to agy's unified token file for the system collector."""
+    if account.get("primary"):
+        return
+    cli = account_home(account) / ".gemini" / "antigravity-cli"
+    unified = cli / "antigravity-oauth-token-unified"
+    legacy = cli / "antigravity-oauth-token"
+    if unified.is_file() and not legacy.exists() and not legacy.is_symlink():
+        try:
+            legacy.symlink_to(unified.name)
+        except OSError:
+            pass
 
 
 def find_collector() -> str:
@@ -170,13 +192,26 @@ def run_collector(account: dict, flags: list[str]) -> dict | None:
         return None
     fake_dir = None
     try:
-        if not account.get("primary"):
-            # The system collector prefers the desktop keyring over the file
-            # token. Hide secret-tool so it falls back to this account's file.
-            fake_dir = tempfile.mkdtemp(prefix="agy-collect-")
-            fake = Path(fake_dir) / "secret-tool"
+        ensure_token_alias(account)
+        # The system collector looks up the old keyring username and token file
+        # name. Bridge both to the unified names the current agy writes.
+        fake_dir = tempfile.mkdtemp(prefix="agy-collect-")
+        fake = Path(fake_dir) / "secret-tool"
+        if account.get("primary"):
+            real_tool = shutil.which("secret-tool") or "/usr/bin/secret-tool"
+            fake.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = lookup ] && [ \"$2\" = service ] && [ \"$3\" = gemini ] && [ \"$4\" = username ] && [ \"$5\" = antigravity ]; then\n"
+                f"  out=$({shlex_quote(real_tool)} \"$@\" 2>/dev/null) && [ -n \"$out\" ] && printf %s \"$out\" && exit 0\n"
+                f"  exec {shlex_quote(real_tool)} lookup service gemini username antigravity-unified\n"
+                "fi\n"
+                f"exec {shlex_quote(real_tool)} \"$@\"\n",
+                encoding="utf-8",
+            )
+        else:
+            # Isolated accounts keep their token in a file; hide the keyring.
             fake.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-            os.chmod(fake, 0o755)
+        os.chmod(fake, 0o755)
         env = collector_env(account, fake_dir)
         proc = subprocess.run(
             [collector] + flags,
