@@ -13,6 +13,9 @@
 #   Tailscale -> unlock the initrd Tailscale SSH endpoint (port 22), or detect
 #                the booted OS on its tailnet address (OpenSSH, port 22456)
 #
+# Port rules, design decisions and NAT topology (repo-only doc, not applied):
+#   docs/earlyboot-unlock.md
+#
 # Stage detection is banner-based on separate ports: the initramfs (tinyssh)
 # listens on UNLOCK_PORT (22457) while the booted OS (OpenSSH) listens on
 # OS_SSH_PORT (22456). Keeping them apart prevents OpenSSH `known_hosts` from

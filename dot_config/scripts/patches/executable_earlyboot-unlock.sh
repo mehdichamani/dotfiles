@@ -12,6 +12,8 @@
 #
 # Usage: earlyboot-unlock.sh [--yes] [--port N] [install [lan|tailscale|hybrid]|uninstall|status]
 # Removable with: cm patch earlyboot-unlock uninstall --yes
+# Port rules, design decisions and NAT topology (repo-only doc, not applied):
+#   docs/earlyboot-unlock.md
 # ==============================================================================
 
 set -euo pipefail
