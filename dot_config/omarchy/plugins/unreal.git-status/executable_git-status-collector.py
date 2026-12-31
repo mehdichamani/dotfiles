@@ -6,6 +6,7 @@ the path given by GIT_STATUS_CONFIG. There are no built-in repository paths,
 source fallbacks, or ignored directory lists in this script.
 """
 
+import fnmatch
 import json
 import os
 import subprocess
@@ -42,7 +43,14 @@ def is_git_repo(path):
     return os.path.exists(os.path.join(path, ".git"))
 
 
-def scan_directory(directory, depth, max_depth, nongit_depth, ignored, add):
+def is_ignored_path(path, root, patterns):
+    if not patterns:
+        return False
+    rel = os.path.relpath(path, root).replace(os.sep, "/")
+    return any(fnmatch.fnmatch(rel, pattern) for pattern in patterns)
+
+
+def scan_directory(directory, root, depth, max_depth, nongit_depth, ignored_names, ignored_patterns, add):
     try:
         entries = sorted(os.scandir(directory), key=lambda e: e.name.lower())
     except OSError:
@@ -54,9 +62,11 @@ def scan_directory(directory, depth, max_depth, nongit_depth, ignored, add):
         except OSError:
             continue
         name = entry.name
-        if name.startswith(".") or name in ignored:
+        if name.startswith(".") or name in ignored_names:
             continue
         path = entry.path
+        if is_ignored_path(path, root, ignored_patterns):
+            continue
         if is_git_repo(path):
             add(path, False)
             # A repository is a leaf: never descend into its subdirectories.
@@ -64,7 +74,7 @@ def scan_directory(directory, depth, max_depth, nongit_depth, ignored, add):
         if nongit_depth is not None and depth == nongit_depth:
             add(path, True)
         if depth < max_depth:
-            scan_directory(path, depth + 1, max_depth, nongit_depth, ignored, add)
+            scan_directory(path, root, depth + 1, max_depth, nongit_depth, ignored_names, ignored_patterns, add)
 
 
 def collect_entries(config):
@@ -111,7 +121,12 @@ def collect_entries(config):
         if nongit_depth is not None and (isinstance(nongit_depth, bool) or not isinstance(nongit_depth, int) or nongit_depth < 1):
             problems.append("Invalid nonGitDepth for %s" % raw_path)
             continue
-        scan_directory(root, 1, max_depth, nongit_depth, ignored, add)
+        raw_ignore = src.get("ignore", [])
+        if not isinstance(raw_ignore, list) or any(not isinstance(p, str) or not p for p in raw_ignore):
+            problems.append("Invalid ignore list for %s" % raw_path)
+            continue
+        ignored_patterns = [p.rstrip("/") for p in raw_ignore]
+        scan_directory(root, root, 1, max_depth, nongit_depth, ignored, ignored_patterns, add)
 
     return entries, problems
 
