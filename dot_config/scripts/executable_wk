@@ -26,7 +26,6 @@ set -uo pipefail
 UNLOCK_PORT="${UNLOCK_PORT:-22456}"
 # Tailscale SSH inside the initramfs (mkinitcpio-tailscale --ssh) listens on 22.
 TS_SSH_PORT="${TS_SSH_PORT:-22}"
-PROBE_TIMEOUT="${PROBE_TIMEOUT:-0.8}"
 BANNER_TIMEOUT="${BANNER_TIMEOUT:-2}"
 # Safety caps only: the script reacts the moment an endpoint answers.
 WAKE_TIMEOUT="${WAKE_TIMEOUT:-120}"   # after a WoL dispatch (BIOS + netconf + tinyssh)
@@ -346,42 +345,6 @@ run_s() {
     fi
 }
 
-# TCP probe over many hosts, concurrently. Prints responders.
-probe_tcp_port() {
-    local port="$1"
-    shift
-    local -a hosts=("$@")
-    (( ${#hosts[@]} == 0 )) && return 0
-    python3 - "$port" "$PROBE_TIMEOUT" "${hosts[@]}" <<'PY' 2>/dev/null
-import concurrent.futures
-import socket
-import sys
-
-port = int(sys.argv[1])
-timeout = float(sys.argv[2])
-hosts = sys.argv[3:]
-
-
-def check(host):
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return host
-    except OSError:
-        return None
-
-
-with concurrent.futures.ThreadPoolExecutor(max_workers=len(hosts)) as pool:
-    for result in pool.map(check, hosts):
-        if result:
-            print(result)
-PY
-}
-
-# TCP probe on the early-boot/unlock port.
-probe_tcp() {
-    probe_tcp_port "$UNLOCK_PORT" "$@"
-}
-
 ping_ok() {
     local host="$1"
     [[ -z "$host" ]] && return 1
@@ -686,8 +649,11 @@ home_detect() {
     H_IP=""
 
     # OS-only route (WireGuard NIC) => the full OS is up, nothing to unlock.
+    # Banner-based: on Android a VPN app accepts every TCP connect, so a bare
+    # connect is not evidence that the OS (or anything) is actually up.
     for ip in "${OS_ROUTES[@]}"; do
-        if [[ -n "$(probe_tcp "$ip")" ]]; then
+        stage="$(endpoint_stage "$ip" "$UNLOCK_PORT")"
+        if [[ "$stage" == "OS" ]]; then
             H_STATE="ONLINE"
             H_IP="$ip"
             return 0
@@ -732,7 +698,7 @@ home_flow() {
         # reaching the 192.168.0.x modem LAN) while the target is powered
         # off: authenticating to our own modem as root is strong evidence
         # this is the home network, unlike a bare ping to a foreign .1.
-        if [[ -n "$(probe_tcp "$LAN_IP")" ]] || ssh_ok "$HOME_MODEM_LAN_HOST"; then
+        if [[ "$(endpoint_stage "$LAN_IP" "$UNLOCK_PORT")" != "OFFLINE" ]] || ssh_ok "$HOME_MODEM_LAN_HOST"; then
             home_lan_ok=true
         fi
     fi
@@ -952,7 +918,6 @@ W_PATH=""
 work_detect() {
     local mode="$1"
     local ip stage
-    local -a reachable=()
 
     W_STATE="OFFLINE"
     W_IP=""
@@ -961,8 +926,11 @@ work_detect() {
     # On the work LAN, probe local endpoints first so we do not pay for
     # Tailscale timeouts when the workstation is reachable directly.
     if [[ "$mode" == "lan" ]]; then
+        # Banner-based (see home_detect): a bare TCP connect is unreliable on
+        # Android where the VPN app accepts connections to unreachable peers.
         for ip in "${OS_ROUTES[@]}"; do
-            if [[ -n "$(probe_tcp "$ip")" ]]; then
+            stage="$(endpoint_stage "$ip" "$UNLOCK_PORT")"
+            if [[ "$stage" == "OS" ]]; then
                 W_STATE="ONLINE"
                 W_IP="$ip"
                 W_PATH="lan"
@@ -995,11 +963,9 @@ work_detect() {
         return 0
     fi
 
-    while IFS= read -r ip; do
-        [[ -n "$ip" ]] && reachable+=("$ip")
-    done < <(probe_tcp "${REMOTE_ROUTES[@]}")
-
-    for ip in "${reachable[@]}"; do
+    # Classify every remote route by its SSH banner directly; a pre-filter
+    # with bare TCP connects would be fooled by Android VPN stacks.
+    for ip in "${REMOTE_ROUTES[@]}"; do
         stage="$(endpoint_stage "$ip" "$UNLOCK_PORT")"
         case "$stage" in
             EARLY)     W_STATE="REACHABLE"; W_IP="$ip"; W_PATH="wan"; return 0 ;;
