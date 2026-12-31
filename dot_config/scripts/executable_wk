@@ -3,7 +3,7 @@
 # Smart Wake-on-LAN & Early-Boot Unlock Orchestrator (wk)
 #
 # home
-#   LAN       -> L2 WoL + unlock through `home-unlock` (TinySSH, port 22456)
+#   LAN       -> L2 WoL + unlock through `home-unlock` (TinySSH, port 22457)
 #   WG        -> WireGuard -> WoL via x28 -> jump -> unlock through `home-unlock-wg`
 #   Tailscale -> WoL via x28 over tailnet (best effort) -> unlock the initrd
 #                Tailscale SSH endpoint (port 22)
@@ -11,10 +11,12 @@
 #   LAN       -> L2 WoL + MikroTik routers -> unlock through `work-unlock`
 #   WAN       -> MikroTik WAN routers -> WAN probe -> unlock via port-forward
 #   Tailscale -> unlock the initrd Tailscale SSH endpoint (port 22), or detect
-#                the booted OS on its tailnet address (port 22456)
+#                the booted OS on its tailnet address (OpenSSH, port 22456)
 #
-# Stage detection is banner-based on port 22456: an open port is not enough,
-# because the initramfs (tinyssh) and the booted OS (OpenSSH) share it.
+# Stage detection is banner-based on separate ports: the initramfs (tinyssh)
+# listens on UNLOCK_PORT (22457) while the booted OS (OpenSSH) listens on
+# OS_SSH_PORT (22456). Keeping them apart prevents OpenSSH `known_hosts` from
+# seeing two different host keys at the same host:port.
 # The initramfs Tailscale SSH endpoint uses a separate tailnet identity on
 # port 22, so any answer there means the early-boot unlock prompt is ready.
 #
@@ -23,7 +25,8 @@
 
 set -uo pipefail
 
-UNLOCK_PORT="${UNLOCK_PORT:-22456}"
+UNLOCK_PORT="${UNLOCK_PORT:-22457}"   # TinySSH inside the initramfs
+OS_SSH_PORT="${OS_SSH_PORT:-22456}"   # OpenSSH on the booted OS
 # Tailscale SSH inside the initramfs (mkinitcpio-tailscale --ssh) listens on 22.
 TS_SSH_PORT="${TS_SSH_PORT:-22}"
 BANNER_TIMEOUT="${BANNER_TIMEOUT:-2}"
@@ -171,6 +174,7 @@ if [[ "$TARGET" == "home" ]]; then
     HOME_MODEM_WG_HOST="x28-wg"
     HOME_MODEM_WG_IP="10.50.0.102"
     UNLOCK_HOST_WG="home-unlock-wg"
+    OS_HOST_WG="home-wg"
 
     # Tailscale identities for this target (initrd node + booted OS node).
     TS_NODE_OS="HomeOmarchy"
@@ -203,6 +207,7 @@ else
     HOME_MODEM_WG_HOST=""
     HOME_MODEM_WG_IP=""
     UNLOCK_HOST_WG=""
+    OS_HOST_WG=""
 
     TS_NODE_OS="WorkOmarchy"
     TS_NODE_INITRD="WorkOmarchy-initrd"
@@ -216,7 +221,7 @@ fi
 # Tailscale path resolution
 #   The initrd registers its own node ("<HostName>-initrd") and listens with
 #   Tailscale SSH on port 22; the booted OS uses the regular node name and
-#   OpenSSH on UNLOCK_PORT. Offline peers still carry their IP in status JSON,
+#   OpenSSH on OS_SSH_PORT. Offline peers still carry their IP in status JSON,
 #   so the endpoint can be probed even before the target wakes up.
 #   On systems without a tailscale CLI (e.g. Android/Termux, where the
 #   Tailscale app provides VPN routing at OS level) there is no binary to
@@ -405,6 +410,24 @@ elif "openssh" in line:
 else:
     print("AMBIGUOUS")
 PY
+}
+
+# Classify a host across both stage ports: booted OpenSSH (OS_SSH_PORT) or
+# initramfs TinySSH (UNLOCK_PORT). Returns OS | EARLY | AMBIGUOUS | OFFLINE.
+host_stage() {
+    local host="$1" os_stage unlock_stage
+    os_stage="$(endpoint_stage "$host" "$OS_SSH_PORT")"
+    [[ "$os_stage" == "OS" ]] && { echo "OS"; return 0; }
+    unlock_stage="$(endpoint_stage "$host" "$UNLOCK_PORT")"
+    case "$unlock_stage" in
+        EARLY|OS)  echo "$unlock_stage"; return 0 ;;
+        AMBIGUOUS) echo "AMBIGUOUS"; return 0 ;;
+    esac
+    if [[ "$os_stage" == "AMBIGUOUS" ]]; then
+        echo "AMBIGUOUS"
+    else
+        echo "OFFLINE"
+    fi
 }
 
 # Banner classification through an SSH config alias (needed for a ProxyJump
@@ -615,7 +638,7 @@ tailscale_initrd_ready() {
 
 tailscale_os_ready() {
     [[ -n "$TS_OS_IP" ]] || return 1
-    probe_ssh_banner "$TS_OS_IP" "$UNLOCK_PORT"
+    probe_ssh_banner "$TS_OS_IP" "$OS_SSH_PORT"
 }
 
 tailscale_any_ready() {
@@ -652,7 +675,7 @@ home_detect() {
     # Banner-based: on Android a VPN app accepts every TCP connect, so a bare
     # connect is not evidence that the OS (or anything) is actually up.
     for ip in "${OS_ROUTES[@]}"; do
-        stage="$(endpoint_stage "$ip" "$UNLOCK_PORT")"
+        stage="$(endpoint_stage "$ip" "$OS_SSH_PORT")"
         if [[ "$stage" == "OS" ]]; then
             H_STATE="ONLINE"
             H_IP="$ip"
@@ -661,13 +684,18 @@ home_detect() {
     done
 
     if [[ "$mode" == "lan" ]]; then
-        stage="$(endpoint_stage "$LAN_IP" "$UNLOCK_PORT")"
+        stage="$(host_stage "$LAN_IP")"
         case "$stage" in
             EARLY)     H_STATE="UNLOCK_READY"; H_IP="$LAN_IP" ;;
             OS)        H_STATE="ONLINE";       H_IP="$LAN_IP" ;;
             AMBIGUOUS) H_STATE="AMBIGUOUS";    H_IP="$LAN_IP" ;;
         esac
     elif [[ "$mode" == "wg-jump" ]]; then
+        # Booted OS over WireGuard (OS_HOST_WG), or TinySSH via the jump alias.
+        stage="$(alias_stage "$OS_HOST_WG")"
+        if [[ "$stage" == "OS" ]]; then
+            H_STATE="ONLINE"; H_IP="$LAN_IP"; return 0
+        fi
         stage="$(alias_stage "$UNLOCK_HOST_WG")"
         case "$stage" in
             EARLY)     H_STATE="UNLOCK_READY"; H_IP="$LAN_IP" ;;
@@ -698,7 +726,7 @@ home_flow() {
         # reaching the 192.168.0.x modem LAN) while the target is powered
         # off: authenticating to our own modem as root is strong evidence
         # this is the home network, unlike a bare ping to a foreign .1.
-        if [[ "$(endpoint_stage "$LAN_IP" "$UNLOCK_PORT")" != "OFFLINE" ]] || ssh_ok "$HOME_MODEM_LAN_HOST"; then
+        if [[ "$(host_stage "$LAN_IP")" != "OFFLINE" ]] || ssh_ok "$HOME_MODEM_LAN_HOST"; then
             home_lan_ok=true
         fi
     fi
@@ -784,7 +812,7 @@ home_flow() {
     if [[ "$H_STATE" != "OFFLINE" ]]; then
         H_STATE="UNLOCK_READY"
     else
-        local wait_desc="port ${UNLOCK_PORT}"
+        local wait_desc="TinySSH port ${UNLOCK_PORT} or OS port ${OS_SSH_PORT}"
         if [[ "$mode" == "tailscale" ]]; then
             wait_desc="Tailscale SSH ${TS_INITRD_IP}:${TS_SSH_PORT}"
         fi
@@ -886,9 +914,12 @@ home_flow() {
             stage="OS"
         fi
     elif [[ "$mode" == "lan" ]]; then
-        stage="$(endpoint_stage "$LAN_IP" "$UNLOCK_PORT")"
+        stage="$(host_stage "$LAN_IP")"
     else
-        stage="$(alias_stage "$UNLOCK_HOST_WG")"
+        stage="$(alias_stage "$OS_HOST_WG")"
+        if [[ "$stage" != "OS" ]]; then
+            stage="$(alias_stage "$UNLOCK_HOST_WG")"
+        fi
     fi
 
     if [[ "$stage" == "OS" ]]; then
@@ -929,7 +960,7 @@ work_detect() {
         # Banner-based (see home_detect): a bare TCP connect is unreliable on
         # Android where the VPN app accepts connections to unreachable peers.
         for ip in "${OS_ROUTES[@]}"; do
-            stage="$(endpoint_stage "$ip" "$UNLOCK_PORT")"
+            stage="$(endpoint_stage "$ip" "$OS_SSH_PORT")"
             if [[ "$stage" == "OS" ]]; then
                 W_STATE="ONLINE"
                 W_IP="$ip"
@@ -938,7 +969,7 @@ work_detect() {
             fi
         done
 
-        stage="$(endpoint_stage "$LAN_IP" "$UNLOCK_PORT")"
+        stage="$(host_stage "$LAN_IP")"
         case "$stage" in
             EARLY)     W_STATE="REACHABLE"; W_IP="$LAN_IP"; W_PATH="lan"; return 0 ;;
             OS)        W_STATE="ONLINE";    W_IP="$LAN_IP"; W_PATH="lan"; return 0 ;;
@@ -966,7 +997,7 @@ work_detect() {
     # Classify every remote route by its SSH banner directly; a pre-filter
     # with bare TCP connects would be fooled by Android VPN stacks.
     for ip in "${REMOTE_ROUTES[@]}"; do
-        stage="$(endpoint_stage "$ip" "$UNLOCK_PORT")"
+        stage="$(host_stage "$ip")"
         case "$stage" in
             EARLY)     W_STATE="REACHABLE"; W_IP="$ip"; W_PATH="wan"; return 0 ;;
             AMBIGUOUS) W_STATE="AMBIGUOUS"; W_IP="$ip"; W_PATH="wan"; return 0 ;;
@@ -1045,7 +1076,7 @@ work_flow() {
 
     # --- wait ---------------------------------------------------------------
     if [[ "$W_STATE" == "OFFLINE" ]]; then
-        local wait_desc="port ${UNLOCK_PORT} or Tailscale SSH ${TS_INITRD_IP}:${TS_SSH_PORT}"
+        local wait_desc="TinySSH port ${UNLOCK_PORT}, OS port ${OS_SSH_PORT} or Tailscale SSH ${TS_INITRD_IP}:${TS_SSH_PORT}"
         echo -e "\n${BOLD}[2/2] Waiting for the unlock endpoint (${wait_desc})...${RESET}"
         local spinner=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
         local start
@@ -1082,7 +1113,7 @@ work_flow() {
             echo ""
             log_err "System did not become reachable within ${limit}s."
             if [[ "$mode" == "remote" ]]; then
-                log_info "Remote work unlock needs a port-forward for port ${UNLOCK_PORT} on the WAN, a VPN, or Tailscale."
+                log_info "Remote work unlock needs a port-forward for TinySSH port ${UNLOCK_PORT} on the WAN, a VPN, or Tailscale."
             fi
             exit 1
         fi
@@ -1147,7 +1178,7 @@ work_flow() {
     if [[ "$W_STATE" == "TS_READY" ]]; then
         log_info "Tailscale SSH to ${TS_NODE_INITRD} (${TS_INITRD_IP}:${TS_SSH_PORT}) failed, or the key was rejected."
     elif [[ "$mode" == "remote" ]]; then
-        log_info "Remote work unlock needs a port-forward for port ${UNLOCK_PORT} on the WAN, a VPN, or Tailscale."
+        log_info "Remote work unlock needs a port-forward for TinySSH port ${UNLOCK_PORT} on the WAN, a VPN, or Tailscale."
         if [[ -n "$TS_INITRD_IP" ]]; then
             log_info "Tailscale initrd endpoint: ${TS_NODE_INITRD} (${TS_INITRD_IP}:${TS_SSH_PORT})."
         fi

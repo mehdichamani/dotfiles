@@ -45,7 +45,7 @@ HOOK_NETCONF_RUN="/etc/initcpio/hooks/netconf"
 TINYSSH_DIR="/etc/tinyssh"
 PACMAN_HOOK="/etc/pacman.d/hooks/mkinitcpio-tailscale.hook"
 
-SSH_PORT="${EARLYBOOT_SSH_PORT:-22456}"
+SSH_PORT="${EARLYBOOT_SSH_PORT:-22457}"
 ASSUME_YES=false
 
 get_user_home() {
@@ -431,7 +431,7 @@ EOF
     printf "${GREEN}[✓] Network driver module registered.${NC}\n"
 }
 
-# Custom TinySSH runner on custom port 22456
+# Custom TinySSH runner on the configured unlock port (default 22457)
 setup_tinyssh_custom_port() {
     mkdir -p /etc/initcpio/hooks
     cat > /etc/initcpio/hooks/tinyssh << EOF
@@ -2053,7 +2053,7 @@ usage() {
     printf "  uninstall      : clean uninstall and restore Omarchy defaults\n"
     printf "  status         : report installed files, port/key consistency, boot image state\n"
     printf "  --yes, -y      : skip confirmation prompts (required for non-interactive changes)\n"
-    printf "  --port N       : TinySSH/unlock port (default 22456, or EARLYBOOT_SSH_PORT)\n"
+    printf "  --port N       : TinySSH/unlock port (default 22457, or EARLYBOOT_SSH_PORT)\n"
 }
 
 main() {
