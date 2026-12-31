@@ -302,7 +302,7 @@ Panel {
                 implicitHeight: Style.space(42)
                 radius: Style.cornerRadius
                 color: Style.hoverFillFor(root.foreground, root.accent)
-                border.color: (repoRow.r.isDirty || repoRow.r.hasSync) ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.2) : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.06)
+                border.color: (repoRow.r.isNoGit || ((repoRow.r.isDirty || repoRow.r.hasSync) && !repoRow.r.isError && !repoRow.r.isNoGit)) ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.2) : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.06)
                 border.width: 1
 
                 readonly property var r: modelData
@@ -315,8 +315,8 @@ Panel {
 
                   // Status Indicator Dot / Icon
                   Text {
-                    text: repoRow.r.isError ? "⚠" : (repoRow.r.isDirty ? "●" : (repoRow.r.hasSync ? "󰛀" : "✓"))
-                    color: repoRow.r.isError ? root.urgent : ((repoRow.r.isDirty || repoRow.r.hasSync) ? root.accent : root.dim)
+                    text: repoRow.r.isNoGit ? "⊘" : (repoRow.r.isError ? "⚠" : (repoRow.r.isDirty ? "●" : (repoRow.r.hasSync ? "󰛀" : "✓")))
+                    color: (repoRow.r.isNoGit || repoRow.r.isError) ? root.urgent : ((repoRow.r.isDirty || repoRow.r.hasSync) ? root.accent : root.dim)
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
                     Layout.alignment: Qt.AlignVCenter
@@ -348,6 +348,7 @@ Panel {
                         implicitWidth: branchText.implicitWidth + Style.space(8)
                         implicitHeight: Style.space(16)
                         radius: Style.cornerRadius
+                        visible: !repoRow.r.isNoGit
                         color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.08)
                         Layout.maximumWidth: Style.space(160)
                         clip: true
@@ -378,7 +379,7 @@ Panel {
                         if (parts.length === 0) return "Up to date & clean"
                         return parts.join("  ·  ")
                       }
-                      color: repoRow.r.isError ? root.urgent : ((repoRow.r.isDirty || repoRow.r.hasSync) ? root.accent : root.dim)
+                      color: (repoRow.r.isNoGit || repoRow.r.isError) ? root.urgent : ((repoRow.r.isDirty || repoRow.r.hasSync) ? root.accent : root.dim)
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
                       elide: Text.ElideRight
@@ -401,6 +402,7 @@ Panel {
                     }
 
                     PanelActionButton {
+                      visible: !repoRow.r.isNoGit
                       iconText: "󰑐"
                       tooltipText: "git fetch"
                       foreground: root.foreground

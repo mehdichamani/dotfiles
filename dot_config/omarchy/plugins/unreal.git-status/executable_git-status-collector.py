@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 def get_configured_repos():
     repos = []
+    nongit_repos = []
     # 1. Config file if exists (~/.config/omarchy/git-repos.json)
     config_file = os.path.expanduser("~/.config/omarchy/git-repos.json")
     if os.path.isfile(config_file):
@@ -30,6 +31,13 @@ def get_configured_repos():
     if os.path.isdir(projects_dir):
         ignored_dirs = {".git", "node_modules", ".venv", "venv", "__pycache__", "target", "build", "dist", ".cache"}
         try:
+            # Top-level project folders without a .git dir are flagged as needing attention
+            for entry in sorted(os.listdir(projects_dir)):
+                if entry in ignored_dirs or entry.startswith("."):
+                    continue
+                p = os.path.join(projects_dir, entry)
+                if os.path.isdir(p) and not os.path.isdir(os.path.join(p, ".git")):
+                    nongit_repos.append(p)
             for root, dirs, _ in os.walk(projects_dir):
                 # Calculate depth relative to projects_dir (depth 0 is projects_dir itself)
                 rel_path = os.path.relpath(root, projects_dir)
@@ -49,13 +57,28 @@ def get_configured_repos():
         except Exception:
             pass
 
-    return repos
+    return repos, nongit_repos
 
-def inspect_repo(repo_path):
+def inspect_repo(repo_path, no_git=False):
     p = os.path.expanduser(repo_path)
     name = os.path.basename(p)
-    if not os.path.isdir(os.path.join(p, ".git")):
-        return None
+    if no_git or not os.path.isdir(os.path.join(p, ".git")):
+        return {
+            "name": name,
+            "path": p,
+            "branch": "",
+            "error": "No git repository",
+            "isError": True,
+            "isNoGit": True,
+            "isDirty": False,
+            "hasSync": False,
+            "isClean": False,
+            "ahead": 0,
+            "behind": 0,
+            "staged": 0,
+            "unstaged": 0,
+            "untracked": 0
+        }
 
     try:
         res = subprocess.run(
@@ -147,10 +170,14 @@ def inspect_repo(repo_path):
         }
 
 def main():
-    repos = get_configured_repos()
+    repos, nongit_repos = get_configured_repos()
     results = []
-    with ThreadPoolExecutor(max_workers=min(12, max(len(repos), 1))) as executor:
-        for r in executor.map(inspect_repo, repos):
+    max_workers = min(12, max(len(repos) + len(nongit_repos), 1))
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(inspect_repo, p) for p in repos]
+        futures += [executor.submit(inspect_repo, p, True) for p in nongit_repos]
+        for f in futures:
+            r = f.result()
             if r:
                 results.append(r)
 
