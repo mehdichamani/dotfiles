@@ -13,7 +13,7 @@ Panel {
   ipcTarget: "unreal.git-status"
   manageIpc: true
 
-  property var gitData: ({ error: "", repos: [], totalCount: 0, dirtyCount: 0, syncCount: 0, cleanCount: 0, errorCount: 0, attentionCount: 0 })
+  property var gitData: ({ error: "", repos: [], totalCount: 0, dirtyCount: 0, syncCount: 0, cleanCount: 0, errorCount: 0, noRemoteCount: 0, noUpstreamCount: 0, unpushedCount: 0, noBackupCount: 0, attentionCount: 0 })
   property bool isRefreshing: false
 
   readonly property int barSize: bar ? bar.barSize : Style.bar.sizeHorizontal
@@ -26,6 +26,10 @@ Panel {
   readonly property int dirtyCount: gitData ? (gitData.dirtyCount || 0) : 0
   readonly property int syncCount: gitData ? (gitData.syncCount || 0) : 0
   readonly property int attentionCount: gitData ? (gitData.attentionCount || 0) : 0
+  readonly property int noRemoteCount: gitData ? (gitData.noRemoteCount || 0) : 0
+  readonly property int noUpstreamCount: gitData ? (gitData.noUpstreamCount || 0) : 0
+  readonly property int unpushedCount: gitData ? (gitData.unpushedCount || 0) : 0
+  readonly property int noBackupCount: gitData ? (gitData.noBackupCount || 0) : 0
   readonly property int totalCount: gitData ? (gitData.totalCount || 0) : 0
   readonly property string configError: gitData ? (gitData.error || "") : ""
 
@@ -121,8 +125,14 @@ Panel {
     tooltipText: {
       if (root.configError.length > 0) return root.configError;
       if (root.totalCount === 0) return "Git Repositories";
-      if (root.attentionCount === 0) return "All " + root.totalCount + " Git repositories clean";
-      return root.attentionCount + " Git repositories need attention (" + root.dirtyCount + " dirty, " + root.syncCount + " sync)";
+      if (root.attentionCount === 0) return "All " + root.totalCount + " Git repositories backed up and clean";
+      var tipParts = [];
+      if (root.dirtyCount > 0) tipParts.push(root.dirtyCount + " dirty");
+      if (root.syncCount > 0) tipParts.push(root.syncCount + " sync");
+      if (root.noRemoteCount > 0) tipParts.push(root.noRemoteCount + " no remote");
+      if (root.noUpstreamCount > 0) tipParts.push(root.noUpstreamCount + " no upstream");
+      if (root.unpushedCount > 0) tipParts.push(root.unpushedCount + " unpushed");
+      return root.attentionCount + " Git repositories need attention (" + tipParts.join(", ") + ")";
     }
 
     Row {
@@ -235,10 +245,12 @@ Panel {
                     text: {
                       if (root.configError.length > 0) return root.configError
                       if (root.totalCount === 0) return "No repositories found"
-                      if (root.attentionCount === 0) return "All " + root.totalCount + " repositories clean"
+                      if (root.attentionCount === 0) return "All " + root.totalCount + " repositories backed up and clean"
                       var parts = []
+                      if (root.noBackupCount > 0) parts.push(root.noBackupCount + " no backup")
                       if (root.dirtyCount > 0) parts.push(root.dirtyCount + " dirty")
                       if (root.syncCount > 0) parts.push(root.syncCount + " sync pending")
+                      if (parts.length === 0 && root.unpushedCount > 0) parts.push(root.unpushedCount + " unpushed")
                       if (parts.length === 0) return root.attentionCount + " repositories with issues · " + root.totalCount + " Total"
                       return root.attentionCount + " need attention (" + parts.join(", ") + ") · " + root.totalCount + " Total"
                     }
@@ -302,7 +314,7 @@ Panel {
                 implicitHeight: Style.space(42)
                 radius: Style.cornerRadius
                 color: Style.hoverFillFor(root.foreground, root.accent)
-                border.color: (repoRow.r.isNoGit || ((repoRow.r.isDirty || repoRow.r.hasSync) && !repoRow.r.isError && !repoRow.r.isNoGit)) ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.2) : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.06)
+                border.color: repoRow.r.isNoBackup ? Qt.rgba(root.urgent.r, root.urgent.g, root.urgent.b, 0.35) : (repoRow.r.isNoGit || ((repoRow.r.isDirty || repoRow.r.hasSync) && !repoRow.r.isError && !repoRow.r.isNoGit)) ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.2) : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.06)
                 border.width: 1
 
                 readonly property var r: modelData
@@ -315,8 +327,8 @@ Panel {
 
                   // Status Indicator Dot / Icon
                   Text {
-                    text: repoRow.r.isNoGit ? "⊘" : (repoRow.r.isError ? "⚠" : (repoRow.r.isDirty ? "●" : (repoRow.r.hasSync ? "󰛀" : "✓")))
-                    color: (repoRow.r.isNoGit || repoRow.r.isError) ? root.urgent : ((repoRow.r.isDirty || repoRow.r.hasSync) ? root.accent : root.dim)
+                    text: repoRow.r.isNoGit ? "⊘" : ((repoRow.r.isError || repoRow.r.isNoBackup) ? "⚠" : (repoRow.r.isDirty ? "●" : (repoRow.r.hasSync ? "󰛀" : "✓")))
+                    color: (repoRow.r.isNoGit || repoRow.r.isError || repoRow.r.isNoBackup) ? root.urgent : ((repoRow.r.isDirty || repoRow.r.hasSync) ? root.accent : root.dim)
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
                     Layout.alignment: Qt.AlignVCenter
@@ -371,6 +383,9 @@ Panel {
                       text: {
                         if (repoRow.r.isError) return repoRow.r.error;
                         var parts = []
+                        if (repoRow.r.noRemote) parts.push("No remote")
+                        else if (repoRow.r.noUpstream) parts.push("No upstream")
+                        if (repoRow.r.unpushed > 0 && !repoRow.r.noRemote) parts.push(repoRow.r.unpushed + " unpushed")
                         if (repoRow.r.ahead > 0) parts.push("↑" + repoRow.r.ahead)
                         if (repoRow.r.behind > 0) parts.push("↓" + repoRow.r.behind)
                         if (repoRow.r.staged > 0) parts.push("+" + repoRow.r.staged + " staged")
@@ -379,7 +394,7 @@ Panel {
                         if (parts.length === 0) return "Up to date & clean"
                         return parts.join("  ·  ")
                       }
-                      color: (repoRow.r.isNoGit || repoRow.r.isError) ? root.urgent : ((repoRow.r.isDirty || repoRow.r.hasSync) ? root.accent : root.dim)
+                      color: (repoRow.r.isNoGit || repoRow.r.isError || repoRow.r.isNoBackup) ? root.urgent : ((repoRow.r.isDirty || repoRow.r.hasSync) ? root.accent : root.dim)
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
                       elide: Text.ElideRight
@@ -402,7 +417,7 @@ Panel {
                     }
 
                     PanelActionButton {
-                      visible: !repoRow.r.isNoGit
+                      visible: !repoRow.r.isNoGit && repoRow.r.hasRemote
                       iconText: "󰑐"
                       tooltipText: "git fetch"
                       foreground: root.foreground

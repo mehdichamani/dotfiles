@@ -143,6 +143,14 @@ def base_result(name, path, label=""):
         "isDirty": False,
         "hasSync": False,
         "isClean": False,
+        "hasRemote": False,
+        "remoteName": "",
+        "remoteUrl": "",
+        "hasUpstream": False,
+        "noRemote": False,
+        "noUpstream": False,
+        "unpushed": 0,
+        "isNoBackup": False,
         "ahead": 0,
         "behind": 0,
         "staged": 0,
@@ -211,6 +219,56 @@ def inspect_repo(repo_path, no_git=False, label=""):
         is_dirty = staged > 0 or unstaged > 0 or untracked > 0
         has_sync = ahead > 0 or behind > 0
 
+        # Backup checks: a repository is only backed up when it has a remote
+        # and the current branch has an upstream to push to.
+        has_remote = False
+        remote_name = ""
+        remote_url = ""
+        try:
+            rem = subprocess.run(
+                ["git", "-C", p, "remote"],
+                capture_output=True, text=True, timeout=3,
+            )
+            remote_names = [line.strip() for line in rem.stdout.splitlines() if line.strip()]
+            if rem.returncode == 0 and remote_names:
+                has_remote = True
+                remote_name = remote_names[0]
+                url_res = subprocess.run(
+                    ["git", "-C", p, "remote", "get-url", remote_name],
+                    capture_output=True, text=True, timeout=3,
+                )
+                if url_res.returncode == 0:
+                    remote_url = url_res.stdout.strip()
+        except Exception:
+            pass
+
+        has_upstream = False
+        if has_remote:
+            try:
+                up = subprocess.run(
+                    ["git", "-C", p, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+                    capture_output=True, text=True, timeout=3,
+                )
+                has_upstream = up.returncode == 0 and bool(up.stdout.strip())
+            except Exception:
+                pass
+
+        unpushed = 0
+        if has_remote:
+            try:
+                unp = subprocess.run(
+                    ["git", "-C", p, "rev-list", "--count", "HEAD", "--not", "--remotes"],
+                    capture_output=True, text=True, timeout=3,
+                )
+                if unp.returncode == 0:
+                    unpushed = int(unp.stdout.strip() or "0")
+            except Exception:
+                pass
+
+        no_remote = not has_remote
+        no_upstream = has_remote and not has_upstream
+        is_no_backup = no_remote or no_upstream
+
         r = base_result(name, p, label)
         r.update({
             "branch": branch,
@@ -221,7 +279,15 @@ def inspect_repo(repo_path, no_git=False, label=""):
             "untracked": untracked,
             "isDirty": is_dirty,
             "hasSync": has_sync,
-            "isClean": not is_dirty and not has_sync,
+            "hasRemote": has_remote,
+            "remoteName": remote_name,
+            "remoteUrl": remote_url,
+            "hasUpstream": has_upstream,
+            "noRemote": no_remote,
+            "noUpstream": no_upstream,
+            "unpushed": unpushed,
+            "isNoBackup": is_no_backup,
+            "isClean": not is_dirty and not has_sync and not is_no_backup,
         })
         return r
     except Exception as e:
@@ -235,8 +301,14 @@ def summarize(repos, error=""):
     sync_count = sum(1 for r in repos if r["hasSync"])
     clean_count = sum(1 for r in repos if r["isClean"])
     error_count = sum(1 for r in repos if r.get("isError"))
+    no_remote_count = sum(1 for r in repos if r.get("noRemote"))
+    no_upstream_count = sum(1 for r in repos if r.get("noUpstream"))
+    unpushed_count = sum(1 for r in repos if r.get("unpushed", 0) > 0)
+    no_backup_count = sum(1 for r in repos if r.get("isNoBackup"))
     attention_count = sum(
-        1 for r in repos if r["isDirty"] or r["hasSync"] or r.get("isError") or r.get("isNoGit")
+        1 for r in repos
+        if r["isDirty"] or r["hasSync"] or r.get("isError") or r.get("isNoGit")
+        or r.get("isNoBackup") or r.get("unpushed", 0) > 0
     )
     return {
         "error": error,
@@ -246,6 +318,10 @@ def summarize(repos, error=""):
         "syncCount": sync_count,
         "cleanCount": clean_count,
         "errorCount": error_count,
+        "noRemoteCount": no_remote_count,
+        "noUpstreamCount": no_upstream_count,
+        "unpushedCount": unpushed_count,
+        "noBackupCount": no_backup_count,
         "attentionCount": attention_count,
     }
 
