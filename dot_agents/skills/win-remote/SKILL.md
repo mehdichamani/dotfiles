@@ -296,10 +296,12 @@ The script self-elevates via UAC (click Yes), then installs and verifies
 everything itself, idempotently:
 
 - removes the built-in OpenSSH capabilities and installs
-  `Microsoft.OpenSSH.Preview` 10.4 via winget (ML-KEM PQ kex; the built-in
-  capability is 8/9 and has none - do **not** use `Add-WindowsCapability`)
-- installs PowerShell 7.6.11 MSI (SHA256 checked, downloaded in parallel
-  with winget) and sets it as `HKLM\SOFTWARE\OpenSSH\DefaultShell`
+  `Microsoft.OpenSSH.Preview` 10.4 via winget or a local MSI
+  (`-OpenSshMsiPath C:\wa\OpenSSH-Win64-v10.4.0.0.msi`) (ML-KEM PQ kex; the
+  built-in capability is 8/9 and has none - do **not** use `Add-WindowsCapability`)
+- installs the latest PowerShell 7 LTS MSI (resolved from GitHub releases,
+  downloaded in parallel with winget, or pass `-PwshMsiPath` for a local MSI)
+  and sets it as `HKLM\SOFTWARE\OpenSSH\DefaultShell`
 - downloads `win-sshd-install.pub` from this repo, checks its SHA256 fingerprint
   against the pin inside the script (mismatch = abort), and installs it into
   the logged-in user's `.ssh\authorized_keys` (SYSTEM+user ACL). The file is
@@ -307,8 +309,9 @@ everything itself, idempotently:
   Linux. Deleting it from GitHub does not revoke installed copies
 - `sshd_config`: global password auth on by default (recovery path), the
   `Match administrators` block commented out so the user's own
-  `authorized_keys` is read; `-OnlyKey` turns both password methods off,
-  `-NoKey` installs no key, `-PubKeyFile` uses a local key file instead
+  `authorized_keys` is read; `-NoPassword` turns both password methods off
+  (`-OnlyKey` is a kept alias), `-NoKey` installs no key, `-PubKey "<key line>"`
+  installs a literal key, `-PubKeyFile` uses a local key file instead
 - service `Automatic`, Private-profile firewall rule for port 22, one
   restart, `sshd -T` check, then a READY banner with address/user/port -
   have the operator read those numbers back over your normal channel
@@ -325,8 +328,12 @@ fetches the files (no admin), stage 2 runs the file elevated:
 # stage 1, any PowerShell window:
 $d = 'C:\wa'; New-Item -ItemType Directory $d -Force | Out-Null
 iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.ps1 -OutFile "$d\win-sshd-install.ps1"
-iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.pub -OutFile "$d\win-sshd-install.pub"
 Unblock-File "$d\win-sshd-install.ps1"
-# stage 2, admin terminal (the script also self-elevates from here):
-powershell -NoProfile -ExecutionPolicy Bypass -File C:\wa\win-sshd-install.ps1 -PubKeyFile C:\wa\win-sshd-install.pub
+# stage 2, admin terminal (same default behaviour; the script also self-elevates from here):
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\wa\win-sshd-install.ps1
+# or with flags: local MSIs, literal key, password login off
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\wa\win-sshd-install.ps1 `
+  -OpenSshMsiPath C:\wa\OpenSSH-Win64-v10.4.0.0.msi `
+  -PwshMsiPath C:\wa\PowerShell-7.6.11-win-x64.msi `
+  -PubKey "ssh-ed25519 AAAA... you@host" -NoPassword
 ```

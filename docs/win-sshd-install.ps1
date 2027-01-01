@@ -15,17 +15,20 @@
     3. downloads the bootstrap public key (win-sshd-install.pub, next to this script in
        the repo), verifies its SHA256 fingerprint against the pin below, and
        installs it into <target user>\.ssh\authorized_keys with the
-       SYSTEM+user-only ACL OpenSSH expects. -PubKeyFile uses a local copy
-       instead; -NoKey installs password-only access
+       SYSTEM+user-only ACL OpenSSH expects. -PubKey passes a literal key line,
+       -PubKeyFile uses a local copy instead; -NoKey installs password-only access
     4. removes the built-in OpenSSH capabilities (8/9, no post-quantum kex)
-       and installs Microsoft.OpenSSH.Preview 10.4 from winget, which has the
-       hybrid ML-KEM key exchange (mlkem768x25519-sha256)
-    5. downloads PowerShell 7.6.11 MSI in parallel with winget (SHA256 checked)
-       and sets it as the OpenSSH DefaultShell - never the WindowsApps MSIX
+       and installs Microsoft.OpenSSH.Preview 10.4 (from winget, or from a
+       local MSI with -OpenSshMsiPath), which has the hybrid ML-KEM key
+       exchange (mlkem768x25519-sha256)
+    5. downloads the latest PowerShell 7 LTS MSI in parallel with winget (or
+       installs -PwshMsiPath) and sets it as the OpenSSH DefaultShell - never
+       the WindowsApps MSIX
     6. edits C:\ProgramData\ssh\sshd_config (with a timestamped .bak backup):
        the global Match block stays commented out, so the key above is read
        from the user's own .ssh\authorized_keys. Password fallback is on by
-       default as a recovery path; -OnlyKey closes it (both password methods)
+       default as a recovery path; -NoPassword (or -OnlyKey) closes it (both
+       password methods)
     7. makes the sshd service Automatic, ensures a Private-profile firewall
        rule, restarts sshd once and verifies it with sshd -T
     8. prints a READY banner: addresses, user, port and the exact ssh command
@@ -44,18 +47,28 @@
     -PinnedFingerprint <s>   expected SHA256 fingerprint of the downloaded
                              key (default: the pin in this file; '' = skip).
                              A mismatch from the URL aborts the install.
+    -PubKey "<key line>"     literal public key line (e.g. "ssh-ed25519 AAAA... me@host");
+                             the fingerprint pin is only enforced for the URL
     -PubKeyFile <path>       use this local public-key file instead of the URL
     -NoKey                   install no key (password-only), .ssh still created
-    -OnlyKey                 PasswordAuthentication and
-                             KbdInteractiveAuthentication both off
+    -NoPassword              PasswordAuthentication and KbdInteractiveAuthentication
+                             both off (default is on); -OnlyKey is a kept alias
+    -OpenSshMsiPath <path>   install OpenSSH from this local MSI
+                             (OpenSSH-Win64-v10.4.0.0.msi) instead of winget
+    -PwshMsiPath <path>      install PowerShell 7 from this local MSI instead of
+                             downloading the latest LTS
     -SkipPwsh                do not install PowerShell 7; DefaultShell stays
                              on Windows PowerShell 5.1
 
   Two-stage fallback (only if running via iex misbehaves on a given box -
   elevation, $PSScriptRoot and error traces are all nicer from a file):
-    1. download this script (and optionally win-sshd-install.pub) to C:\wa
+    1. download this script to C:\wa
     2. in an admin terminal:
          powershell -NoProfile -ExecutionPolicy Bypass -File C:\wa\win-sshd-install.ps1
+       with flags, e.g.:
+         ... -OpenSshMsiPath C:\wa\OpenSSH-Win64-v10.4.0.0.msi
+             -PwshMsiPath C:\wa\PowerShell-7.6.11-win-x64.msi
+             -PubKey "ssh-ed25519 AAAA... me@host" -NoPassword
 
   All output is English (Windows consoles cannot render Persian reliably).
 #>
@@ -65,8 +78,12 @@ param(
   [string]$UserName = $env:USERNAME,
   [string]$PubKeyUrl = 'https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.pub',
   [string]$PinnedFingerprint = 'gfm2TFfCCKduk0HhQ88whLdSW7B7J2f4zPIblm+5D8Q',
+  [string]$PubKey = '',
   [string]$PubKeyFile = '',
+  [string]$OpenSshMsiPath = '',
+  [string]$PwshMsiPath = '',
   [switch]$NoKey,
+  [switch]$NoPassword,
   [switch]$OnlyKey,
   [switch]$SkipPwsh
 )
@@ -79,8 +96,8 @@ $ScriptUrl     = 'https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/h
 $LogFile       = Join-Path $env:ProgramData 'win-sshd.log'
 $PwshDir       = Join-Path $env:ProgramFiles 'PowerShell\7'
 $PwshExe       = Join-Path $PwshDir 'pwsh.exe'
-$PwshUrl       = 'https://github.com/PowerShell/PowerShell/releases/download/v7.6.11/PowerShell-7.6.11-win-x64.msi'
-$PwshSha256    = '630C66F5D33CC658B30A3D1DF597DA9A02324A8704F4A912D20A99A09AB9DB87'
+$PwshFallbackVersion = '7.6.11'
+$PwshFallbackUrl = 'https://github.com/PowerShell/PowerShell/releases/download/v7.6.11/PowerShell-7.6.11-win-x64.msi'
 $SshdExe       = Join-Path $env:ProgramFiles 'OpenSSH\sshd.exe'
 $sw            = [Diagnostics.Stopwatch]::StartNew()
 
@@ -135,10 +152,41 @@ function Invoke-Capture([string]$Exe, [string[]]$ArgList) {
   }
 }
 
+function Get-LatestPwshLts {
+  # Latest stable PowerShell release whose minor version is even (LTS line:
+  # 7.2, 7.4, 7.6, ...). Falls back to the pinned URL if GitHub is unreachable.
+  try {
+    $rels = @(Invoke-RestMethod -Uri 'https://api.github.com/repos/PowerShell/PowerShell/releases?per_page=40' `
+      -Headers @{ 'User-Agent' = 'win-sshd-install' } -TimeoutSec 20)
+    $best = $null
+    foreach ($r in $rels) {
+      if ($r.prerelease -or $r.draft) { continue }
+      if ($r.tag_name -notmatch '^v(\d+)\.(\d+)\.(\d+)$') { continue }
+      if (([int]$Matches[2] % 2) -ne 0) { continue }
+      $ver = [version]("$($Matches[1]).$($Matches[2]).$($Matches[3])")
+      if (-not $best -or $ver -gt $best.Ver) { $best = @{ Ver = $ver; Tag = $r.tag_name } }
+    }
+    if ($best) {
+      $asset = @($rels | Where-Object { $_.tag_name -eq $best.Tag } |
+        ForEach-Object { $_.assets } | Where-Object { $_.name -match '^PowerShell-[\d.]+-win-x64\.msi$' } |
+        Select-Object -First 1)
+      if ($asset) {
+        return @{ Version = $best.Ver.ToString(); Url = $asset[0].browser_download_url }
+      }
+    }
+    Log 'GitHub API returned no usable LTS release - using fallback PowerShell URL'
+  } catch {
+    Log "latest-LTS lookup failed ($($_.Exception.Message)) - using fallback PowerShell URL"
+  }
+  return @{ Version = $PwshFallbackVersion; Url = $PwshFallbackUrl }
+}
+
 try {
-  Log ("win-sshd-install start: host={0} user={1} target-user={2} port={3} NoKey={4} OnlyKey={5} SkipPwsh={6}" -f `
-    $env:COMPUTERNAME, $env:USERNAME, $UserName, $Port, $NoKey, $OnlyKey, $SkipPwsh)
-  if ($NoKey -and $OnlyKey) { throw '-NoKey and -OnlyKey contradict each other (no key, but password off)' }
+  Log ("win-sshd-install start: host={0} user={1} target-user={2} port={3} NoKey={4} NoPassword={5} OnlyKey={6} SkipPwsh={7} PubKey={8} PubKeyFile={9} OpenSshMsiPath={10} PwshMsiPath={11}" -f `
+    $env:COMPUTERNAME, $env:USERNAME, $UserName, $Port, $NoKey, $NoPassword, $OnlyKey, $SkipPwsh, `
+    [bool]$PubKey, $PubKeyFile, $OpenSshMsiPath, $PwshMsiPath)
+  $passwordOff = [bool]($NoPassword -or $OnlyKey)
+  if ($NoKey -and $passwordOff) { throw '-NoKey and -NoPassword/-OnlyKey contradict each other (no key, but password off)' }
 
   # ------------------------------------------------------------- self-elevate --
   if (-not (Test-Admin)) {
@@ -156,10 +204,14 @@ try {
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$selfPath`"",
       '-Port', "$Port", '-UserName', "`"$UserName`"", '-PubKeyUrl', "`"$PubKeyUrl`"",
       '-PinnedFingerprint', "`"$PinnedFingerprint`"")
-    if ($PubKeyFile) { $argList += @('-PubKeyFile', "`"$PubKeyFile`"") }
-    if ($NoKey)      { $argList += '-NoKey' }
-    if ($OnlyKey)    { $argList += '-OnlyKey' }
-    if ($SkipPwsh)   { $argList += '-SkipPwsh' }
+    if ($PubKey)         { $argList += @('-PubKey', "`"$PubKey`"") }
+    if ($PubKeyFile)     { $argList += @('-PubKeyFile', "`"$PubKeyFile`"") }
+    if ($OpenSshMsiPath) { $argList += @('-OpenSshMsiPath', "`"$OpenSshMsiPath`"") }
+    if ($PwshMsiPath)    { $argList += @('-PwshMsiPath', "`"$PwshMsiPath`"") }
+    if ($NoKey)          { $argList += '-NoKey' }
+    if ($NoPassword)     { $argList += '-NoPassword' }
+    if ($OnlyKey)        { $argList += '-OnlyKey' }
+    if ($SkipPwsh)       { $argList += '-SkipPwsh' }
     $child = Start-Process -FilePath $exe -ArgumentList $argList -Verb RunAs -Wait -PassThru
     Log "elevated run finished with exit code $($child.ExitCode)"
     exit $child.ExitCode
@@ -208,8 +260,13 @@ try {
   $keyFingerprint = $null
   if (-not $NoKey) {
     Stage 'public key'
-    $raw = $null; $fromUrl = $false
-    if ($PubKeyFile) {
+    $raw = $null; $fromUrl = $false; $literal = $false
+    if ($PubKey) {
+      $raw = $PubKey; $literal = $true
+      Log 'key source: literal -PubKey'
+      $nonEmpty = @($raw.Trim() -split "`r?`n" | Where-Object { $_.Trim() })
+      if ($nonEmpty.Count -ne 1) { throw '-PubKey must contain exactly one public-key line' }
+    } elseif ($PubKeyFile) {
       if (-not (Test-Path -LiteralPath $PubKeyFile)) { throw "public key file missing: $PubKeyFile" }
       $raw = Get-Content -LiteralPath $PubKeyFile -Raw
       Log "key source: file $PubKeyFile"
@@ -224,16 +281,17 @@ try {
       $fromUrl = $true
     }
     if ($raw -is [byte[]]) { $raw = [Text.Encoding]::UTF8.GetString($raw) }
+    if ($literal -and $raw.Trim() -match "`n") { throw '-PubKey must contain exactly one public-key line' }
     $keyLine = (($raw.Trim() -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -First 1)
     if (-not $keyLine -or -not (Test-KeyLine $keyLine)) {
-      throw 'downloaded/local text is not a single public-key line - refusing to install it'
+      throw 'public key text is not a single valid public-key line - refusing to install it'
     }
     $keyLine        = Normalize-KeyLine $keyLine
     $keyFingerprint = Get-KeyFingerprint $keyLine
     Log "key fingerprint: SHA256:$keyFingerprint"
     if ($PinnedFingerprint -and $keyFingerprint -ne $PinnedFingerprint.TrimEnd('=')) {
       if ($fromUrl) { throw "fingerprint mismatch against the pin in this script - NOT installing (expected $PinnedFingerprint)" }
-      Log "WARNING fingerprint differs from the built-in pin (local -PubKeyFile mode, continuing)"
+      Log "WARNING fingerprint differs from the built-in pin (custom -PubKey/-PubKeyFile, continuing)"
     }
 
     $existing = @()
@@ -257,22 +315,33 @@ try {
 
   # --------------------------------------------------- parallel pwsh download -
   # Independent of the OpenSSH install below, so fetch it in the background now.
-  $pwshJob  = $null
-  $pwshMsi  = Join-Path $env:TEMP 'PowerShell-7.6.11-win-x64.msi'
-  $pwshNeed = (-not $SkipPwsh) -and (-not (Test-Path $PwshExe))
-  if ($pwshNeed) {
-    Stage 'PowerShell 7.6.11 MSI download (background, while OpenSSH installs)'
-    if (Test-Path $pwshMsi) { Remove-Item -LiteralPath $pwshMsi -Force -ErrorAction SilentlyContinue }
-    $pwshJob = Start-Job -ScriptBlock {
-      param($Url, $Out)
-      if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-        & curl.exe -s -L --fail --retry 3 -o $Out $Url
-        if ($LASTEXITCODE) { throw "curl.exe exited $LASTEXITCODE" }
-      } else {
-        try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
-        (New-Object Net.WebClient).DownloadFile($Url, $Out)
-      }
-    } -ArgumentList $PwshUrl, $pwshMsi
+  $pwshJob     = $null
+  $pwshMsi     = ''
+  $pwshInstall = $false
+  if (-not $SkipPwsh) {
+    if ($PwshMsiPath) {
+      if (-not (Test-Path -LiteralPath $PwshMsiPath)) { throw "PowerShell MSI missing: $PwshMsiPath" }
+      $pwshMsi = (Resolve-Path -LiteralPath $PwshMsiPath).Path
+      $pwshInstall = $true
+      Log "PowerShell MSI: local $pwshMsi"
+    } elseif (-not (Test-Path $PwshExe)) {
+      $pwshInstall = $true
+      $pwshLts = Get-LatestPwshLts
+      $pwshUrl = $pwshLts.Url
+      $pwshMsi = Join-Path $env:TEMP ("PowerShell-{0}-win-x64.msi" -f $pwshLts.Version)
+      Stage "PowerShell $($pwshLts.Version) LTS MSI download (background, while OpenSSH installs)"
+      if (Test-Path $pwshMsi) { Remove-Item -LiteralPath $pwshMsi -Force -ErrorAction SilentlyContinue }
+      $pwshJob = Start-Job -ScriptBlock {
+        param($Url, $Out)
+        if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+          & curl.exe -s -L --fail --retry 3 -o $Out $Url
+          if ($LASTEXITCODE) { throw "curl.exe exited $LASTEXITCODE" }
+        } else {
+          try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+          (New-Object Net.WebClient).DownloadFile($Url, $Out)
+        }
+      } -ArgumentList $pwshUrl, $pwshMsi
+    }
   }
 
   # ------------------------------------------------------------- OpenSSH ------
@@ -293,19 +362,32 @@ try {
         }
       } catch { Log "capability $cap not removed ($($_.Exception.Message)) - continuing" }
     }
-    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-      throw 'winget not found - install "App Installer" from the Microsoft Store, then re-run'
+    if ($OpenSshMsiPath) {
+      if (-not (Test-Path -LiteralPath $OpenSshMsiPath)) { throw "OpenSSH MSI missing: $OpenSshMsiPath" }
+      $sshMsi = (Resolve-Path -LiteralPath $OpenSshMsiPath).Path
+      Log "OpenSSH MSI: local $sshMsi (quiet install)"
+      if (Get-Command winget -ErrorAction SilentlyContinue) {
+        & winget uninstall --id Microsoft.OpenSSH.Preview -e --source winget --accept-source-agreements --disable-interactivity | Out-Null
+      }
+      $sshProc = Start-Process msiexec.exe -ArgumentList '/i', "`"$sshMsi`"", '/qn', '/norestart' -Wait -PassThru
+      if ($sshProc.ExitCode -ne 0 -and $sshProc.ExitCode -ne 3010) {
+        throw "OpenSSH MSI failed with exit code $($sshProc.ExitCode)"
+      }
+    } else {
+      if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+        throw 'winget not found - install "App Installer" from the Microsoft Store, pass -OpenSshMsiPath, or re-run'
+      }
+      # --source winget on purpose: a broken msstore source (certificate
+      # mismatch 0x8a15005e, seen in containers/sandboxes) fails the whole
+      # install even though the package itself is in the winget source
+      & winget uninstall --id Microsoft.OpenSSH.Preview -e --source winget --accept-source-agreements --disable-interactivity | Out-Null
+      Log 'winget install Microsoft.OpenSSH.Preview (source winget) ...'
+      & winget install --id Microsoft.OpenSSH.Preview -e --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity
+      if ($LASTEXITCODE) { throw "winget install failed with exit code $LASTEXITCODE (if code is 0x8a15005e/-1978335138 the winget source itself is unreachable - check DNS/proxy and re-run, or pass -OpenSshMsiPath)" }
     }
-    # --source winget on purpose: a broken msstore source (certificate
-    # mismatch 0x8a15005e, seen in containers/sandboxes) fails the whole
-    # install even though the package itself is in the winget source
-    & winget uninstall --id Microsoft.OpenSSH.Preview -e --source winget --accept-source-agreements --disable-interactivity | Out-Null
-    Log 'winget install Microsoft.OpenSSH.Preview (source winget) ...'
-    & winget install --id Microsoft.OpenSSH.Preview -e --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity
-    if ($LASTEXITCODE) { throw "winget install failed with exit code $LASTEXITCODE (if code is 0x8a15005e/-1978335138 the winget source itself is unreachable - check DNS/proxy and re-run)" }
     $env:Path = ([Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' +
                 [Environment]::GetEnvironmentVariable('Path', 'User'))
-    if (-not (Test-Path $SshdExe)) { throw "sshd.exe still missing at $SshdExe after winget install" }
+    if (-not (Test-Path $SshdExe)) { throw "sshd.exe still missing at $SshdExe after OpenSSH install" }
     $ver = (Invoke-Capture $SshdExe @('-V')).Trim()
     Log "installed: $ver"
     if ($ver -notmatch 'OpenSSH_for_Windows_10\.4') { Log 'WARNING sshd version is not 10.4 - ML-KEM may be missing' }
@@ -319,18 +401,19 @@ try {
 
   # ----------------------------------------------------------------- pwsh 7 ---
   $defaultShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-  if ($pwshJob) {
-    Stage 'PowerShell 7.6.11 MSI (join background download)'
-    $null = Wait-Job $pwshJob
-    $jobState = $pwshJob.State
-    $jobOut = Receive-Job $pwshJob -ErrorAction SilentlyContinue
-    Remove-Job $pwshJob -Force -ErrorAction SilentlyContinue
-    if ($jobState -eq 'Failed' -or -not (Test-Path $pwshMsi)) {
-      throw "PowerShell MSI download failed (state=$jobState $jobOut) - if GitHub is blocked, download the MSI elsewhere, verify its SHA256 and re-run"
+  if ($pwshInstall) {
+    if ($pwshJob) {
+      Stage 'PowerShell LTS MSI (join background download)'
+      $null = Wait-Job $pwshJob
+      $jobState = $pwshJob.State
+      $jobOut = Receive-Job $pwshJob -ErrorAction SilentlyContinue
+      Remove-Job $pwshJob -Force -ErrorAction SilentlyContinue
+      if ($jobState -eq 'Failed' -or -not (Test-Path $pwshMsi)) {
+        throw "PowerShell MSI download failed (state=$jobState $jobOut) - if GitHub is blocked, download the MSI elsewhere and pass -PwshMsiPath"
+      }
     }
-    $hash = (Get-FileHash -LiteralPath $pwshMsi -Algorithm SHA256).Hash
-    if ($hash -ne $PwshSha256) { throw "PowerShell MSI SHA256 mismatch (got $hash)" }
-    Log 'MSI SHA256 ok; installing (msiexec /qn)'
+    if (-not (Test-Path -LiteralPath $pwshMsi)) { throw "PowerShell MSI missing: $pwshMsi" }
+    Log "installing PowerShell MSI: $pwshMsi (msiexec /qn)"
     $msi = Start-Process msiexec.exe -ArgumentList '/i', "`"$pwshMsi`"", '/qn', '/norestart', 'ADD_PATH=1' -Wait -PassThru
     if ($msi.ExitCode -ne 0 -and $msi.ExitCode -ne 3010) { throw "msiexec failed with exit code $($msi.ExitCode)" }
   }
@@ -362,7 +445,7 @@ try {
   if (-not (Test-Path -LiteralPath $cfgPath)) {
     throw "no sshd_config at $cfgPath - the Preview MSI should have created it; reinstall Microsoft.OpenSSH.Preview"
   }
-  $passwordAuth = if ($OnlyKey) { 'no' } else { 'yes' }
+  $passwordAuth = if ($passwordOff) { 'no' } else { 'yes' }
   $oldLines = @(Get-Content -LiteralPath $cfgPath)
   $matchAt  = -1
   for ($i = 0; $i -lt $oldLines.Count; $i++) {
@@ -467,8 +550,8 @@ try {
   Write-Host '   expect: kex: algorithm: mlkem768x25519-sha256'
   if ($keyFingerprint) { Write-Host " key     : SHA256:$keyFingerprint ($akPath)" }
   else { Write-Host ' key     : none installed (-NoKey); later: scp ~/.ssh/id_ed25519.pub <user>@<ip>:.ssh/authorized_keys' }
-  if ($OnlyKey) { Write-Host ' password fallback: OFF (-OnlyKey)' }
-  else          { Write-Host ' password fallback: ON (recovery path - after a key login works, re-run with -OnlyKey to close it)' }
+  if ($passwordOff) { Write-Host ' password fallback: OFF (-NoPassword)' }
+  else              { Write-Host ' password fallback: ON (recovery path - after a key login works, re-run with -NoPassword to close it)' }
   Write-Host " log     : $LogFile"
   Write-Host '================================================================' -ForegroundColor Cyan
   Log 'DONE'

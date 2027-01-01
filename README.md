@@ -89,11 +89,13 @@ Two single-file PowerShell scripts for any Windows 10/11 box, no install and no 
   `OpenSSH-Win64.zip` on machines without a built-in `sshd.exe` (tiny11 and friends).
 - **`win-sshd-install.ps1`** - the permanent counterpart for a fresh box you cannot reach yet: one short
   `irm … | iex` line (self-elevating through UAC) installs `Microsoft.OpenSSH.Preview` 10.4 via
-  winget (post-quantum ML-KEM key exchange), PowerShell 7.6.11 as the SSH default shell, the
+  winget or a local MSI (`-OpenSshMsiPath`, post-quantum ML-KEM key exchange), the latest PowerShell 7 LTS
+  (or a local MSI via `-PwshMsiPath`) as the SSH default shell, the
   `sshd` service on Automatic and a Private-profile firewall rule. It downloads `win-sshd-install.pub`
   from this repo, verifies the fingerprint pinned in the script, and installs the key into the
-  logged-in user's `.ssh\authorized_keys` - nobody types or pastes a key. Password fallback stays
-  on as recovery; `-OnlyKey` closes it. Temp and permanent never run at the same time.
+  logged-in user's `.ssh\authorized_keys` - nobody types or pastes a key. A literal key can be passed
+  with `-PubKey "<key line>"`, `-PubKeyFile` takes a local file. Password fallback stays
+  on as recovery; `-NoPassword` closes it. Temp and permanent never run at the same time.
 
 > Measured on a clean Windows VM: `scp` of a 128 MiB file in **1.4 s (91 MB/s up, 102 MB/s down)**
 > versus 1-5 MB/s over the base64 channel. The timer closed the port, removed the rule and wiped the
@@ -235,11 +237,13 @@ chezmoi apply
   پوستهٔ پیش‌فرض). روی ویندوزهای بدون OpenSSH از باینری پرتابل `OpenSSH-Win64.zip` استفاده می‌کند.
 - **`win-sshd-install.ps1`** — نسخهٔ دائمی برای ویندوز تازه‌ای که هنوز هیچ دسترسی‌ای به آن نداری: یک خط
   کوتاه `irm … | iex` (با خودارتقایی از طریق UAC)، ‏`Microsoft.OpenSSH.Preview` نسخهٔ ۱۰٫۴ را با
-  winget نصب می‌کند (تبادل کلید Post-Quantum از نوع ML-KEM)، PowerShell ‏۷٫۶٫۱۱ را پوستهٔ پیش‌فرض
+  winget یا MSI محلی (`-OpenSshMsiPath`) نصب می‌کند (تبادل کلید Post-Quantum از نوع ML-KEM)، آخرین
+  نسخهٔ LTS پاورشل ۷ (یا MSI محلی با `-PwshMsiPath`) را پوستهٔ پیش‌فرض
   SSH می‌کند، سرویس `sshd` را روی Automatic و رول فایروال Private می‌سازد. فایل `win-sshd-install.pub` را
   از همین ریپو دانلود، با فینگرپرینت پین‌شده داخل اسکریپت راستی‌آزمایی و در `.ssh\authorized_keys`
-  کاربرِ لاگین‌شده نصب می‌کند — هیچ‌کس کلید تایپ یا پیست نمی‌کند. فالبک پسورد برای ریکاوری روشن
-  می‌ماند و با `-OnlyKey` بسته می‌شود. حالت موقت و دائمی هم‌زمان اجرا نمی‌شوند.
+  کاربرِ لاگین‌شده نصب می‌کند — هیچ‌کس کلید تایپ یا پیست نمی‌کند. کلید متنی مستقیم با
+  `-PubKey "<key line>"` و فایل محلی با `-PubKeyFile` هم پشتیبانی می‌شود. فالبک پسورد برای ریکاوری روشن
+  می‌ماند و با `-NoPassword` بسته می‌شود. حالت موقت و دائمی هم‌زمان اجرا نمی‌شوند.
 
 > در تست واقعی روی یک ویندوز تمیز: `scp` یک فایل ۱۲۸MiB در **۱٫۴ ثانیه (۹۱MB/s آپلود، ۱۰۲MB/s دانلود)**
 > در برابر ۱–۵ MB/s کانال base64. سرور بعد از تایمر خودش پورت را بست، رول را حذف کرد و کلید را پاک کرد.

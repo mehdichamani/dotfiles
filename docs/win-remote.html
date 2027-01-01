@@ -81,21 +81,28 @@ scp -P 2233 ./file &lt;user&gt;@&lt;ip&gt;:C:/Users/&lt;user&gt;/</pre></div>
     <details class="acc">
       <summary>Details — what it installs, verify, fallback</summary>
       <div class="inner">
-        <p>Installs OpenSSH Preview 10.4 via winget (post-quantum <code>mlkem768x25519-sha256</code>), PowerShell 7.6.11
-        as the SSH shell, the Automatic service and a Private firewall rule for port 22. The public key
-        (<code>win-sshd-install.pub</code>) is downloaded from this repo, verified against the fingerprint pinned in the
-        script, and installed into the logged-in user's <code>.ssh\authorized_keys</code>. Takes a few minutes — mostly downloads.</p>
+        <p>Installs OpenSSH Preview 10.4 via winget or a local MSI (post-quantum <code>mlkem768x25519-sha256</code>),
+        the latest PowerShell 7 LTS as the SSH shell, the Automatic service and a Private firewall rule for port 22.
+        The public key (<code>win-sshd-install.pub</code>) is downloaded from this repo, verified against the fingerprint
+        pinned in the script, and installed into the logged-in user's <code>.ssh\authorized_keys</code>.
+        Takes a few minutes — mostly downloads.</p>
         <div class="cmd"><div class="cmdhead"><span class="lbl">from Linux — verify</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>ssh &lt;user&gt;@&lt;ip&gt;    <span class="c"># key login, no password prompt</span>
 ssh -vv &lt;user&gt;@&lt;ip&gt; 2&gt;&amp;1 | grep <span class="s">'kex: algorithm'</span>   <span class="c"># expect mlkem768x25519-sha256</span></pre></div>
-        <div class="cmd"><div class="cmdhead"><span class="lbl">fallback — two stages, if the one-liner misbehaves</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre><span class="c"># stage 1, any PowerShell window: fetch the files</span>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">or from a downloaded file — default behaviour + flags</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre><span class="c"># stage 1, any PowerShell window: fetch the script</span>
 <span class="v">$d</span> = <span class="s">'C:\wa'</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force | Out-Null
 iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.ps1 -OutFile <span class="s">"$d\win-sshd-install.ps1"</span>
-iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.pub -OutFile <span class="s">"$d\win-sshd-install.pub"</span>
 Unblock-File <span class="s">"$d\win-sshd-install.ps1"</span>
-<span class="c"># stage 2, admin terminal:</span>
-powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">C:\wa\win-sshd-install.ps1</span> <span class="v">-PubKeyFile C:\wa\win-sshd-install.pub</span></pre></div>
-        <div class="note">The key in this repo is a <b>public</b> key — publishing it is safe, and the private key never leaves Linux.
-        Password fallback stays on as a recovery path; after a key login works, re-run with <code>-OnlyKey</code> to close it.
+<span class="c"># stage 2, admin terminal: same default behaviour (repo key, password fallback on)</span>
+powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">C:\wa\win-sshd-install.ps1</span>
+<span class="c"># with flags: local MSIs, your own key, password login off</span>
+powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">C:\wa\win-sshd-install.ps1</span> <span class="v">`
+  -OpenSshMsiPath C:\wa\OpenSSH-Win64-v10.4.0.0.msi `
+  -PwshMsiPath C:\wa\PowerShell-7.6.11-win-x64.msi `
+  -PubKey "ssh-ed25519 AAAA... you@host" -NoPassword</span></pre></div>
+        <div class="note">Flags: <code>-OpenSshMsiPath</code>, <code>-PwshMsiPath</code>, <code>-PubKey "&lt;key line&gt;"</code>
+        (literal key), <code>-PubKeyFile</code>, <code>-NoPassword</code> (or the old <code>-OnlyKey</code>), <code>-NoKey</code>,
+        <code>-Port</code>, <code>-UserName</code>, <code>-SkipPwsh</code>. The key in this repo is a <b>public</b> key — publishing it is safe, and the private key never leaves Linux.
+        Password fallback stays on as a recovery path; after a key login works, re-run with <code>-NoPassword</code> to close it.
         Removing the key file from GitHub does <b>not</b> revoke copies already installed on machines.
         Temporary and permanent modes never run at the same time on one box.
         Preview builds are officially non-production — the accepted trade for post-quantum key exchange.</div>
@@ -180,21 +187,27 @@ scp -P 2233 ./file &lt;user&gt;@&lt;ip&gt;:C:/Users/&lt;user&gt;/</pre></div>
     <details class="acc">
       <summary>جزئیات — چه چیزی نصب می‌شود، راستی‌آزمایی، فالبک</summary>
       <div class="inner">
-        <p>OpenSSH ‏Preview ‏۱۰٫۴ را با winget نصب می‌کند (تبادل کلید Post-Quantum ‏<code>mlkem768x25519-sha256</code>)،
-        پاورشل ۷٫۶٫۱۱ را شل SSH می‌کند، سرویس Automatic و رول فایروال Private برای پورت ۲۲ می‌سازد.
+        <p>OpenSSH ‏Preview ‏۱۰٫۴ را با winget یا MSI محلی نصب می‌کند (تبادل کلید Post-Quantum ‏<code>mlkem768x25519-sha256</code>)،
+        آخرین نسخهٔ LTS پاورشل ۷ را شل SSH می‌کند، سرویس Automatic و رول فایروال Private برای پورت ۲۲ می‌سازد.
         کلید عمومی (<code>win-sshd-install.pub</code>) از همین ریپو دانلود، با فینگرپرینت پین‌شده داخل اسکریپت راستی‌آزمایی
         و در <code>.ssh\authorized_keys</code> کاربرِ لاگین‌شده نصب می‌شود. چند دقیقه طول می‌کشد — بیشترش دانلود است.</p>
         <div class="cmd"><div class="cmdhead"><span class="lbl">از لینوکس — راستی‌آزمایی</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre>ssh &lt;user&gt;@&lt;ip&gt;    <span class="c"># ورود با کلید، بدون پرسیدن پسورد</span>
 ssh -vv &lt;user&gt;@&lt;ip&gt; 2&gt;&amp;1 | grep <span class="s">'kex: algorithm'</span>   <span class="c"># انتظار: mlkem768x25519-sha256</span></pre></div>
-        <div class="cmd"><div class="cmdhead"><span class="lbl">فالبک دومرحله‌ای — فقط اگر تک‌خطی جواب نداد</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre><span class="c"># مرحلهٔ ۱، هر پنجرهٔ PowerShell: گرفتن فایل‌ها</span>
+        <div class="cmd"><div class="cmdhead"><span class="lbl">یا از فایل دانلودشده — رفتار پیش‌فرض + فلگ‌ها</span><button class="copy" type="button"><span lang="en">copy</span><span lang="fa">کپی</span></button></div><pre><span class="c"># مرحلهٔ ۱، هر پنجرهٔ PowerShell: گرفتن فایل اسکریپت</span>
 <span class="v">$d</span> = <span class="s">'C:\wa'</span>; New-Item -ItemType Directory <span class="v">$d</span> -Force | Out-Null
 iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.ps1 -OutFile <span class="s">"$d\win-sshd-install.ps1"</span>
-iwr https://raw.githubusercontent.com/mehdichamani/dotfiles/refs/heads/main/dot_config/scripts/win-sshd-install.pub -OutFile <span class="s">"$d\win-sshd-install.pub"</span>
 Unblock-File <span class="s">"$d\win-sshd-install.ps1"</span>
-<span class="c"># مرحلهٔ ۲، ترمینال ادمین:</span>
-powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">C:\wa\win-sshd-install.ps1</span> <span class="v">-PubKeyFile C:\wa\win-sshd-install.pub</span></pre></div>
-        <div class="note">کلید داخل این ریپو یک کلید <b>عمومی</b> است — منتشرکردنش امن است و کلید خصوصی هیچ‌وقت از لینوکس خارج نمی‌شود.
-        فالبک پسورد به‌عنوان راه برگشت روشن می‌ماند؛ بعد از اینکه لاگین با کلید کار کرد، اسکریپت را با <code>-OnlyKey</code>
+<span class="c"># مرحلهٔ ۲، ترمینال ادمین: همان رفتار پیش‌فرض (کلید ریپو، فالبک پسورد روشن)</span>
+powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">C:\wa\win-sshd-install.ps1</span>
+<span class="c"># با فلگ‌ها: MSIهای محلی، کلید خودت، ورود با رمز خاموش</span>
+powershell -NoProfile -ExecutionPolicy Bypass -File <span class="s">C:\wa\win-sshd-install.ps1</span> <span class="v">`
+  -OpenSshMsiPath C:\wa\OpenSSH-Win64-v10.4.0.0.msi `
+  -PwshMsiPath C:\wa\PowerShell-7.6.11-win-x64.msi `
+  -PubKey "ssh-ed25519 AAAA... you@host" -NoPassword</span></pre></div>
+        <div class="note">فلگ‌ها: <code>-OpenSshMsiPath</code>، <code>-PwshMsiPath</code>، <code>-PubKey "&lt;key line&gt;"</code>
+        (کلید متنی مستقیم)، <code>-PubKeyFile</code>، <code>-NoPassword</code> (یا همان <code>-OnlyKey</code> قدیمی)، <code>-NoKey</code>،
+        <code>-Port</code>، <code>-UserName</code>، <code>-SkipPwsh</code>. کلید داخل این ریپو یک کلید <b>عمومی</b> است — منتشرکردنش امن است و کلید خصوصی هیچ‌وقت از لینوکس خارج نمی‌شود.
+        فالبک پسورد به‌عنوان راه برگشت روشن می‌ماند؛ بعد از اینکه لاگین با کلید کار کرد، اسکریپت را با <code>-NoPassword</code>
         دوباره اجرا کن تا بسته شود. حذف فایل کلید از گیت‌هاب، کپی‌هایی را که روی ماشین‌ها نصب شده‌اند revoke
         <b>نمی‌کند</b>. حالت موقت و دائمی روی یک ماشین هم‌زمان اجرا نمی‌شوند. بیلدهای Preview رسماً non-production هستند —
         مصالحهٔ پذیرفته‌شده برای تبادل کلید Post-Quantum.</div>
