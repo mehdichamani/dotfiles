@@ -71,7 +71,9 @@ if (-not (Test-Path $sshdExe)) {
     if ($BaseDir) {
         $sources += (Join-Path $BaseDir 'OpenSSH-Win64')
     }
-    # Docker macvlan containers expose /shared as SMB share "Data".
+    # Remmina RDP drive redirection exposes host folders as \\tsclient\<name>.
+    $sources += "\\tsclient\Programs\OpenSSH-Win64"
+    # Legacy Docker macvlan containers expose /shared as SMB share "Data".
     foreach ($shareIp in @('192.168.0.253', '192.168.0.254')) {
         if (Test-TcpPort $shareIp 445) {
             $sources += ("\\" + $shareIp + "\Data\Programs\OpenSSH-Win64")
@@ -164,8 +166,44 @@ if (-not (Test-Path $sshdExe)) {
         }
     }
     if (-not $installedKeys) {
-        # Docker shares /shared as \\<container>\Data: main exposes home as
-        # Data\Home, temp exposes WinAppsTemp-Shared as Data\Temp.
+        # Remmina RDP drive redirection: main exposes ~ as \\tsclient\Home,
+        # temp exposes ~/WinAppsTemp-Shared as \\tsclient\WinAppsTempShared.
+        foreach ($candidate in @(
+            "\\tsclient\WinAppsTempShared\authorized_keys",
+            "\\tsclient\Home\authorized_keys"
+        )) {
+            try {
+                if (Test-Path -LiteralPath $candidate) {
+                    Copy-Item -LiteralPath $candidate -Destination $adminKeys -Force
+                    Log ("Installed authorized_keys from " + $candidate)
+                    $installedKeys = $true
+                    break
+                }
+            } catch {
+                Log ("Could not read " + $candidate + ": " + $_.Exception.Message)
+            }
+        }
+    }
+    if (-not $installedKeys) {
+        try {
+            $pubFiles = Get-ChildItem -LiteralPath "\\tsclient\Home\.ssh" -Filter '*.pub' -File -ErrorAction Stop
+            $lines = @()
+            foreach ($f in $pubFiles) {
+                $line = (Get-Content -LiteralPath $f.FullName -ErrorAction SilentlyContinue | Select-Object -First 1)
+                if ($line) { $lines += $line.Trim() }
+            }
+            if ($lines.Count -gt 0) {
+                Set-Content -LiteralPath $adminKeys -Value $lines -Encoding ASCII
+                Log "Installed host SSH public key(s) from \\tsclient\Home\.ssh"
+                $installedKeys = $true
+            }
+        } catch {
+            Log ("Could not read host SSH keys via \\tsclient: " + $_.Exception.Message)
+        }
+    }
+    if (-not $installedKeys) {
+        # Legacy Docker shares /shared as \\<container>\Data: main exposes home
+        # as Data\Home, temp exposes WinAppsTemp-Shared as Data\Temp.
         foreach ($shareIp in @('192.168.0.253', '192.168.0.254')) {
             if (-not (Test-TcpPort $shareIp 445)) { continue }
             try {

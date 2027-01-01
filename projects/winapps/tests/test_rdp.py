@@ -40,11 +40,16 @@ class WriteProfileTests(unittest.TestCase):
     def test_profiles_are_private_and_updated(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp) / "remmina"
+            home = Path(tmp) / "home"
+            programs = Path(tmp) / "Programs"
+            home.mkdir()
+            programs.mkdir()
+            env = {"HOME": str(home), "WINAPPS_PROGRAMS_DIR": str(programs)}
             main = rdp.write_profile(
-                "main", "192.168.1.91", 3389, "unreal", profile_dir_path=directory
+                "main", "192.168.1.91", 3389, "unreal", env=env, profile_dir_path=directory
             )
             temp = rdp.write_profile(
-                "temp", "127.0.0.1", 3390, "other", profile_dir_path=directory
+                "temp", "127.0.0.1", 3390, "other", env=env, profile_dir_path=directory
             )
             self.assertEqual(main.name, "winapps-main.remmina")
             self.assertEqual(temp.name, "winapps-temp.remmina")
@@ -60,10 +65,47 @@ class WriteProfileTests(unittest.TestCase):
 
             # Rewriting the same VM replaces the old host (e.g. new temp VM IP).
             rdp.write_profile(
-                "temp", "192.168.1.55", 3389, "other", profile_dir_path=directory
+                "temp", "192.168.1.55", 3389, "other", env=env,
+                profile_dir_path=directory,
             )
             self.assertIn("server=192.168.1.55\n", temp.read_text())
             self.assertNotIn("127.0.0.1:3390", temp.read_text())
+
+    def test_drive_redirection_skips_missing_folders(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "remmina"
+            home = Path(tmp) / "home"
+            home.mkdir()
+            missing_programs = Path(tmp) / "missing-programs"
+            env = {"HOME": str(home), "WINAPPS_PROGRAMS_DIR": str(missing_programs)}
+            main = rdp.write_profile(
+                "main", "192.168.1.91", 3389, "unreal", env=env,
+                profile_dir_path=directory,
+            )
+            text = main.read_text()
+            self.assertIn(f"drive=Home,{home.resolve()}\n", text)
+            self.assertNotIn("Programs,", text)
+
+            # The temp shared folder is created locally; an unavailable
+            # external Programs folder is skipped without breaking the launch.
+            temp = rdp.write_profile(
+                "temp", "127.0.0.1", 3390, "other", env=env,
+                profile_dir_path=directory,
+            )
+            temp_shared = home / "WinAppsTemp-Shared"
+            self.assertTrue(temp_shared.is_dir())
+            self.assertIn(
+                f"drive=WinAppsTempShared,{temp_shared.resolve()}\n",
+                temp.read_text(),
+            )
+            self.assertNotIn("Programs,", temp.read_text())
+
+    def test_render_replaces_drive_placeholder(self):
+        text = rdp.render_profile(
+            "WinApps", "192.168.1.91", "unreal", drive="Home,/home/unreal;Programs,/mnt/p"
+        )
+        self.assertIn("drive=Home,/home/unreal;Programs,/mnt/p\n", text)
+        self.assertNotIn("{{", text)
 
 
 class RemminaPrefTests(unittest.TestCase):
@@ -121,8 +163,12 @@ class ClientSelectionTests(unittest.TestCase):
 
 class FocusExistingTests(unittest.TestCase):
     def write_profile(self, directory, which="main", host="192.168.1.91", port=3389):
+        home = Path(directory).parent / "home"
+        home.mkdir(exist_ok=True)
         return rdp.write_profile(
-            which, host, port, "unreal", profile_dir_path=directory
+            which, host, port, "unreal",
+            env={"HOME": str(home)},
+            profile_dir_path=directory,
         )
 
     def write_proc(self, root, pid, lines, inodes):
@@ -318,6 +364,46 @@ class FocusExistingTests(unittest.TestCase):
         with mock.patch.object(rdp.wb, "load_env", return_value={}), \
              mock.patch.object(rdp, "focus_existing_session", return_value=False):
             self.assertEqual(rdp.main(["--which", "main", "--focus-existing"]), 1)
+
+
+class SharedDriveTests(unittest.TestCase):
+    def test_existing_folders_are_selected_per_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            programs = Path(tmp) / "Programs"
+            home.mkdir()
+            programs.mkdir()
+            env = {"HOME": str(home), "WINAPPS_PROGRAMS_DIR": str(programs)}
+            self.assertEqual(
+                rdp.remmina_drive_value("main", env),
+                f"Home,{home.resolve()};Programs,{programs.resolve()}",
+            )
+            temp_shared = home / "WinAppsTemp-Shared"
+            temp_shared.mkdir()
+            self.assertEqual(
+                rdp.remmina_drive_value("temp", env),
+                f"WinAppsTempShared,{temp_shared.resolve()};Programs,{programs.resolve()}",
+            )
+
+    def test_freerdp_gets_drive_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            env = {"HOME": str(home), "WINAPPS_PROGRAMS_DIR": str(Path(tmp) / "missing")}
+            proc = mock.Mock(pid=123)
+            with mock.patch.object(
+                rdp.shutil, "which",
+                side_effect=lambda name: "/usr/bin/xfreerdp3" if name == "xfreerdp3" else None,
+            ), mock.patch.object(rdp.wb, "run", return_value=(0, "", "")), \
+                 mock.patch.object(rdp.subprocess, "Popen", return_value=proc) as popen:
+                rc, pid = rdp.launch_freerdp(
+                    "main", "192.168.1.91", 3389, "unreal", "pw",
+                    Path(tmp) / "xfreerdp.log", env=env,
+                )
+            self.assertEqual((rc, pid), (0, 123))
+            args = popen.call_args[0][0]
+            self.assertIn(f"/drive:Home,{home.resolve()}", args)
+            self.assertFalse(any(arg.startswith("/drive:Programs,") for arg in args))
 
 
 class PasswordStorageTests(unittest.TestCase):

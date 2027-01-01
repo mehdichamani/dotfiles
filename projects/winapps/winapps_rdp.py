@@ -41,6 +41,59 @@ PROFILE_INFO = {
 }
 
 
+def temp_shared_dir(env=None) -> Path:
+    environment = wb.load_env() if env is None else env
+    home = Path(environment.get("HOME") or Path.home()).expanduser()
+    override = (environment.get("WINAPPS_TEMP_SHARED_DIR") or "").strip()
+    return Path(override).expanduser() if override else home / "WinAppsTemp-Shared"
+
+
+def ensure_shared_dirs(which: str, env=None):
+    """Create WinAppsTemp-Shared for the disposable VM; never create external paths."""
+    if which != "temp":
+        return
+    environment = wb.load_env() if env is None else env
+    try:
+        temp_shared_dir(environment).mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+
+
+def shared_drives(which: str, env=None):
+    """Host folders redirected into the RDP session as \\\\tsclient\\<name>.
+
+    Both Docker and Proxmox use the same client-side RDP drive redirection, so
+    the guest needs no compose bind mount or VM mount. Missing folders (for
+    example an unplugged external disk) are skipped instead of failing startup.
+    """
+    if which not in PROFILE_INFO:
+        raise ValueError(f"unknown WinApps RDP profile: {which}")
+    environment = wb.load_env() if env is None else env
+    home = Path(environment.get("HOME") or Path.home()).expanduser()
+    programs = (environment.get("WINAPPS_PROGRAMS_DIR") or "").strip()
+    if which == "main":
+        entries = [("Home", home), ("Programs", programs)]
+    else:
+        entries = [("WinAppsTempShared", temp_shared_dir(environment)), ("Programs", programs)]
+    drives = []
+    for name, value in entries:
+        if not value:
+            continue
+        path = Path(value).expanduser()
+        if not path.is_dir():
+            continue
+        try:
+            path = path.resolve()
+        except OSError:
+            pass
+        drives.append((name, str(path)))
+    return drives
+
+
+def remmina_drive_value(which: str, env=None) -> str:
+    return ";".join(f"{name},{path}" for name, path in shared_drives(which, env))
+
+
 def state_dir() -> Path:
     base = os.environ.get("XDG_STATE_HOME")
     if base:
@@ -112,12 +165,19 @@ def read_profile_server(which: str, env=None, profile_dir_path=None) -> tuple[st
     return None
 
 
-def render_profile(name: str, server: str, username: str, template_path: Path = TEMPLATE_PATH) -> str:
+def render_profile(
+    name: str,
+    server: str,
+    username: str,
+    template_path: Path = TEMPLATE_PATH,
+    drive: str = "",
+) -> str:
     template = Path(template_path).read_text(encoding="utf-8")
     replacements = {
         "{{name}}": str(name),
         "{{server}}": str(server),
         "{{username}}": str(username),
+        "{{drive}}": str(drive),
     }
     for placeholder, value in replacements.items():
         template = template.replace(placeholder, value)
@@ -131,15 +191,22 @@ def render_profile(name: str, server: str, username: str, template_path: Path = 
 def write_profile(which: str, host: str, port: int, username: str, env=None, profile_dir_path=None) -> Path:
     if which not in PROFILE_INFO:
         raise ValueError(f"unknown WinApps RDP profile: {which}")
+    environment = wb.load_env() if env is None else env
     stem, display_name, _, _ = PROFILE_INFO[which]
-    directory = Path(profile_dir_path).expanduser() if profile_dir_path else profile_dir(env)
+    ensure_shared_dirs(which, environment)
+    directory = Path(profile_dir_path).expanduser() if profile_dir_path else profile_dir(environment)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
         os.chmod(directory, 0o700)
     except OSError:
         pass
     path = (directory / f"{stem}.remmina").resolve()
-    content = render_profile(display_name, format_server(host, port), username)
+    content = render_profile(
+        display_name,
+        format_server(host, port),
+        username,
+        drive=remmina_drive_value(which, environment),
+    )
     fd, tmp_name = tempfile.mkstemp(prefix=f".{stem}.", suffix=".tmp", dir=directory)
     try:
         os.fchmod(fd, 0o600)
@@ -497,6 +564,10 @@ def launch_remmina(profile_path: Path, log_path: Path):
     if not remmina:
         return 1, None
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    # Avoid a long Kerberos KDC lookup when the host has an unrelated
+    # /etc/krb5.conf realm; NLA falls back to NTLM for local Windows VMs.
+    env = os.environ.copy()
+    env.setdefault("KRB5_CONFIG", "/dev/null")
     with open(log_path, "ab") as log:
         proc = subprocess.Popen(
             [remmina, "-c", str(profile_path)],
@@ -504,16 +575,27 @@ def launch_remmina(profile_path: Path, log_path: Path):
             stdout=log,
             stderr=log,
             start_new_session=True,
+            env=env,
         )
     return 0, proc.pid
 
 
-def launch_freerdp(which: str, host: str, port: int, username: str, password: str, log_path: Path):
+def launch_freerdp(
+    which: str,
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+    log_path: Path,
+    env=None,
+):
     rdp_bin = shutil.which("xfreerdp3") or shutil.which("xfreerdp")
     if not rdp_bin:
         return 1, None
     if which not in PROFILE_INFO:
         raise ValueError(f"unknown WinApps RDP profile: {which}")
+    environment = wb.load_env() if env is None else env
+    ensure_shared_dirs(which, environment)
     args = [
         rdp_bin,
         f"/v:{format_server(host, port)}",
@@ -525,6 +607,8 @@ def launch_freerdp(which: str, host: str, port: int, username: str, password: st
         "/microphone",
         "+clipboard",
     ]
+    for name, path in shared_drives(which, environment):
+        args.append(f"/drive:{name},{path}")
     log_path.parent.mkdir(parents=True, exist_ok=True)
     rc, help_out, help_err = wb.run([rdp_bin, "/help"], timeout=8)
     supports_stdin = "from-stdin" in (help_out + help_err)
@@ -608,7 +692,9 @@ def launch_rdp(
 
     _, _, _, freerdp_log = PROFILE_INFO[which]
     info(f"Connecting to {target_label} at {server} via FreeRDP...")
-    rc, _pid = launch_freerdp(which, host, port, username, password, state_dir() / freerdp_log)
+    rc, _pid = launch_freerdp(
+        which, host, port, username, password, state_dir() / freerdp_log, env=environment
+    )
     if rc != 0:
         error("Failed to start FreeRDP (xfreerdp3/xfreerdp).")
     return rc

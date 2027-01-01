@@ -22,7 +22,6 @@ services:
       RAM_SIZE: "6G"
       CPU_CORES: "4"
       DISK_SIZE: "64G"
-      HOME: "${HOME}"
       # Attach the QEMU guest NIC to the container's macvlan interface so
       # Windows leases a real LAN address directly from the router.
       DHCP: "Y"
@@ -42,7 +41,5 @@ services:
     restart: "no"
     volumes:
       - data:/storage
-      - ${HOME}/WinAppsTemp-Shared:/shared/Temp
-      - ${WINAPPS_PROGRAMS_DIR}:/shared/Programs:ro
       - ./oem:/oem
       - ${WINAPPS_TEMP_ISO_PATH}:/custom.iso:ro

@@ -92,7 +92,7 @@
 - خود ویندوز با `DHCP=Y` و MAC ثابت (`02:AA:BB:CC:DD:01` اصلی / `02:AA:BB:CC:DD:02` موقت) آدرس واقعی `192.168.0.x` را از روتر می‌گیرد و مثل یک دستگاه مستقل روی LAN دیده می‌شود: ping، SSH روی ۲۲، RDP روی ۳۳۸۹ و هر پورت دیگری در هر دو جهت بین هاست و مهمان کار می‌کند.
 - `winapps_backend.py` آدرس مهمان را با MAC از جدول neighbor کرنل (`ip neigh`) پیدا می‌کند و در صورت نبودِ ورودی، هر ۸ ثانیه (throttle سراسری) یک ping sweep کوتاه روی سابنت انجام می‌دهد؛ نتیجه در `~/.local/state/winapps/local-state.json` کش می‌شود. اگر خواستید IP ثابت بدهید، `WINAPPS_MAIN_GUEST_IP`/`WINAPPS_TEMP_GUEST_IP` را در `.env` تنظیم کنید.
 - اگر روی هاست خودتان هم macvlan shim دارید (مثل `mac0` روی `eno1` با IP `192.168.0.100`)، لایهٔ فیزیکی باید بدون IP باشد و مسیر پیش‌فرض از macvlan shim بیاید؛ فایروال هاست (`ufw`) هم باید ترافیک `192.168.0.0/24` را مجاز کند (در این ماشین قانون `winapps-lan-all` اضافه شده است).
-- در ویندوز مهمان `oem/setup-windows.ps1.txt` هنگام نصب اولیه پروفایل شبکه را Private می‌کند، قانون ورودی کامل از `LocalSubnet`، ICMPv4 و پورت ۲۲/RDP را باز می‌کند و در صورت وجود `OpenSSH-Win64` روی `\\<container-ip>\Data\Programs` (یا در `oem`/رسانهٔ پاسخ Proxmox) سرور OpenSSH را با مالکیت درست کلیدها (`BUILTIN\Administrators`) راه می‌اندازد. کلید عمومی هاست از `\\<container-ip>\Data\Home\.ssh\*.pub` (کانتینر اصلی) یا `oem/authorized_keys` خوانده می‌شود.
+- در ویندوز مهمان `oem/setup-windows.ps1.txt` هنگام نصب اولیه پروفایل شبکه را Private می‌کند، قانون ورودی کامل از `LocalSubnet`، ICMPv4 و پورت ۲۲/RDP را باز می‌کند و در صورت وجود `OpenSSH-Win64` روی `\\tsclient\Programs` (اشتراک RDP رمینا؛ یا در `oem`/رسانهٔ پاسخ Proxmox) سرور OpenSSH را با مالکیت درست کلیدها (`BUILTIN\Administrators`) راه می‌اندازد. کلید عمومی هاست از `\\tsclient\Home\.ssh\*.pub` (ماشین اصلی)، `\\tsclient\WinAppsTempShared\authorized_keys` (ماشین موقت) یا `oem/authorized_keys` خوانده می‌شود.
 - `rdp`/`temp-rdp` به‌جای لوپ‌بک به IP واقعی مهمان روی پورت ۳۳۸۹ وصل می‌شوند؛ بعد از هر ری‌استارت یا restore از Golden، IP ممکن است از DHCP عوض شود و discovery خودکار آن را پیدا می‌کند.
 
 ### ۴. نصب آیکون‌ها و به‌روزرسانی منوی برنامه‌ها
@@ -111,7 +111,11 @@
 > باشد، برای هر VM یک پروفایل از قالب `remmina/winapps.remmina.template` در
 > `~/.local/state/winapps/remmina/` می‌سازد (`winapps-main.remmina` / `winapps-temp.remmina`) که
 > IP/پورت و یوزر فعلی بک‌اند داخل آن پر می‌شود؛ پروفایل با `quality=9`، `viewmode=4` (تمام‌صفحه)
-> و `keyboard_grab=1` ساخته می‌شود. رمز در GNOME Keyring نگه داشته می‌شود و از طریق stdin به لانچر
+> و `keyboard_grab=1` ساخته می‌شود. پوشه‌های میزبان با **drive redirection** رمینا در
+> جلسهٔ RDP به‌صورت `\\tsclient\<name>` دیده می‌شوند: ماشین اصلی `\\tsclient\Home` و
+> `\\tsclient\Programs`؛ ماشین موقت `\\tsclient\WinAppsTempShared` (پوشهٔ `~/WinAppsTemp-Shared`)
+> و `\\tsclient\Programs`. مسیرهای موجود نبودن (مثلاً وصل‌نبودن هارد اکسترنال) فقط از لیست
+> `drive=` حذف می‌شوند و شروع VM/کانتینر را متوقف نمی‌کنند. رمز در GNOME Keyring نگه داشته می‌شود و از طریق stdin به لانچر
 > یا FreeRDP پاس داده می‌شود، پس در خروجی `ps` دیده نمی‌شود. اگر Remmina نبود، همان FreeRDP
 > (`xfreerdp3`/`xfreerdp`) به‌عنوان fallback استفاده می‌شود. با `WINAPPS_RDP_CLIENT=auto|remmina|freerdp`
 > در `.env` (ماشین‌محور) می‌توان کلاینت را انتخاب کرد.
@@ -138,7 +142,7 @@
 - **حالت exclusive:** `temp-up` وقتی ماشین اصلی روشن/paused است اجرا نمی‌شود و برعکس `up` هم وقتی ماشین موقت روشن است رد می‌شود؛ هر دو ماشین همزمان کار نمی‌کنند.
 - **چرخه‌ی عمر:** `temp-up` همیشه اول دیسک قبلی را با `down -v` پاک می‌کند؛ بعد اگر Golden معتبر باشد کل storage آن را با reflink برمی‌گرداند (چند ثانیه، بدون نصب از ISO)، وگرنه — یا با پرچم `--from-iso` — از ISO موقت fresh نصب می‌کند (حدود ۶ دقیقه). `temp-snapshot` دیسک جاری را (بعد از خاموشی تمیز، بدون wipe) به‌عنوان Golden ذخیره می‌کند. `temp-down` ماشین را متوقف و دیسک جلسه را کامل پاک می‌کند (به Golden دست نمی‌زند)؛ `temp-reset` همان `temp-up` است. `docker restart` دستی وسط جلسه دیسک را پاک نمی‌کند (برای ریبوت مهمان حین نصب لازم است)؛ مسیر رسمی fresh شدن فقط `temp-up`/`temp-reset` است.
 - **تصویر Golden:** در `~/.local/state/winapps/temp-golden/` (خارج ریپو، فقط‌خواندنی) نگه داشته می‌شود: کل storage والیوم موقت (`data.img` خام + فایل‌های حالت dockur مثل `windows.ver`/`.mac`/`.vars`) به‌همراه `meta.json` (تاریخ capture، نام ISO، ایمیج dockur، sha256 دیسک و حالت کپی). چون Btrfs کلون reflink روی اکستنت‌های NOCOW را (چه مبدأ چه مقصد) رد می‌کند، capture از دیسک NOCOW معمولاً کپی ساده است (~۹۰ ثانیه، عملی نادر) و restore روی والیوم CoW با reflink تقریباً آنی انجام می‌شود (+ بوت ~۲۰ ثانیه تا RDP، در برابر ~۶ دقیقه نصب از ISO). مسیر را می‌توان با `WINAPPS_TEMP_GOLDEN_DIR` (محیط یا `.env`) تغییر داد. روی ماشین جدید Golden وجود ندارد و `temp-up` مثل قبل از ISO نصب می‌کند تا بعد از یک نصب تمیز با `temp-snapshot` اولین Golden گرفته شود. کهنگی Golden را با بازسازی دوره‌ای از ISO یا capture تازه بعد از آپدیت داخل یک جلسه مدیریت کنید.
-- **اشتراک ایزوله:** برخلاف ماشین اصلی، `$HOME` مانت نمی‌شود؛ فقط `Programs` فقط‌خواندنی و پوشه‌ی اختصاصی `~/WinAppsTemp-Shared` به‌صورت `rw` در دسترس است. محتوای همین پوشه تنها چیزی است که بعد از wipe می‌ماند.
+- **اشتراک ایزوله:** برخلاف ماشین اصلی، `$HOME` به اشتراک گذاشته نمی‌شود؛ فقط `Programs` و پوشه‌ی اختصاصی `~/WinAppsTemp-Shared` از طریق drive redirection رمینا در جلسهٔ RDP به‌صورت `\\tsclient\Programs` و `\\tsclient\WinAppsTempShared` در دسترس‌اند. محتوای `~/WinAppsTemp-Shared` تنها چیزی است که بعد از wipe می‌ماند. (مانت‌های قدیمی `/shared/...` در Compose حذف شده‌اند.)
 - دیمن idle فقط ماشین اصلی را مدیریت می‌کند؛ ماشین موقت auto-pause ندارد و باید دستی `temp-down` شود.
 
 ```fish
@@ -192,7 +196,7 @@ PVE_TEMPLATE_IDS=9000,9001    # زوج شناسه چرخشی برای تمپلی
 - سخت‌افزار: ۳ هسته، ۵۱۲۰ مگابایت رم (balloon 2048)، دیسک ۶۴ گیگ روی `local-lvm` (thin)، `q35`، OVMF با Secure Boot و TPM 2.0، `cpu: host`، `vga: std`.
 - شبکه: `net0` از نوع `e1000` روی `vmbr0` (LAN) و `net1` از نوع `e1000` با `tag=400` (VLAN دوربین‌ها/iVMS). هر دو DHCP می‌گیرند و متریک LAN پایین‌تر است.
 - مهمان: Windows 11 (Tiny11 25H2) با نصب خودکار از ISO؛ QEMU Guest Agent، درایورهای VirtIO، OpenSSH Server و دسترسی RDP فعال. IP با Guest Agent (`qm guest cmd ... network-get-interfaces`) پیدا می‌شود و در نبود آن از ARP/nmap روی خود Proxmox استفاده می‌شود.
-- هارد اکسترنال ۲ ترابایتی (`UromShisheSachi`) با USB Passthrough فقط به VM دائمی 110 وصل است و در ویندوز روی درایو `Y:` دیده می‌شود؛ VM موقت و تمپلیت دسترسی ندارند. انتقال فایل بین VM و سیستم محلی با LocalSend انجام می‌شود (جزئیات در `proxmox/README.md`).
+- هارد اکسترنال ۲ ترابایتی (`UromShisheSachi`) با USB Passthrough فقط به VM دائمی 110 وصل است و در ویندوز روی درایو `Y:` دیده می‌شود؛ VM موقت و تمپلیت دسترسی ندارند. علاوه بر آن، هر دو VM در جلسهٔ RDP از طریق drive redirection رمینا به پوشه‌های میزبان دسترسی دارند: VM دائمی `\\tsclient\Home` و `\\tsclient\Programs`، و VM موقت `\\tsclient\WinAppsTempShared` و `\\tsclient\Programs` (جزئیات در `proxmox/README.md`).
 - خاموشی تمیز با اجرای `shutdown /s /t 0 /f` از طریق Guest Agent (معمولاً حدود ۱۰ ثانیه) و در صورت نبود Agent با ACPI + `forceStop` انجام می‌شود.
 - حالت exclusive مثل قبل: VM دائمی و موقت هیچ‌وقت هم‌زمان روشن نیستند.
 

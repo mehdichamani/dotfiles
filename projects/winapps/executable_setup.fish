@@ -19,7 +19,6 @@ set SYSTEMD_UNIT "$HOME/.config/systemd/user/winapps-idle.service"
 set TEMP_SECRETS_FILE "$SCRIPT_DIR/temp.env"
 set TEMP_COMPOSE_FILE "$SCRIPT_DIR/compose.temp.yml"
 set TEMP_CONTAINER "WinAppsTemp"
-set TEMP_SHARED_DIR "$HOME/WinAppsTemp-Shared"
 # Golden image of the disposable VM (whole storage volume), captured by
 # temp-snapshot and restored by temp-up. Machine-local data, never in git;
 # override with WINAPPS_TEMP_GOLDEN_DIR in the environment or .env.
@@ -104,10 +103,10 @@ end
 
 function ensure_local_env
     load_local_env
-    if test -n "$ISO_PATH" -a -f "$ISO_PATH" -a -n "$TEMP_ISO_PATH" -a -f "$TEMP_ISO_PATH" -a -n "$PROGRAMS_DIR" -a -d "$PROGRAMS_DIR"
+    if test -n "$ISO_PATH" -a -n "$TEMP_ISO_PATH" -a -n "$PROGRAMS_DIR"
         return 0
     end
-    _log_error "Docker configuration in $ENV_FILE is incomplete or its paths no longer exist. Run './setup.fish init' first."
+    _log_error "Docker configuration in $ENV_FILE is incomplete. Run './setup.fish init' first."
     return 1
 end
 
@@ -383,7 +382,8 @@ function check_environment
         set has_error 1
     end
 
-    # 6. Check ISO file and programs directory paths
+    # 6. Check ISO file and programs directory paths (external disk; optional
+    # at runtime so an unplugged HDD does not block starting an installed VM)
     echo ""
     echo (set_color yellow)"[6/7] Checking ISO file and programs directory paths:"(set_color normal)
     if test -n "$ISO_PATH" -a -f "$ISO_PATH"
@@ -391,8 +391,7 @@ function check_environment
         test -z "$iso_size"; and set iso_size "present"
         echo "  ✔ ISO file: "(set_color green)"found ($iso_size) -> $ISO_PATH"(set_color normal)
     else
-        echo "  ✘ ISO file: "(set_color red)"not found at path $ISO_PATH!"(set_color normal)
-        set has_error 1
+        echo "  ⚠ ISO file: "(set_color yellow)"not found at path $ISO_PATH (only needed for a fresh install)"(set_color normal)
     end
 
     if test -n "$TEMP_ISO_PATH" -a -f "$TEMP_ISO_PATH"
@@ -400,14 +399,13 @@ function check_environment
         test -z "$temp_iso_size"; and set temp_iso_size "present"
         echo "  ✔ Temp ISO file: "(set_color green)"found ($temp_iso_size) -> $TEMP_ISO_PATH"(set_color normal)
     else
-        echo "  ⚠ Temp ISO is not configured/found (only needed for temp-* commands; run ./setup.fish init)"
+        echo "  ⚠ Temp ISO is not configured/found (only needed for temp-* ISO installs; run ./setup.fish init)"
     end
 
     if test -n "$PROGRAMS_DIR" -a -d "$PROGRAMS_DIR"
         echo "  ✔ Programs directory: "(set_color green)"found -> $PROGRAMS_DIR"(set_color normal)
     else
-        echo "  ✘ Programs directory: "(set_color red)"not found at path $PROGRAMS_DIR!"(set_color normal)
-        set has_error 1
+        echo "  ⚠ Programs directory: "(set_color yellow)"not found at path $PROGRAMS_DIR (RDP share skipped until the disk is connected)"(set_color normal)
     end
 
     # 7. Check secrets
@@ -577,16 +575,7 @@ function temp_up
     if not ensure_lan_network
         return 1
     end
-    if not test -f "$TEMP_ISO_PATH"
-        _log_error "Temp ISO file not found: $TEMP_ISO_PATH (run: ./setup.fish init)"
-        return 1
-    end
-    if not test -d "$PROGRAMS_DIR"
-        _log_error "Programs directory not found: $PROGRAMS_DIR (run: ./setup.fish init)"
-        return 1
-    end
     ensure_offline_image
-    mkdir -p "$TEMP_SHARED_DIR"
 
     set -l from_iso false
     for a in $argv
@@ -602,6 +591,11 @@ function temp_up
         set use_golden true
     else
         _log_warn "No valid golden image at $gdir/storage — installing fresh from ISO (~6 min). Capture one after a clean install with: ./setup.fish temp-snapshot"
+    end
+
+    if test "$use_golden" = "false"; and not test -f "$TEMP_ISO_PATH"
+        _log_error "Temp ISO file not found: $TEMP_ISO_PATH (only needed for a fresh temp install; connect the external disk or restore a golden image)"
+        return 1
     end
 
     if test (_container_status $TEMP_CONTAINER) = "paused"

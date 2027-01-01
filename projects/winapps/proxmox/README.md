@@ -143,4 +143,4 @@ qm set 110 -usb0 host=1058:2627,usb3=1
 - در ویندوز، پارتیشن NTFS با لیبل `UromShisheSachi` روی درایو ثابت **`Y:`** مانت است. پارتیشن کوچک `VTOYEFI` حرف درایو ندارد تا اشتباهی تغییر نکند.
 - هارد روی هاست Proxmox مانت نمی‌شود؛ چون VMها exclusive هستند، هنگام روشن‌بودن VM 110 فقط خود ویندوز به دیسک دسترسی دارد.
 - اگر VM 110 بعداً از تمپلیت بازسازی شد، دستور `qm set 110 -usb0 host=1058:2627,usb3=1` را دوباره اجرا کنید.
-- انتقال فایل بین VM و سیستم محلی Omarchy با **LocalSend** انجام می‌شود؛ نیازی به اشتراک Samba یا مانت‌کردن `$HOME` روی VM نیست.
+- انتقال فایل بین VM و سیستم محلی Omarchy از طریق **drive redirection رمینا** در جلسهٔ RDP انجام می‌شود: `\\tsclient\Home` و `\\tsclient\Programs` در VM دائمی، و `\\tsclient\WinAppsTempShared` و `\\tsclient\Programs` در VM موقت. **LocalSend** هم به‌عنوان روش جایگزین در دسترس است؛ نیازی به اشتراک Samba یا مانت‌کردن `$HOME` روی VM نیست.
