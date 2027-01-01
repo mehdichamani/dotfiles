@@ -104,10 +104,11 @@ def _decode_proc_ip(hex_addr: str, ipv6: bool = False) -> str:
 
 
 def count_established_sessions_to_hosts(hosts, paths=None, ports=None):
-    """Count established sockets to remote VM addresses (Proxmox backend).
+    """Count established sockets to remote VM addresses.
 
-    When the VM runs on a remote Proxmox host, the local socket is an outgoing
-    connection with an ephemeral local port and the VM IP as remote address.
+    Covers Proxmox VMs and local macvlan containers/guests: the local socket
+    is an outgoing connection with an ephemeral local port and the VM IP as
+    the remote address.
     """
     hosts = {str(h) for h in (hosts or []) if h}
     if not hosts:
@@ -701,7 +702,15 @@ class WinAppsDaemon:
             status = self.container_status
             if status == "running":
                 if self.backend_name == "local":
+                    # Keep legacy loopback docker-proxy detection as a fallback
+                    # and add direct macvlan guest/container IP connections.
                     self.sessions = count_established_sessions()
+                    try:
+                        hosts = self.backend.session_ips()
+                        if hosts:
+                            self.sessions += count_established_sessions_to_hosts(hosts)
+                    except Exception:
+                        pass
                 else:
                     try:
                         self.sessions = count_established_sessions_to_hosts(

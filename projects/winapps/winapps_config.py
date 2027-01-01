@@ -9,6 +9,7 @@ backend-specific prompts.
 
 import ipaddress
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -156,6 +157,84 @@ def _is_optional_ipv4(value):
     return value == "" or _is_ipv4(value)
 
 
+def _is_ipv4_network(value):
+    try:
+        net = ipaddress.IPv4Network(value, strict=False)
+    except (ipaddress.AddressValueError, ipaddress.NetmaskValueError, ValueError):
+        return False
+    return net.prefixlen <= 30
+
+
+def _is_ipv4_in_network(value, network):
+    if not _is_ipv4(value):
+        return False
+    return ipaddress.IPv4Address(value) in network
+
+
+def _is_lan_range(value, network):
+    if not _is_ipv4_network(value):
+        return False
+    net = ipaddress.IPv4Network(value, strict=False)
+    if net.subnet_of(network) is False:
+        return False
+    return net.num_addresses >= 4
+
+
+def _suggest_ip_range(subnet):
+    net = subnet if isinstance(subnet, ipaddress.IPv4Network) else ipaddress.IPv4Network(subnet, strict=False)
+    if net.prefixlen >= 30:
+        return str(net)
+    base = int(net.broadcast_address) - 3
+    return str(ipaddress.IPv4Network((base, 30), strict=False))
+
+
+def _detect_lan_settings():
+    """Best-effort defaults from the current default route (no network calls)."""
+    settings = {
+        "network": "winapps-lan",
+        "parent": "",
+        "subnet": "192.168.0.0/24",
+        "gateway": "192.168.0.1",
+        "ip_range": "192.168.0.252/30",
+    }
+    try:
+        route = subprocess.run(
+            ["ip", "-o", "-4", "route", "show", "default"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        parts = route.stdout.split()
+        dev = parts[parts.index("dev") + 1] if "dev" in parts else ""
+        gateway = parts[parts.index("via") + 1] if "via" in parts else ""
+        if not dev:
+            return settings
+        parent = dev
+        try:
+            for entry in os.listdir(f"/sys/class/net/{dev}"):
+                if entry.startswith("lower_"):
+                    parent = entry[len("lower_"):]
+                    break
+        except OSError:
+            pass
+        settings["parent"] = parent
+        addr = subprocess.run(
+            ["ip", "-o", "-4", "addr", "show", "dev", dev],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        tokens = addr.stdout.split()
+        prefix = tokens[tokens.index("inet") + 1] if "inet" in tokens else ""
+        if prefix:
+            iface = ipaddress.IPv4Interface(prefix)
+            settings["subnet"] = str(iface.network)
+            settings["ip_range"] = _suggest_ip_range(iface.network)
+            if not gateway:
+                gateway = str(next(iface.network.hosts(), ""))
+        if gateway and _is_ipv4(gateway):
+            settings["gateway"] = gateway
+    except Exception:
+        pass
+    return settings
+
+
 def _is_template_ids(value):
     parts = [part.strip() for part in value.split(",") if part.strip()]
     return bool(parts) and all(_is_vmid(part) for part in parts)
@@ -218,12 +297,59 @@ def run_init(
             _is_dir,
             "Directory not found.",
         )
+        detected = _detect_lan_settings()
+        parent = _ask_validated(
+            input_fn,
+            output_fn,
+            "LAN parent interface (physical NIC, e.g. eno1)",
+            existing.get("WINAPPS_LAN_PARENT", "") or detected["parent"],
+            _is_nonempty,
+            "A network interface name is required.",
+        )
+        subnet = _ask_validated(
+            input_fn,
+            output_fn,
+            "LAN subnet (CIDR, e.g. 192.168.0.0/24)",
+            existing.get("WINAPPS_LAN_SUBNET", "") or detected["subnet"],
+            _is_ipv4_network,
+            "Enter a valid IPv4 network with at least two usable addresses.",
+        )
+        subnet_net = ipaddress.IPv4Network(subnet, strict=False)
+        gateway = _ask_validated(
+            input_fn,
+            output_fn,
+            "LAN gateway",
+            existing.get("WINAPPS_LAN_GATEWAY", "") or detected["gateway"],
+            lambda value: _is_ipv4_in_network(value, subnet_net),
+            "Enter a valid IPv4 address inside the LAN subnet.",
+        )
+        ip_range = _ask_validated(
+            input_fn,
+            output_fn,
+            "Docker static IP range (CIDR outside router DHCP pool)",
+            existing.get("WINAPPS_LAN_IP_RANGE", "") or _suggest_ip_range(subnet_net),
+            lambda value: _is_lan_range(value, subnet_net),
+            "Enter a valid IPv4 range inside the LAN subnet with at least two addresses.",
+        )
+        range_net = ipaddress.IPv4Network(ip_range, strict=False)
+        range_hosts = list(range_net.hosts())
+        main_container_ip = str(range_hosts[0])
+        temp_container_ip = str(range_hosts[1])
         updates.update(
             {
                 "WINAPPS_BACKEND": "local",
                 "WINAPPS_ISO_PATH": iso,
                 "WINAPPS_TEMP_ISO_PATH": temp_iso,
                 "WINAPPS_PROGRAMS_DIR": programs,
+                "WINAPPS_LAN_NETWORK": existing.get("WINAPPS_LAN_NETWORK", "winapps-lan"),
+                "WINAPPS_LAN_PARENT": parent,
+                "WINAPPS_LAN_SUBNET": str(subnet_net),
+                "WINAPPS_LAN_GATEWAY": gateway,
+                "WINAPPS_LAN_IP_RANGE": str(range_net),
+                "WINAPPS_MAIN_CONTAINER_IP": main_container_ip,
+                "WINAPPS_TEMP_CONTAINER_IP": temp_container_ip,
+                "WINAPPS_MAIN_MAC": existing.get("WINAPPS_MAIN_MAC", "02:AA:BB:CC:DD:01"),
+                "WINAPPS_TEMP_MAC": existing.get("WINAPPS_TEMP_MAC", "02:AA:BB:CC:DD:02"),
             }
         )
     else:
@@ -354,7 +480,10 @@ def run_init(
             f"{updates['PVE_MAIN_IP']} via ssh {updates['PVE_SSH_HOST']}."
         )
     else:
-        output_fn("[SUCCESS] Docker runtime configured for local containers.")
+        output_fn(
+            "[SUCCESS] Docker runtime configured for local LAN containers "
+            f"(network {updates['WINAPPS_LAN_NETWORK']}, parent {updates['WINAPPS_LAN_PARENT']})."
+        )
     return 0
 
 

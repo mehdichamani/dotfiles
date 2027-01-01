@@ -127,7 +127,7 @@ render(project / "proxmox/answer/winapps/firstlogon.ps1.tmpl", staging / "winapp
 PY
 
 cp "$PROJECT_DIR/proxmox/answer/winapps/firstlogon.cmd" "$STAGING/winapps/firstlogon.cmd"
-cp "$PROJECT_DIR/oem/RDPApps.reg" "$PROJECT_DIR/oem/install.bat" "$STAGING/winapps/oem/"
+cp "$PROJECT_DIR/oem/RDPApps.reg" "$PROJECT_DIR/oem/install.bat" "$PROJECT_DIR/oem/setup-windows.ps1.txt" "$STAGING/winapps/oem/"
 cp "$AUTHORIZED_KEYS" "$STAGING/winapps/authorized_keys"
 cp "$OPENSSH_ZIP" "$STAGING/winapps/OpenSSH-Win64.zip"
 

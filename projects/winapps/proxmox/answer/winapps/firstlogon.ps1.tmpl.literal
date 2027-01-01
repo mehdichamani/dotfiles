@@ -12,7 +12,11 @@ try {
 
   Log "Configuring firewall"
   Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True
+  Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object {
+    Set-NetConnectionProfile -InterfaceIndex $_.InterfaceIndex -NetworkCategory Private -ErrorAction SilentlyContinue
+  }
   Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
+  New-NetFirewallRule -Name 'WinApps-LAN-Allow' -DisplayName 'WinApps allow all LAN inbound' -Direction Inbound -Action Allow -Protocol Any -RemoteAddress LocalSubnet -Profile Any -Enabled True -ErrorAction SilentlyContinue | Out-Null
   New-NetFirewallRule -Name 'WinApps-ICMPv4' -DisplayName 'WinApps ICMPv4' -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Allow -ErrorAction SilentlyContinue | Out-Null
   New-NetFirewallRule -Name 'WinApps-SADP' -DisplayName 'WinApps SADP UDP 37020' -Direction Inbound -Protocol UDP -LocalPort 37020 -Action Allow -ErrorAction SilentlyContinue | Out-Null
   New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 -ErrorAction SilentlyContinue | Out-Null
@@ -85,7 +89,17 @@ try {
   if (-not (Test-Path $progDataSsh)) { New-Item -Path $progDataSsh -ItemType Directory -Force | Out-Null }
   $adminKeys = Join-Path $progDataSsh 'administrators_authorized_keys'
   Copy-Item -LiteralPath "$media\authorized_keys" -Destination $adminKeys -Force
-  & icacls.exe $adminKeys /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
+  # Win32-OpenSSH requires private keys/authorized_keys to be owned by
+  # Administrators or SYSTEM; icacls alone does not change the owner.
+  & takeown.exe /F $progDataSsh /A | Out-Null
+  & takeown.exe /F $adminKeys /A | Out-Null
+  Get-ChildItem -LiteralPath $progDataSsh -Force -Filter 'ssh_host_*' -ErrorAction SilentlyContinue | ForEach-Object {
+    & takeown.exe /F $_.FullName /A | Out-Null
+  }
+  & icacls.exe $progDataSsh /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' /grant '*S-1-5-32-544:(OI)(CI)F' /C /Q | Out-Null
+  Get-ChildItem -LiteralPath $progDataSsh -Force -ErrorAction SilentlyContinue | ForEach-Object {
+    & icacls.exe $_.FullName /inheritance:r /grant '*S-1-5-18:F' /grant '*S-1-5-32-544:F' /C /Q | Out-Null
+  }
 
   Log "NETWORK CONFIG"
   Get-NetIPConfiguration | ForEach-Object { Log ("if=" + $_.InterfaceAlias + " ip=" + ($_.IPv4Address.IPAddress -join ',') + " gw=" + ($_.IPv4DefaultGateway.NextHop -join ',')) }

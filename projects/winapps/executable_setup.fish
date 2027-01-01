@@ -25,6 +25,20 @@ set TEMP_SHARED_DIR "$HOME/WinAppsTemp-Shared"
 # override with WINAPPS_TEMP_GOLDEN_DIR in the environment or .env.
 set TEMP_GOLDEN_DIR_DEFAULT "$HOME/.local/state/winapps/temp-golden"
 
+function _detect_lan_parent
+    set -l dev (ip -o route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev") { print $(i+1); exit }}')
+    if test -z "$dev"
+        return
+    end
+    for lower in /sys/class/net/$dev/lower_*
+        if test -e "$lower"
+            path basename (readlink -f "$lower")
+            return
+        end
+    end
+    echo "$dev"
+end
+
 # Load and validate the local .env file
 function load_local_env
     if test -f "$ENV_FILE"
@@ -41,6 +55,23 @@ function load_local_env
     set -g ISO_PATH "$WINAPPS_ISO_PATH"
     set -g TEMP_ISO_PATH "$WINAPPS_TEMP_ISO_PATH"
     set -g PROGRAMS_DIR "$WINAPPS_PROGRAMS_DIR"
+
+    set -g LAN_NETWORK "$WINAPPS_LAN_NETWORK"
+    test -z "$LAN_NETWORK"; and set -g LAN_NETWORK winapps-lan
+    set -g LAN_PARENT "$WINAPPS_LAN_PARENT"
+    if test -z "$LAN_PARENT"
+        set -g LAN_PARENT (_detect_lan_parent)
+    end
+    set -g LAN_SUBNET "$WINAPPS_LAN_SUBNET"
+    test -z "$LAN_SUBNET"; and set -g LAN_SUBNET 192.168.0.0/24
+    set -g LAN_GATEWAY "$WINAPPS_LAN_GATEWAY"
+    test -z "$LAN_GATEWAY"; and set -g LAN_GATEWAY 192.168.0.1
+    set -g LAN_IP_RANGE "$WINAPPS_LAN_IP_RANGE"
+    test -z "$LAN_IP_RANGE"; and set -g LAN_IP_RANGE 192.168.0.252/30
+    set -g MAIN_CONTAINER_IP "$WINAPPS_MAIN_CONTAINER_IP"
+    test -z "$MAIN_CONTAINER_IP"; and set -g MAIN_CONTAINER_IP 192.168.0.253
+    set -g TEMP_CONTAINER_IP "$WINAPPS_TEMP_CONTAINER_IP"
+    test -z "$TEMP_CONTAINER_IP"; and set -g TEMP_CONTAINER_IP 192.168.0.254
 end
 
 load_local_env
@@ -182,6 +213,40 @@ function _container_status
     docker inspect -f '{{.State.Status}}' $argv[1] 2>/dev/null
 end
 
+# Ensure the shared Docker macvlan network exists. Containers get static IPs
+# outside the router DHCP pool and the Windows guest uses DHCP=Y directly on
+# the LAN via that macvlan interface.
+function ensure_lan_network
+    if test -z "$LAN_PARENT"
+        _log_error "WINAPPS_LAN_PARENT is not configured and the LAN parent interface could not be detected. Run './setup.fish init'."
+        return 1
+    end
+    if docker network inspect "$LAN_NETWORK" &>/dev/null
+        set -l driver (docker network inspect -f '{{.Driver}}' "$LAN_NETWORK" 2>/dev/null)
+        if test "$driver" != "macvlan"
+            _log_error "Docker network $LAN_NETWORK exists but uses driver '$driver' instead of macvlan."
+            return 1
+        end
+        set -l parent (docker network inspect -f '{{index .Options "parent"}}' "$LAN_NETWORK" 2>/dev/null)
+        if test -n "$parent" -a "$parent" != "$LAN_PARENT"
+            _log_warn "Docker network $LAN_NETWORK uses parent '$parent' (configured: $LAN_PARENT)."
+        end
+        return 0
+    end
+    _log_info "Creating Docker macvlan network $LAN_NETWORK (parent $LAN_PARENT, subnet $LAN_SUBNET, range $LAN_IP_RANGE)..."
+    if not docker network create -d macvlan \
+        --subnet "$LAN_SUBNET" \
+        --gateway "$LAN_GATEWAY" \
+        --ip-range "$LAN_IP_RANGE" \
+        -o parent="$LAN_PARENT" \
+        "$LAN_NETWORK"
+        _log_error "Failed to create Docker macvlan network $LAN_NETWORK."
+        return 1
+    end
+    _log_success "Docker macvlan network $LAN_NETWORK ready."
+    return 0
+end
+
 # Full system and prerequisite health check
 function check_environment
     echo (set_color cyan)"===================================================="(set_color normal)
@@ -257,6 +322,18 @@ function check_environment
     echo (set_color yellow)"[3/7] Checking Docker service:"(set_color normal)
     if docker info &>/dev/null
         echo "  ✔ Docker: "(set_color green)"service is running and access is allowed"(set_color normal)
+        if docker network inspect "$LAN_NETWORK" &>/dev/null
+            set -l lan_driver (docker network inspect -f '{{.Driver}}' "$LAN_NETWORK" 2>/dev/null)
+            set -l lan_parent (docker network inspect -f '{{index .Options "parent"}}' "$LAN_NETWORK" 2>/dev/null)
+            if test "$lan_driver" = "macvlan"
+                echo "  ✔ LAN network $LAN_NETWORK: "(set_color green)"macvlan on $lan_parent (containers $MAIN_CONTAINER_IP / $TEMP_CONTAINER_IP)"(set_color normal)
+            else
+                echo "  ✘ LAN network $LAN_NETWORK: "(set_color red)"driver is '$lan_driver', expected macvlan"(set_color normal)
+                set has_error 1
+            end
+        else
+            echo "  ⚠ LAN network $LAN_NETWORK: "(set_color yellow)"not created yet (./setup.fish up will create it)"(set_color normal)
+        end
     else
         echo "  ✘ Docker: "(set_color red)"cannot connect to the Docker daemon! (Is the service running and is the user in the docker group?)"(set_color normal)
         set has_error 1
@@ -497,6 +574,9 @@ function temp_up
     if not ensure_local_env
         return 1
     end
+    if not ensure_lan_network
+        return 1
+    end
     if not test -f "$TEMP_ISO_PATH"
         _log_error "Temp ISO file not found: $TEMP_ISO_PATH (run: ./setup.fish init)"
         return 1
@@ -555,7 +635,7 @@ function temp_up
     end
     docker compose -p winapps-temp -f "$TEMP_COMPOSE_FILE" up -d; or return 1
     echo ""
-    echo "Disposable VM web console: http://127.0.0.1:8007"
+    echo "Disposable VM web console: http://$TEMP_CONTAINER_IP:8006"
     if test "$use_golden" = "true"
         echo "   Restored from the golden image — booting the installed system (no ISO install)."
     else
@@ -697,7 +777,7 @@ end
 
 function temp_web
     _log_info "Opening the disposable VM web console..."
-    xdg-open "http://127.0.0.1:8007" &>/dev/null &
+    xdg-open "http://$TEMP_CONTAINER_IP:8006" &>/dev/null &
 end
 
 # 3. Container commands
@@ -715,6 +795,10 @@ function vm_up
         return 1
     end
     ensure_offline_image
+    if not ensure_lan_network
+        _log_error "Prerequisite check failed; startup aborted."
+        return 1
+    end
 
     # If the container was auto-paused by the idle timer, unpause instead of
     # trying to start it again.
@@ -733,7 +817,7 @@ function vm_up
     _log_success "Container is active."
     echo ""
     echo "Web VNC console to watch the installation:"
-    echo "   http://127.0.0.1:8006"
+    echo "   http://$MAIN_CONTAINER_IP:8006"
     echo ""
     echo "Windows username: "(get_secret USERNAME)" (password in $SECRETS_FILE)"
 end
@@ -802,7 +886,7 @@ end
 
 function vm_web
     _log_info "Opening the web VNC console..."
-    xdg-open "http://127.0.0.1:8006" &>/dev/null &
+    xdg-open "http://$MAIN_CONTAINER_IP:8006" &>/dev/null &
 end
 
 function vm_rdp
@@ -833,14 +917,17 @@ function vm_rdp
     _log_info "Waiting for the Windows RDP service to become ready..."
 
     set -l rdp_ready 0
+    set -l guest_ip ""
     for i in (seq 1 60)
-        # Check for a real RDP protocol response (TPKT + X.224 handshake)
-        if python3 -c "
-import socket
+        set guest_ip (python3 "$SCRIPT_DIR/winapps_backend.py" ip main 2>/dev/null)
+        if test -n "$guest_ip"
+            # Check for a real RDP protocol response (TPKT + X.224 handshake)
+            if python3 -c "
+import socket, sys
 s = socket.socket()
 s.settimeout(1.5)
 try:
-    s.connect(('127.0.0.1', 3389))
+    s.connect((sys.argv[1], 3389))
     s.send(bytes.fromhex('030000130ee000000000000100080003000000'))
     resp = s.recv(1024)
     if len(resp) >= 4 and resp[0] == 3:
@@ -850,15 +937,16 @@ except Exception:
     exit(1)
 finally:
     s.close()
-" &>/dev/null
-            set rdp_ready 1
-            break
+" "$guest_ip" &>/dev/null
+                set rdp_ready 1
+                break
+            end
         end
         sleep 2
     end
 
     if test $rdp_ready -eq 0
-        _log_error "Timed out waiting for the RDP service to become ready."
+        _log_error "Timed out waiting for the Windows VM RDP service on the LAN."
         _close_osd
         notify-send -a "WinApps" -u critical -i "$ICON_FILE" "Connection Failed" "Windows RDP service did not respond in time."
         return 1
@@ -868,12 +956,12 @@ finally:
     # Short 1-second pause to stabilise the session
     sleep 1
 
-    # The RDP forward is loopback-only to our own VM, and Windows generates
-    # a new self-signed certificate on every reinstall, so the profile ignores
-    # certificates (same as the disposable VM in temp_rdp). winapps_rdp.py
-    # generates the per-VM Remmina profile (or falls back to FreeRDP); the
-    # password is passed via stdin and never appears in ps output.
-    printf '%s\n' "$pass" | python3 "$SCRIPT_DIR/winapps_rdp.py" --which main --host 127.0.0.1 --port 3389 --username "$user" --password-stdin
+    # The VM is a real LAN host now, and Windows generates a new self-signed
+    # certificate on every reinstall, so the profile ignores certificates
+    # (same as the disposable VM in temp_rdp). winapps_rdp.py generates the
+    # per-VM Remmina profile (or falls back to FreeRDP); the password is
+    # passed via stdin and never appears in ps output.
+    printf '%s\n' "$pass" | python3 "$SCRIPT_DIR/winapps_rdp.py" --which main --host "$guest_ip" --port 3389 --username "$user" --password-stdin
     or return 1
     ensure_daemon
 end
@@ -905,13 +993,16 @@ function temp_rdp
     _log_info "Waiting for the disposable VM RDP service to become ready..."
 
     set -l rdp_ready 0
+    set -l guest_ip ""
     for i in (seq 1 60)
-        if python3 -c "
-import socket
+        set guest_ip (python3 "$SCRIPT_DIR/winapps_backend.py" ip temp 2>/dev/null)
+        if test -n "$guest_ip"
+            if python3 -c "
+import socket, sys
 s = socket.socket()
 s.settimeout(1.5)
 try:
-    s.connect(('127.0.0.1', 3390))
+    s.connect((sys.argv[1], 3389))
     s.send(bytes.fromhex('030000130ee000000000000100080003000000'))
     resp = s.recv(1024)
     if len(resp) >= 4 and resp[0] == 3:
@@ -921,15 +1012,16 @@ except Exception:
     exit(1)
 finally:
     s.close()
-" &>/dev/null
-            set rdp_ready 1
-            break
+" "$guest_ip" &>/dev/null
+                set rdp_ready 1
+                break
+            end
         end
         sleep 2
     end
 
     if test $rdp_ready -eq 0
-        _log_error "Timed out waiting for the disposable VM RDP service to become ready."
+        _log_error "Timed out waiting for the disposable VM RDP service on the LAN."
         _close_osd
         notify-send -a "WinAppsTemp" -u critical -i "$ICON_FILE" "Connection Failed" "Disposable Windows RDP service did not respond in time."
         return 1
@@ -939,10 +1031,10 @@ finally:
     sleep 1
 
     # Disposable VM gets a brand-new self-signed RDP certificate on every
-    # reset, and the forward is loopback-only: the generated profile ignores
+    # reset, and lives directly on the LAN: the generated profile ignores
     # certificates here (same as the permanent VM in vm_rdp). winapps_rdp.py
     # generates the per-VM Remmina profile (or falls back to FreeRDP).
-    printf '%s\n' "$pass" | python3 "$SCRIPT_DIR/winapps_rdp.py" --which temp --host 127.0.0.1 --port 3390 --username "$user" --password-stdin
+    printf '%s\n' "$pass" | python3 "$SCRIPT_DIR/winapps_rdp.py" --which temp --host "$guest_ip" --port 3389 --username "$user" --password-stdin
     or return 1
 end
 

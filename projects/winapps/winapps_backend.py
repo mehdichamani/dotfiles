@@ -11,6 +11,7 @@ The backend is selected with ``WINAPPS_BACKEND`` in the local ``.env`` file
 working with no configuration change.
 """
 
+import ipaddress
 import json
 import os
 import re
@@ -19,19 +20,27 @@ import socket
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 ENV_FILE = BASE_DIR / ".env"
 STATE_DIR = Path.home() / ".local" / "state" / "winapps"
 PVE_STATE_FILE = STATE_DIR / "pve-state.json"
+LOCAL_STATE_FILE = STATE_DIR / "local-state.json"
 
 DEFAULT_CONTAINER = "WinApps"
 DEFAULT_TEMP_CONTAINER = "WinAppsTemp"
+DEFAULT_LAN_SUBNET = "192.168.0.0/24"
+DEFAULT_MAIN_CONTAINER_IP = "192.168.0.253"
+DEFAULT_TEMP_CONTAINER_IP = "192.168.0.254"
+DEFAULT_MAIN_MAC = "02:AA:BB:CC:DD:01"
+DEFAULT_TEMP_MAC = "02:AA:BB:CC:DD:02"
 
 # How long a discovered VM IP stays valid for its MAC address.
 IP_CACHE_TTL = 600
-# Throttle active ARP scans (nmap) so wait loops do not spam the LAN.
+# Throttle active LAN pings (which populate the kernel neighbor table) so
+# wait loops across separate CLI processes do not spam the network.
 SWEEP_MIN_INTERVAL = 8
 
 
@@ -91,8 +100,29 @@ class LocalBackend:
         self.env = load_env() if env is None else env
         self.main_container = self.env.get("WINAPPS_MAIN_CONTAINER", DEFAULT_CONTAINER)
         self.temp_container = self.env.get("WINAPPS_TEMP_CONTAINER", DEFAULT_TEMP_CONTAINER)
+        self.lan_subnet = self.env.get("WINAPPS_LAN_SUBNET", DEFAULT_LAN_SUBNET)
+        self._guest_ip_cache = {}
+        self._last_sweep = 0.0
 
     # ------------------------------------------------------------- helpers
+    @staticmethod
+    def _which(which: str) -> str:
+        return "temp" if which == "temp" else "main"
+
+    def _container_ip(self, which: str = "main") -> str:
+        key = "WINAPPS_MAIN_CONTAINER_IP" if self._which(which) == "main" else "WINAPPS_TEMP_CONTAINER_IP"
+        default = DEFAULT_MAIN_CONTAINER_IP if self._which(which) == "main" else DEFAULT_TEMP_CONTAINER_IP
+        return (self.env.get(key) or default).strip()
+
+    def _guest_mac(self, which: str = "main") -> str:
+        key = "WINAPPS_MAIN_MAC" if self._which(which) == "main" else "WINAPPS_TEMP_MAC"
+        default = DEFAULT_MAIN_MAC if self._which(which) == "main" else DEFAULT_TEMP_MAC
+        return (self.env.get(key) or default).strip().lower()
+
+    def _configured_guest_ip(self, which: str = "main") -> str:
+        key = "WINAPPS_MAIN_GUEST_IP" if self._which(which) == "main" else "WINAPPS_TEMP_GUEST_IP"
+        return (self.env.get(key) or "").strip()
+
     def _docker_status(self, container: str) -> str:
         rc, out, _ = run(
             ["docker", "inspect", "-f", "{{.State.Status}}", container],
@@ -128,6 +158,182 @@ class LocalBackend:
             pass
         return {"present": False, "captured_at": 0, "iso": "", "copy_mode": ""}
 
+    # ---------------------------------------------------- local LAN discovery
+    def _load_state(self) -> dict:
+        try:
+            if LOCAL_STATE_FILE.exists():
+                data = json.loads(LOCAL_STATE_FILE.read_text())
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return {}
+
+    def _save_state(self, data: dict):
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = LOCAL_STATE_FILE.with_name(f".local-state.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data, indent=2))
+            os.replace(tmp, LOCAL_STATE_FILE)
+        except OSError:
+            pass
+
+    def _cached_ip(self, which: str, mac: str) -> str:
+        if not mac:
+            return ""
+        now = time.time()
+        key = self._which(which)
+        entry = self._guest_ip_cache.get(key)
+        if entry and entry.get("mac") == mac and entry.get("ip"):
+            if now - float(entry.get("ts", 0)) < IP_CACHE_TTL:
+                return str(entry["ip"])
+        state = self._load_state()
+        entry = (state.get("ips") or {}).get(key) or {}
+        if entry.get("mac") == mac and entry.get("ip"):
+            if now - float(entry.get("ts", 0)) < IP_CACHE_TTL:
+                self._guest_ip_cache[key] = dict(entry)
+                return str(entry["ip"])
+        return ""
+
+    def _store_ip(self, which: str, mac: str, ip: str):
+        if not mac or not ip:
+            return
+        key = self._which(which)
+        entry = {"mac": mac, "ip": ip, "ts": int(time.time())}
+        self._guest_ip_cache[key] = entry
+        state = self._load_state()
+        ips = state.get("ips")
+        if not isinstance(ips, dict):
+            ips = {}
+        ips[key] = entry
+        state["ips"] = ips
+        self._save_state(state)
+
+    def _clear_ip(self, which: str):
+        key = self._which(which)
+        self._guest_ip_cache.pop(key, None)
+        state = self._load_state()
+        ips = state.get("ips")
+        if isinstance(ips, dict) and key in ips:
+            del ips[key]
+            state["ips"] = ips
+            self._save_state(state)
+
+    def _neigh_candidates(self, mac: str):
+        """Return ``[(ip, state)]`` entries from the host neighbor table for MAC."""
+        if not mac:
+            return []
+        rc, out, _ = run(["ip", "-4", "neigh", "show"], timeout=10)
+        if rc != 0:
+            return []
+        mac_l = mac.lower()
+        found = []
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 4 or "lladdr" not in parts:
+                continue
+            try:
+                ip = str(ipaddress.IPv4Address(parts[0]))
+            except ValueError:
+                continue
+            idx = parts.index("lladdr")
+            if idx + 1 >= len(parts) or parts[idx + 1].lower() != mac_l:
+                continue
+            state = parts[-1].upper()
+            if state in ("FAILED", "INCOMPLETE"):
+                continue
+            if all(ip != existing for existing, _ in found):
+                found.append((ip, state))
+        return found
+
+    @staticmethod
+    def _best_neighbor(candidates):
+        priority = {
+            "REACHABLE": 0,
+            "PERMANENT": 0,
+            "DELAY": 1,
+            "PROBE": 1,
+            "STALE": 2,
+        }
+        ordered = sorted(
+            candidates,
+            key=lambda item: priority.get(item[1].upper(), 3),
+        )
+        return ordered[0] if ordered else None
+
+    def _ping_sweep(self):
+        try:
+            net = ipaddress.ip_network(self.lan_subnet, strict=False)
+        except ValueError:
+            return
+        if net.version != 4:
+            return
+        hosts = list(net.hosts())
+        if not hosts or len(hosts) > 1024:
+            return
+
+        def ping_one(host):
+            run(["ping", "-c1", "-W1", "-n", str(host)], timeout=2)
+
+        with ThreadPoolExecutor(max_workers=min(64, len(hosts))) as pool:
+            list(pool.map(ping_one, hosts))
+
+    def _resolve_guest_ip(self, which: str = "main", refresh: bool = False) -> str:
+        override = self._configured_guest_ip(which)
+        if override:
+            return override
+        mac = self._guest_mac(which)
+        if not mac:
+            return ""
+        if not refresh:
+            cached = self._cached_ip(which, mac)
+            if cached:
+                return cached
+            candidates = self._neigh_candidates(mac)
+            best = self._best_neighbor(candidates)
+            if best:
+                self._store_ip(which, mac, best[0])
+                return best[0]
+            return ""
+
+        # refresh=True: trust a reachable neighbor entry, otherwise run a
+        # throttled ARP sweep to pick up a fresh DHCP lease.
+        candidates = self._neigh_candidates(mac)
+        best = self._best_neighbor(candidates)
+        if best and best[1].upper() not in ("STALE", "DELAY", "PROBE"):
+            self._store_ip(which, mac, best[0])
+            return best[0]
+        now = time.time()
+        state = self._load_state()
+        last_sweep = max(self._last_sweep, float(state.get("last_sweep", 0) or 0))
+        if now - last_sweep >= SWEEP_MIN_INTERVAL:
+            self._last_sweep = now
+            state["last_sweep"] = now
+            self._save_state(state)
+            self._ping_sweep()
+            candidates = self._neigh_candidates(mac)
+            best = self._best_neighbor(candidates)
+        if best:
+            self._store_ip(which, mac, best[0])
+            return best[0]
+        return ""
+
+    def _known_guest_ip(self, which: str = "main") -> str:
+        override = self._configured_guest_ip(which)
+        if override:
+            return override
+        mac = self._guest_mac(which)
+        if not mac:
+            return ""
+        cached = self._cached_ip(which, mac)
+        if cached:
+            return cached
+        best = self._best_neighbor(self._neigh_candidates(mac))
+        if best:
+            self._store_ip(which, mac, best[0])
+            return best[0]
+        return ""
+
     # -------------------------------------------------------------- status
     def status(self) -> dict:
         main = self._docker_status(self.main_container)
@@ -138,8 +344,8 @@ class LocalBackend:
             "temp": temp,
             "available": self.docker_available(),
             "golden": self._golden(),
-            "main_ip": "127.0.0.1",
-            "temp_ip": "127.0.0.1",
+            "main_ip": self._known_guest_ip("main") if main in ("running", "paused") else "",
+            "temp_ip": self._known_guest_ip("temp") if temp in ("running", "paused") else "",
         }
 
     def main_status(self) -> str:
@@ -149,14 +355,23 @@ class LocalBackend:
         return self._docker_status(self.temp_container)
 
     def main_ip(self, refresh: bool = False) -> str:
-        return "127.0.0.1"
+        return self._resolve_guest_ip("main", refresh)
 
     def temp_ip(self, refresh: bool = False) -> str:
-        return "127.0.0.1"
+        return self._resolve_guest_ip("temp", refresh)
 
     def session_ips(self):
-        # Sessions to the local docker-proxy are matched by local port.
-        return {"127.0.0.1"}
+        ips = set()
+        for which, container in (("main", self.main_container), ("temp", self.temp_container)):
+            if self._docker_status(container) != "running":
+                continue
+            container_ip = self._container_ip(which)
+            if container_ip:
+                ips.add(container_ip)
+            guest_ip = self._known_guest_ip(which)
+            if guest_ip:
+                ips.add(guest_ip)
+        return ips
 
     # ------------------------------------------------------------- actions
     def pause_main(self):
@@ -183,18 +398,34 @@ class LocalBackend:
         self._compose_stop(
             str(BASE_DIR / "compose.yml"), "winapps", self.main_container
         )
+        self._clear_ip("main")
 
     def stop_temp(self, timeout: int = 120, destroy: bool = True):
         self._compose_stop(
             str(BASE_DIR / "compose.temp.yml"), "winapps-temp", self.temp_container, timeout
         )
+        self._clear_ip("temp")
 
     def web_url(self, which: str = "main") -> str:
-        return "http://127.0.0.1:8006" if which == "main" else "http://127.0.0.1:8007"
+        return f"http://{self._container_ip(which)}:8006"
 
     def wait_rdp(self, which: str = "main", timeout: int = 120) -> bool:
-        port = 3389 if which == "main" else 3390
-        return _wait_rdp("127.0.0.1", port, timeout)
+        override = self._configured_guest_ip(which)
+        if override:
+            return _wait_rdp(override, 3389, timeout)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            ip = self._resolve_guest_ip(which, refresh=True)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if ip and _wait_rdp(ip, 3389, min(5, max(1, int(remaining)))):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(2, remaining))
+        return False
 
 
 class ProxmoxBackend:

@@ -152,6 +152,10 @@ class WizardTests(unittest.TestCase):
                     str(iso),         # main ISO
                     str(temp_iso),    # temp ISO
                     str(programs),    # programs dir
+                    "eno1",           # LAN parent interface
+                    "192.168.0.0/24", # LAN subnet
+                    "192.168.0.1",    # LAN gateway
+                    "192.168.0.252/30",  # Docker static IP range
                     "unreal",         # Windows username
                 ]
             )
@@ -167,6 +171,15 @@ class WizardTests(unittest.TestCase):
             self.assertEqual(data["WINAPPS_ISO_PATH"], str(iso))
             self.assertEqual(data["WINAPPS_TEMP_ISO_PATH"], str(temp_iso))
             self.assertEqual(data["WINAPPS_PROGRAMS_DIR"], str(programs))
+            self.assertEqual(data["WINAPPS_LAN_NETWORK"], "winapps-lan")
+            self.assertEqual(data["WINAPPS_LAN_PARENT"], "eno1")
+            self.assertEqual(data["WINAPPS_LAN_SUBNET"], "192.168.0.0/24")
+            self.assertEqual(data["WINAPPS_LAN_GATEWAY"], "192.168.0.1")
+            self.assertEqual(data["WINAPPS_LAN_IP_RANGE"], "192.168.0.252/30")
+            self.assertEqual(data["WINAPPS_MAIN_CONTAINER_IP"], "192.168.0.253")
+            self.assertEqual(data["WINAPPS_TEMP_CONTAINER_IP"], "192.168.0.254")
+            self.assertEqual(data["WINAPPS_MAIN_MAC"], "02:AA:BB:CC:DD:01")
+            self.assertEqual(data["WINAPPS_TEMP_MAC"], "02:AA:BB:CC:DD:02")
 
 
 if __name__ == "__main__":

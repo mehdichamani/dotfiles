@@ -3,6 +3,11 @@ name: "winapps"
 volumes:
   data:
 
+networks:
+  lan:
+    external: true
+    name: "${WINAPPS_LAN_NETWORK:-winapps-lan}"
+
 services:
   windows:
     image: ghcr.io/dockur/windows:latest
@@ -15,16 +20,21 @@ services:
       CPU_CORES: "4"
       DISK_SIZE: "64G"
       HOME: "${HOME}"
-    ports:
-      - "127.0.0.1:8006:8006"
-      - "127.0.0.1:3389:3389/tcp"
-      - "127.0.0.1:3389:3389/udp"
-      - "127.0.0.1:2222:22/tcp"
+      # Attach the QEMU guest NIC to the container's macvlan interface so
+      # Windows leases a real LAN address directly from the router.
+      DHCP: "Y"
+      MAC: "${WINAPPS_MAIN_MAC:-02:AA:BB:CC:DD:01}"
     cap_add:
       - NET_ADMIN
     devices:
       - /dev/kvm
       - /dev/net/tun
+      - /dev/vhost-net
+    device_cgroup_rules:
+      - "c *:* rwm"
+    networks:
+      lan:
+        ipv4_address: "${WINAPPS_MAIN_CONTAINER_IP:-192.168.0.253}"
     stop_grace_period: 120s
     restart: "no"
     volumes:

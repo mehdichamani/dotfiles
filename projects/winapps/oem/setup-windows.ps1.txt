@@ -1,0 +1,250 @@
+# WinApps OEM Windows setup (run elevated at first logon by install.bat).
+# Keeps the guest reachable like a normal LAN host: full LAN inbound firewall
+# rules, RDP/ICMP/SSH, and a working OpenSSH server with the host key installed.
+param(
+    [string]$OemDir = ''
+)
+$ErrorActionPreference = 'Continue'
+$log = 'C:\winapps-oem-setup.log'
+$BaseDir = if ($OemDir) { [System.IO.Path]::GetFullPath($OemDir) } elseif ($PSScriptRoot) { $PSScriptRoot } else { 'C:\OEM' }
+
+function Log([string]$message) {
+    Write-Output ("[WinApps] " + $message)
+    try { Add-Content -Path $log -Value ("[WinApps] " + $message) } catch {}
+}
+
+function Test-TcpPort([string]$ip, [int]$port) {
+    $client = New-Object System.Net.Sockets.TcpClient
+    try {
+        $result = $client.BeginConnect($ip, $port, $null, $null)
+        if (-not $result.AsyncWaitHandle.WaitOne(500, $false)) { return $false }
+        $client.EndConnect($result)
+        return $true
+    } catch {
+        return $false
+    } finally {
+        try { $client.Close() } catch {}
+    }
+}
+
+# Wait briefly for DHCP so the SMB share lookup below can succeed even on a
+# fast first-logon startup.
+for ($i = 0; $i -lt 15; $i++) {
+    $ready = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -ne '127.0.0.1' -and $_.IPAddress -notlike '169.254.*' }
+    if ($ready) { break }
+    Start-Sleep -Seconds 1
+}
+
+Log "Configuring LAN firewall rules..."
+
+# Treat the directly attached LAN as a private network when possible.
+try {
+    Get-NetConnectionProfile -ErrorAction SilentlyContinue | ForEach-Object {
+        Set-NetConnectionProfile -InterfaceIndex $_.InterfaceIndex -NetworkCategory Private -ErrorAction SilentlyContinue
+    }
+} catch {}
+
+# The VM is a real LAN host now: allow all inbound traffic from its local
+# subnet (host <-> guest arbitrary ports, ping, SSH, RDP, SMB, etc.).
+foreach ($ruleName in @('WinApps-LAN-Allow', 'WinApps-ICMPv4', 'WinApps-OpenSSH')) {
+    Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+}
+New-NetFirewallRule -Name 'WinApps-LAN-Allow' -DisplayName 'WinApps allow all LAN inbound' `
+    -Direction Inbound -Action Allow -Protocol Any -RemoteAddress LocalSubnet `
+    -Profile Any -Enabled True | Out-Null
+New-NetFirewallRule -Name 'WinApps-ICMPv4' -DisplayName 'WinApps ICMPv4 echo' `
+    -Direction Inbound -Protocol ICMPv4 -IcmpType 8 -Action Allow `
+    -Profile Any -Enabled True | Out-Null
+New-NetFirewallRule -Name 'WinApps-OpenSSH' -DisplayName 'OpenSSH Server (sshd)' `
+    -Direction Inbound -Protocol TCP -LocalPort 22 -Action Allow `
+    -Profile Any -Enabled True | Out-Null
+Enable-NetFirewallRule -DisplayGroup 'Remote Desktop' -ErrorAction SilentlyContinue
+Log "LAN/RDP/ICMP/SSH firewall rules applied."
+
+# --- OpenSSH Server ---------------------------------------------------------
+$sshDir = Join-Path $env:ProgramFiles 'OpenSSH'
+$sshdExe = Join-Path $sshDir 'sshd.exe'
+
+if (-not (Test-Path $sshdExe)) {
+    $sources = @()
+    if ($BaseDir) {
+        $sources += (Join-Path $BaseDir 'OpenSSH-Win64')
+    }
+    # Docker macvlan containers expose /shared as SMB share "Data".
+    foreach ($shareIp in @('192.168.0.253', '192.168.0.254')) {
+        if (Test-TcpPort $shareIp 445) {
+            $sources += ("\\" + $shareIp + "\Data\Programs\OpenSSH-Win64")
+        }
+    }
+    foreach ($source in $sources) {
+        try {
+            if (-not (Test-Path (Join-Path $source 'sshd.exe'))) { continue }
+            New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
+            & robocopy.exe $source $sshDir /E /NFL /NDL /NJH /NJS /NP | Out-Null
+            if (-not (Test-Path $sshdExe)) {
+                Copy-Item -Path (Join-Path $source '*') -Destination $sshDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            if (Test-Path $sshdExe) {
+                Log ("Copied OpenSSH server from " + $source)
+                break
+            }
+        } catch {
+            Log ("OpenSSH copy from " + $source + " failed: " + $_.Exception.Message)
+        }
+    }
+}
+
+if (-not (Test-Path $sshdExe)) {
+    $builtin = Join-Path $env:WINDIR 'System32\OpenSSH\sshd.exe'
+    if (Test-Path $builtin) {
+        $sshDir = Split-Path -Parent $builtin
+        $sshdExe = $builtin
+        Log "Using built-in OpenSSH server in $sshDir"
+    }
+}
+
+if (-not (Test-Path $sshdExe)) {
+    Log "OpenSSH server binaries not found; skipping SSH setup."
+} else {
+    $sshData = Join-Path $env:ProgramData 'ssh'
+    New-Item -ItemType Directory -Force -Path $sshData | Out-Null
+    $sshdConfig = Join-Path $sshData 'sshd_config'
+    if (-not (Test-Path $sshdConfig)) {
+        $defaultConfig = Join-Path $sshDir 'sshd_config_default'
+        if (Test-Path $defaultConfig) {
+            Copy-Item -LiteralPath $defaultConfig -Destination $sshdConfig -Force
+        } else {
+            @(
+                'Port 22'
+                'ListenAddress 0.0.0.0'
+                'PubkeyAuthentication yes'
+                'PasswordAuthentication yes'
+                'AuthorizedKeysFile .ssh/authorized_keys'
+                'Subsystem sftp sftp-server.exe'
+                'Match Group administrators'
+                '       AuthorizedKeysFile __PROGRAMDATA__/ssh/administrators_authorized_keys'
+            ) | Set-Content -LiteralPath $sshdConfig -Encoding ASCII
+        }
+    }
+    try {
+        $cfgText = Get-Content -LiteralPath $sshdConfig -Raw
+        if ($cfgText -notmatch '(?mi)^\s*PubkeyAuthentication\s+yes') {
+            $cfgText = "PubkeyAuthentication yes`r`n" + $cfgText
+        }
+        if ($cfgText -notmatch '(?mi)^\s*PasswordAuthentication\s+yes') {
+            $cfgText = "PasswordAuthentication yes`r`n" + $cfgText
+        }
+        Set-Content -LiteralPath $sshdConfig -Value $cfgText -Encoding ASCII
+    } catch {
+        Log ("Could not update sshd_config: " + $_.Exception.Message)
+    }
+
+    $keygen = Join-Path $sshDir 'ssh-keygen.exe'
+    if (Test-Path $keygen) {
+        & $keygen -A | Out-Null
+    }
+
+    $adminKeys = Join-Path $sshData 'administrators_authorized_keys'
+    $authCandidates = @()
+    if ($BaseDir) {
+        $authCandidates += (Join-Path $BaseDir 'authorized_keys')
+        $parent = Split-Path -Parent $BaseDir
+        if ($parent) {
+            $authCandidates += (Join-Path $parent 'authorized_keys')
+        }
+    }
+    $installedKeys = $false
+    foreach ($candidate in $authCandidates) {
+        if (Test-Path -LiteralPath $candidate) {
+            Copy-Item -LiteralPath $candidate -Destination $adminKeys -Force
+            Log "Installed authorized_keys from $candidate"
+            $installedKeys = $true
+            break
+        }
+    }
+    if (-not $installedKeys) {
+        # Docker shares /shared as \\<container>\Data: main exposes home as
+        # Data\Home, temp exposes WinAppsTemp-Shared as Data\Temp.
+        foreach ($shareIp in @('192.168.0.253', '192.168.0.254')) {
+            if (-not (Test-TcpPort $shareIp 445)) { continue }
+            try {
+                $tempKey = "\\" + $shareIp + "\Data\Temp\authorized_keys"
+                if (Test-Path -LiteralPath $tempKey) {
+                    Copy-Item -LiteralPath $tempKey -Destination $adminKeys -Force
+                    Log ("Installed authorized_keys from " + $tempKey)
+                    break
+                }
+            } catch {
+                Log ("Could not read " + $tempKey + ": " + $_.Exception.Message)
+            }
+            try {
+                $pubFiles = Get-ChildItem -LiteralPath ("\\" + $shareIp + "\Data\Home\.ssh") -Filter '*.pub' -File -ErrorAction Stop
+                $lines = @()
+                foreach ($f in $pubFiles) {
+                    $line = (Get-Content -LiteralPath $f.FullName -ErrorAction SilentlyContinue | Select-Object -First 1)
+                    if ($line) { $lines += $line.Trim() }
+                }
+                if ($lines.Count -gt 0) {
+                    Set-Content -LiteralPath $adminKeys -Value $lines -Encoding ASCII
+                    Log ("Installed host SSH public key(s) from \\" + $shareIp + "\Data\Home\.ssh")
+                    break
+                }
+            } catch {
+                Log ("Could not read host SSH keys via \\" + $shareIp + ": " + $_.Exception.Message)
+            }
+        }
+    }
+
+    # Owner and ACL are critical for Win32-OpenSSH's private key checks.
+    if (Test-Path $sshData) {
+        & takeown.exe /F $sshData /A | Out-Null
+    }
+    if (Test-Path $adminKeys) {
+        & takeown.exe /F $adminKeys /A | Out-Null
+    }
+    Get-ChildItem -LiteralPath $sshData -Force -Filter 'ssh_host_*' -ErrorAction SilentlyContinue | ForEach-Object {
+        & takeown.exe /F $_.FullName /A | Out-Null
+    }
+    & icacls.exe $sshData /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' /grant '*S-1-5-32-544:(OI)(CI)F' /C /Q | Out-Null
+    Get-ChildItem -LiteralPath $sshData -Force -ErrorAction SilentlyContinue | ForEach-Object {
+        & icacls.exe $_.FullName /inheritance:r /grant '*S-1-5-18:F' /grant '*S-1-5-32-544:F' /C /Q | Out-Null
+    }
+
+    $agentExe = Join-Path $sshDir 'ssh-agent.exe'
+    foreach ($spec in @(
+        @{Name='sshd'; Bin=$sshdExe; Display='OpenSSH SSH Server'},
+        @{Name='ssh-agent'; Bin=$agentExe; Display='OpenSSH Authentication Agent'}
+    )) {
+        if (-not (Test-Path $spec.Bin)) { continue }
+        $service = Get-Service -Name $spec.Name -ErrorAction SilentlyContinue
+        if (-not $service) {
+            New-Service -Name $spec.Name -BinaryPathName ('"' + $spec.Bin + '"') `
+                -DisplayName $spec.Display -StartupType Automatic | Out-Null
+        } else {
+            Set-Service -Name $spec.Name -StartupType Automatic
+            Set-ItemProperty -Path ('HKLM:\SYSTEM\CurrentControlSet\Services\' + $spec.Name) `
+                -Name ImagePath -Value ('"' + $spec.Bin + '"') -Force
+        }
+        Set-ItemProperty -Path ('HKLM:\SYSTEM\CurrentControlSet\Services\' + $spec.Name) `
+            -Name ObjectName -Value 'LocalSystem' -Force
+    }
+    if (-not (Test-Path 'HKLM:\SOFTWARE\OpenSSH')) {
+        New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
+    }
+    Set-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell `
+        -Value 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -Type String -Force
+
+    $testOutput = & $sshdExe -t 2>&1 | Out-String
+    Log ("sshd -t: " + $testOutput.Trim())
+    try {
+        Restart-Service -Name sshd -Force -ErrorAction Stop
+        Set-Service -Name sshd -StartupType Automatic
+        Start-Service -Name ssh-agent -ErrorAction SilentlyContinue
+        Log "OpenSSH server service started."
+    } catch {
+        Log ("OpenSSH service start failed: " + $_.Exception.Message)
+    }
+}
+
+Log "Done."
